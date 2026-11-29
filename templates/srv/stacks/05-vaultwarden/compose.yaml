@@ -1,0 +1,26 @@
+services:
+  vaultwarden:
+    image: docker.io/vaultwarden/server:latest
+    container_name: vaultwarden
+    user: "20050:20050"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 非特权 UID 运行监听内部 8080；通过 NPMplus 反代 http://vaultwarden:8080
+      - "127.0.0.1:${VW_LOCAL_PORT}:8080/tcp"
+    env_file:
+      - .env
+    volumes:
+      - /srv/data/vaultwarden:/data
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

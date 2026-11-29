@@ -1,0 +1,40 @@
+services:
+  s-ui:
+    image: docker.io/alireza7/s-ui:latest
+    container_name: s-ui
+    hostname: s-ui
+    restart: unless-stopped
+    tty: true
+    security_opt:
+      - no-new-privileges:true
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # 公网随机高位代理入站端口（在 s-ui 面板新建对应入站时请填入这 3 个端口号）
+      - "${SUI_REALITY_PORT}:${SUI_REALITY_PORT}/tcp"
+      - "${SUI_HY2_PORT}:${SUI_HY2_PORT}/udp"
+      - "${SUI_ANYTLS_PORT}:${SUI_ANYTLS_PORT}/tcp"
+      # s-ui Web 管理面板：仅对 Tailscale 私网放行
+      - "${SUI_PANEL_PORT}:2095/tcp"
+      # 订阅转换服务 (支持 ?format=clash 输出 Mihomo YAML)：仅绑定本地回环并接入 net_core 供 NPMplus 反代
+      - "127.0.0.1:${SUI_SUB_LOCAL_PORT}:2096/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - /srv/data/s-ui/db:/app/db
+      - /srv/data/s-ui/cert:/app/cert
+      # 只读挂载 NPMplus 泛域名证书目录，供 Hysteria2 / AnyTLS 入站直接引用 (/npm-cert/live/npm-X/...)
+      - /srv/data/npmplus/tls/certbot:/npm-cert:ro
+    networks:
+      net_core:
+        # 固定内网 IP，作为 NPMplus admin-rescue-guard.conf 严格校验的代理来源白名单
+        ipv4_address: ${SUI_NET_IP:-172.22.0.20}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

@@ -1,0 +1,34 @@
+services:
+  derper:
+    image: ghcr.io/yangchuansheng/ip_derper:latest
+    container_name: derper
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # DERP 加密中转随机高位 TCP 端口（与 DERP_ADDR 一致，避免与 NPMplus 的 443 冲突）
+      - "${DERP_PORT}:${DERP_PORT}/tcp"
+      # STUN NAT 穿透探测随机高位 UDP 端口（映射到容器内部 3478/udp）
+      - "${DERP_STUN_PORT}:3478/udp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - DERP_HOST=${DERP_HOST}
+      - DERP_ADDR=:${DERP_PORT}
+      - DERP_HTTP_PORT=-1
+      - DERP_STUN=true
+      # 强制通过宿主机 tailscaled.sock 校验客户端身份，100% 防止全网白嫖 4837 流量
+      - DERP_VERIFY_CLIENTS=true
+    volumes:
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
+      - /srv/data/derper/certs:/app/certs
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

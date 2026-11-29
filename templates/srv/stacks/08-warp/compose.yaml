@@ -1,0 +1,45 @@
+services:
+  warp:
+    image: docker.io/caomingjun/warp:latest
+    container_name: warp
+    restart: unless-stopped
+    # 注：caomingjun/warp 的 entrypoint.sh 通过 sudo 启动 dbus-daemon 与 warp-svc，
+    # 因此不能启用 no-new-privileges:true，否则 sudo 会报 nosuid 失败。
+    # 兼容 containerd >= 1.7.24 / runc >= 1.2.2（显式放行 /dev/net/tun 设备主次号 10:200）
+    device_cgroup_rules:
+      - 'c 10:200 rwm'
+    cap_add:
+      - NET_ADMIN
+      - MKNOD
+      - AUDIT_WRITE
+    sysctls:
+      # 仅在 warp 容器内部启用 IPv6（宿主机无原生 IPv6 也能借 WARP 获得干净的 Cloudflare IPv6 出口）
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    ports:
+      # 仅绑定宿主机本地回环供 curl 调试验证，绝不暴露公网；
+      # 同网桥内其他容器（02-s-ui / 03-cpa）直接访问 warp:1080 或 ${WARP_NET_IP}:1080
+      - "127.0.0.1:${WARP_LOCAL_PORT}:1080/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - WARP_SLEEP=3
+      # GOST 默认 -L :1080 同时兼容 SOCKS5 与 HTTP 代理协议（供 s-ui 与 CPA 共用）
+      - GOST_ARGS=-L :1080
+      # 可选：若你有 WARP+ 密钥可填在 .env 中；留空自动免费注册持久化至 /srv/data/warp
+      - WARP_LICENSE_KEY=${WARP_LICENSE_KEY:-}
+      # 若后续切换 Zero Trust 团队配置导致宿主机/容器不通，可取消下方注释自动修复拆分路由
+      # - BETA_FIX_HOST_CONNECTIVITY=1
+    volumes:
+      - /srv/data/warp:/var/lib/cloudflare-warp
+    networks:
+      net_core:
+        ipv4_address: ${WARP_NET_IP:-172.22.0.80}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

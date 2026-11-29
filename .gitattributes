@@ -1,0 +1,5 @@
+# 强制所有 Shell 脚本与配置文件始终保持 LF 换行符，彻底杜绝 CRLF 导致 bash\r 报错
+* text=auto eol=lf
+*.sh text eol=lf
+*.conf text eol=lf
+*.md text eol=lf

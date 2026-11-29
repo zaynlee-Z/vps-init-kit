@@ -1,0 +1,138 @@
+{
+  "_comment": [
+    "==============================================================================",
+    "02-s-ui (sing-box 1.12+) 一键导入路由规则（单账号管理域救援 + 本机防回环 + 08-warp 防送中）",
+    "前置步骤：先在 s-ui【出站管理】新建 1 个 SOCKS 出站：",
+    "  类型: SOCKS | 标签: warp-out | 服务器地址: __WARP_NET_IP__ | 端口: 1080 | 版本: 5",
+    "导入步骤：进入【路由列表】->【导入规则】->【JSON】-> 选择【替换】-> 保存弹窗 -> 点右上角总【保存】！",
+    "参数检查：确认下方 __SUI_ADMIN_USER__ 与 __SRV_DOMAIN__ 已替换为你真实的管理员用户名与域名。",
+    "=============================================================================="
+  ],
+  "rules": [
+    {
+      "action": "sniff"
+    },
+    {
+      "protocol": [
+        "dns"
+      ],
+      "action": "hijack-dns"
+    },
+    {
+      "auth_user": [
+        "__SUI_ADMIN_USER__"
+      ],
+      "domain": [
+        "ops-dg.__SRV_DOMAIN__",
+        "ops-npm.__SRV_DOMAIN__",
+        "ops-sui.__SRV_DOMAIN__",
+        "ops-cpa.__SRV_DOMAIN__"
+      ],
+      "action": "route-options",
+      "override_address": "__NPM_NET_IP__",
+      "override_port": 443
+    },
+    {
+      "auth_user": [
+        "__SUI_ADMIN_USER__"
+      ],
+      "domain": [
+        "ops-dg.__SRV_DOMAIN__",
+        "ops-npm.__SRV_DOMAIN__",
+        "ops-sui.__SRV_DOMAIN__",
+        "ops-cpa.__SRV_DOMAIN__"
+      ],
+      "action": "route",
+      "outbound": "direct"
+    },
+    {
+      "domain": [
+        "ops-dg.__SRV_DOMAIN__",
+        "ops-npm.__SRV_DOMAIN__",
+        "ops-sui.__SRV_DOMAIN__",
+        "ops-cpa.__SRV_DOMAIN__"
+      ],
+      "action": "reject"
+    },
+    {
+      "ip_is_private": true,
+      "action": "reject"
+    },
+    {
+      "domain": [
+        "sub.__SRV_DOMAIN__",
+        "api.__SRV_DOMAIN__",
+        "vw.__SRV_DOMAIN__",
+        "status.__SRV_DOMAIN__",
+        "pan.__SRV_DOMAIN__"
+      ],
+      "action": "route-options",
+      "override_address": "__NPM_NET_IP__",
+      "override_port": 443
+    },
+    {
+      "domain": [
+        "sub.__SRV_DOMAIN__",
+        "api.__SRV_DOMAIN__",
+        "vw.__SRV_DOMAIN__",
+        "status.__SRV_DOMAIN__",
+        "pan.__SRV_DOMAIN__"
+      ],
+      "action": "route",
+      "outbound": "direct"
+    },
+    {
+      "protocol": [
+        "quic"
+      ],
+      "domain_suffix": [
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "youtube.com",
+        "youtu.be",
+        "ytimg.com",
+        "ggpht.com",
+        "gstatic.com",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "reddit.com",
+        "redd.it",
+        "netflix.com",
+        "nflxvideo.net",
+        "disneyplus.com",
+        "bamgrid.com"
+      ],
+      "action": "reject"
+    },
+    {
+      "domain_suffix": [
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "youtube.com",
+        "youtu.be",
+        "ytimg.com",
+        "ggpht.com",
+        "gstatic.com",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "reddit.com",
+        "redd.it",
+        "netflix.com",
+        "nflxvideo.net",
+        "disneyplus.com",
+        "bamgrid.com"
+      ],
+      "action": "route",
+      "outbound": "warp-out"
+    },
+    {
+      "ip_version": 6,
+      "action": "route",
+      "outbound": "warp-out"
+    }
+  ]
+}

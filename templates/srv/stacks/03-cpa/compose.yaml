@@ -1,0 +1,30 @@
+services:
+  cpa:
+    image: ${CLI_PROXY_IMAGE:-docker.io/eceasy/cli-proxy-api:latest}
+    container_name: cpa
+    user: "20030:20030"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # API 与内置管理端：仅允许 Tailscale 私网访问管理页；公网由 NPMplus 仅转发 /v1/* 至 http://cpa:8317
+      - "${CPA_ADMIN_PORT}:8317/tcp"
+      - "127.0.0.1:${CPA_OAUTH_LOCAL_PORT}:8085/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - HOME=/CLIProxyAPI/auths
+    volumes:
+      - /srv/data/cpa/config.yaml:/CLIProxyAPI/config.yaml
+      - /srv/data/cpa/auths:/CLIProxyAPI/auths
+      - /srv/logs/cpa:/CLIProxyAPI/logs
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

@@ -1,0 +1,41 @@
+services:
+  npmplus:
+    image: docker.io/zoeyvid/npmplus:latest
+    container_name: npmplus
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      # 仅在当前容器网络命名空间内允许非 root (PUID=20010) 绑定 81/443 低位端口，不影响宿主机安全边界
+      - net.ipv4.ip_unprivileged_port_start=0
+    ports:
+      # 公网 HTTPS / HTTP3 (QUIC) 统一入口（采用 DNS API 签发泛域名证书，无需暴露 80 端口）
+      - "443:443/tcp"
+      - "443:443/udp"
+      # 管理后台端口：仅对 Tailscale 私网放行，公网静默丢弃
+      - "${NPM_ADMIN_PORT}:81/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - PUID=20010
+      - PGID=20010
+      - ACME_EMAIL=${ACME_EMAIL:-admin@example.com}
+      - DISABLE_HTTP=true
+      - LOGROTATE=true
+      - NGINX_LOAD_GEOIP2_MODULE=true
+      - GOA=false
+    volumes:
+      - /srv/data/npmplus:/data
+      - /srv/logs/npmplus:/data/nginx/logs
+    networks:
+      net_core:
+        # 固定内网 IP，供 02-s-ui 管理员单账号直达（规避 Docker Hairpin NAT 坑）
+        ipv4_address: ${NPM_NET_IP:-172.22.0.10}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  net_core:
+    external: true

@@ -1,0 +1,165 @@
+# vps-init-kit (Debian 13 Trixie 专属开荒与安全工具箱)
+
+专为 **Debian 13 (Trixie)** 设计的 **L2 模块化** VPS 初始化与安全加固脚本工具箱，吸收了 `mariusdjen/vpskit` 的模块化架构与 `maodeyu180/vps_first` 的零失联安全哲学。
+
+## 核心特性
+
+1. **保守安全瘦身 (`01-clean.sh`)**
+   - 仅移除无业务依赖的空转冗余包（如预装未使用的 `exim4*`）、孤儿依赖与 APT 缓存。
+   - **完整保留 `cloud-init`、`qemu-guest-agent`、`rsyslog` 等系统与云平台服务**。
+   - 通过 Drop-in (`/etc/systemd/journald.conf.d/00-vpskit-limit.conf`) 限制日志体积上限（默认 `100M`）。
+2. **服务器必备环境与底层调优 (`02-base.sh`)**
+   - 一键安装 `vim`、`wget`、`curl`、`git`、`jq`、`htop`、`tmux`、`rsync`、`ncdu`、`lsof`、`bind9-dnsutils` 等工具。
+   - **默认保留系统当前默认时区不变**（仅开启 NTP 自动时间同步；如确需指定时区可通过 `--timezone` 传入）。
+   - 遵循 Debian 13 规范写入 `/etc/sysctl.d/99-vpskit-tune.conf` 开启 **BBR (`fq` + `bbr`)**（LXC 容器自动跳过）。
+   - 小内存机器自动按需配置 **Swap**（同时兼容 `ext4`/`xfs` 与 `btrfs`）并调优 `vm.swappiness=10`。
+3. **官方最新稳定版 Docker (`03-docker.sh`)**
+   - 采用 Debian 13 标准 **deb822** 格式（`/etc/apt/sources.list.d/docker.sources`）安装最新稳定版 `docker-ce` 与 `docker-compose-plugin`（支持国内外源自动探测切换）。
+   - 使用 `jq` 非破坏性合并 `/etc/docker/daemon.json`，自动注入容器日志大小上限（`10m` x `3`）与 `live-restore`。
+4. **SSH 零失联加固与满配防火墙 (`04-security.sh` + `05-firewall.sh`)**
+   - **保留 `root` 仅密钥登录**（`PermitRootLogin prohibit-password`），支持粘贴公钥或从 GitHub (`github.com/<user>.keys`) 自动拉取并严格校验格式；可选创建普通 `sudo`（含 `docker` 组）用户。
+   - **兼容保留 `cloud-init`**：通过 `00-vpskit-hardening.conf` 最高优先级覆盖及 `/etc/cloud/cloud.cfg.d/99-vpskit-ssh.cfg`（`ssh_pwauth: false`）防止云平台重启重置密码开关；自动处理 `ssh.socket` 端口劫持。
+   - **UFW + Docker 双栈防绕过**：向 `/etc/ufw/after.rules` 与 `/etc/ufw/after6.rules` 幂等注入 IPv4/IPv6 `DOCKER-USER` 链防护规则，彻底解决 `docker run -p` 绕过 UFW 裸奔公网的问题。
+   - **Fail2ban 职责分离联动封禁**：SSH 采用 `systemd` + 宿主机 `ufw` 入站封禁；Web 容器网关采用专用 `vpskit-ufw-docker`（`ufw route` 转发链精准掐断容器 `80/443`，真封公网扫描器且永不误锁宿主机 SSH），内置封禁溯源雷达与一键解封自己工具。
+   - **零失联安全门禁**：先放行防火墙新旧双端口 -> `sshd -t` 语法校验并平滑重载 -> **暂停等待你新开终端窗口实测登录确认** -> 确认成功后再撤除旧 22 端口；测试失败或中断一键原子回滚！
+5. **Komari + Zig Agent 极轻量监控探针 (`06-komari.sh`)**
+   - 原生集成 [`luodaoyi/komari-zig-agent`](https://github.com/luodaoyi/komari-zig-agent)（内存仅约 ~1.2MB RSS），支持国内外网络自动切换 jsDelivr 加速拉取，默认开启 `--disable-web-ssh` 强化被控端安全。
+   - 同时支持将已有官方 Go 版 Agent 一键平滑替换为 Zig Agent，以及在主控机上通过 Docker Compose 快速拉起 [`komari-monitor/komari`](https://github.com/komari-monitor/komari) 服务端面板。
+6. **企业级 `/srv` 容器编排、双救援管理白名单与隔离 WARP 防送中 (`07-srv-stacks.sh`)**
+   - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
+   - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
+   - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/` 接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务。
+   - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
+
+---
+
+## 目录结构
+
+```text
+vps-init-kit/
+├── bootstrap.sh              # 远程一键拉取与全局命令注册脚本
+├── vpskit.sh                 # 主入口（支持交互式菜单 + CLI 命令行模式）
+├── config/
+│   ├── defaults.conf         # 全局默认参数配置模板
+│   └── local.conf            # (可选, 已加入 .gitignore) 本地私有敏感配置覆盖
+├── lib/
+│   ├── common.sh             # 日志、交互输入、APT 锁等待与幂等文件写入库
+│   ├── detect.sh             # 系统版本、CPU架构、KVM/LXC虚拟化、网络与 SSH 状态探测
+│   └── backup.sh             # 时间戳快照备份与原子回滚引擎 (/var/backups/vps-init-kit/)
+└── modules/
+    ├── 01-clean.sh           # 保守安全清理与 journald 限额
+    ├── 02-base.sh            # 必备软件、NTP 时间同步、BBR 与智能 Swap
+    ├── 03-docker.sh          # 官方 deb822 源 Docker CE + daemon.json 配置
+    ├── 04-security.sh        # SSH 密钥校验、端口迁移、cloud-init 兼容与零失联门禁
+    ├── 05-firewall.sh        # UFW 防火墙、DOCKER-USER 防绕过与 Fail2ban
+    ├── 06-komari.sh          # Komari Zig Agent 探针接入与主控端 Docker 部署
+    ├── 07-srv-stacks.sh      # /srv 企业级容器编排目录树、随机高位端口与独立 Stack 生成器
+    └── 99-status.sh          # 全景体检与安全状态看板
+└── templates/
+    └── srv/                  # 独立容器编排模板 (Dockge/NPMplus/s-ui/CPA/Komari/Vaultwarden/FileBrowser/DERPer/WARP) + Fail2ban/Nginx/s-ui 防护与分流片段
+```
+
+---
+
+## 快速上手
+
+### 方式一：远程一键拉起（推荐新机开荒直接使用）
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/main/bootstrap.sh)
+```
+
+### 方式二：本地上传 / Git 克隆运行（交互式菜单）
+
+```bash
+git clone https://github.com/zaynlee-Z/vps-init-kit.git
+cd vps-init-kit
+chmod +x vpskit.sh bootstrap.sh
+sudo ./vpskit.sh
+```
+
+安装为系统全局快捷命令后，日常随时输入 `sudo vpskit` 即可打开管理面板：
+
+```bash
+sudo ./vpskit.sh --install-cli
+sudo vpskit
+```
+
+### 方式三：命令行参数半自动开荒（含接入 Komari Zig Agent）
+
+```bash
+sudo ./vpskit.sh --all \
+  --ssh-port 22222 \
+  --pubkey-github <你的GitHub用户名> \
+  --komari-endpoint https://status.example.com \
+  --komari-token <你的节点Token>
+```
+
+### 方式四：初始化 `/srv` 企业级容器编排栈（仅生成编排与防护片段，不自动拉起容器）
+
+```bash
+git -C /opt/vps-init-kit pull
+sudo vpskit --init-srv
+sudo cat /srv/README.md
+```
+
+---
+
+## 日常运维常用命令
+
+### 1. 单独管理 Komari + Zig Agent 探针
+```bash
+# 打开 Komari 交互管理子菜单（安装/替换 Go 版/部署主控/查看日志/卸载）
+sudo vpskit -m komari
+
+# 直接通过命令行接入或更新被控端 Zig Agent
+sudo vpskit -m komari --komari-endpoint https://status.example.com --komari-token <TOKEN>
+```
+
+### 2. 初始化或升级 `/srv` 企业级业务栈（含双救援白名单与 `08-warp` 防送中）
+```bash
+# 新机初始化或老机器安全升级（先快照备份旧 compose.yaml 再同步最新模板，并预渲染 Nginx 与 s-ui 规则片段）
+git -C /opt/vps-init-kit pull
+sudo vpskit --init-srv --sync-srv-templates \
+  --srv-domain example.com \
+  --sui-admin your_admin_user \
+  --sui-sub-path /sub/
+```
+
+### 3. 封禁溯源雷达、一键解封自己与全盘安全合规审计
+```bash
+# 查看当前被封禁的 IP、具体触发了哪个网站域名、什么原因被封
+sudo vpskit --bans
+
+# 调试误封时一键自动识别并解封当前 SSH 登录的本机 IP（也可传指定 IP 或 all）
+sudo vpskit --unban self
+
+# 免装 sqlite3 自动查出 NPMplus 管理员邮箱并无痕重置密码
+sudo vpskit --npm-reset-pw
+
+# 运行深度安全与 /srv 架构合规审计（野生监听端口、双栈防绕过、0600 权限与内网固定 IP 校验）
+sudo vpskit --audit
+```
+
+### 4. 管理 Docker 容器端口公网暴露
+开启 `DOCKER-USER` 防护后：
+- **推荐做法**：容器绑定本地回环 `-p 127.0.0.1:8080:80`，由 NPMplus 反代（仅开放公网 `443`）。
+- **公网直连容器**：若需让外部直接访问 `-p 8080:80` 映射的容器（注意填写**容器内部目标端口** `80`）：
+  ```bash
+  # 放行容器目标端口 80/tcp
+  sudo vpskit --allow-docker-port 80/tcp
+
+  # 撤销放行
+  sudo vpskit --deny-docker-port 80/tcp
+  ```
+
+### 5. 配置快照查看与一键回滚
+每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：
+
+```bash
+# 查看历史快照
+sudo vpskit --list-backups
+
+# 一键回滚最新一次变更
+sudo vpskit --rollback
+```

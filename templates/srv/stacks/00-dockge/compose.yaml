@@ -1,0 +1,28 @@
+services:
+  dockge:
+    image: louislam/dockge:1.4.2
+    container_name: dockge
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 仅对 Tailscale 私网 (tailscale0) 放行，公网受 UFW DOCKER-USER 拦截
+      - "${DOCKGE_PORT}:5001/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - DOCKGE_STACKS_DIR=/srv/stacks
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /srv/data/dockge:/app/data
+      - /srv/stacks:/srv/stacks
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

@@ -1,0 +1,26 @@
+services:
+  komari:
+    image: ghcr.io/komari-monitor/komari:latest
+    container_name: komari
+    user: "20040:20040"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 仅绑本机回环调试；公网通过 NPMplus 反代 http://komari:25774
+      - "127.0.0.1:${KOMARI_LOCAL_PORT}:25774/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - /srv/data/komari:/app/data
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true

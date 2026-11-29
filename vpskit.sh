@@ -1,0 +1,477 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# vpskit.sh - Debian 13 (Trixie) VPS 模块化开荒与安全加固工具箱主入口
+# 支持双模式：
+#   1. 交互式向导菜单：直接运行 sudo ./vpskit.sh
+#   2. 无头命令行模式：sudo ./vpskit.sh --all --ssh-port 22222 --pubkey-github <user>
+# ==============================================================================
+set -Eeuo pipefail
+
+# 解析真实项目根目录（兼容 /usr/local/bin/vpskit 软链接调用）
+_resolve_root_dir() {
+    local src="${BASH_SOURCE[0]}"
+    while [[ -L "$src" ]]; do
+        local dir
+        dir="$(cd -P "$(dirname "$src")" && pwd)"
+        src="$(readlink "$src")"
+        [[ "$src" != /* ]] && src="${dir}/${src}"
+    done
+    cd -P "$(dirname "$src")" && pwd
+}
+
+readonly VPSKIT_ROOT="$(_resolve_root_dir)"
+readonly VPSKIT_VERSION="1.3.0"
+
+# 优先加载本地私有覆盖配置（被 .gitignore 忽略，可安全存放 Token 等敏感参数）
+if [[ -f "${VPSKIT_ROOT}/config/local.conf" ]]; then
+    # shellcheck disable=SC1091
+    source "${VPSKIT_ROOT}/config/local.conf"
+fi
+# 加载全局默认配置与核心函数库
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/config/defaults.conf"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/lib/common.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/lib/detect.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/lib/backup.sh"
+
+# 加载业务模块
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/01-clean.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/02-base.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/03-docker.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/05-firewall.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/04-security.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/06-komari.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/07-srv-stacks.sh"
+# shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/modules/99-status.sh"
+
+# 全局异常捕获提示
+_on_unexpected_error() {
+    local exit_code="$?"
+    local line_no="${1:-unknown}"
+    log_err "执行在行号 ${line_no} 处异常退出 (退出码: ${exit_code})。请查看日志: ${VPSKIT_LOG_FILE}"
+    if [[ -n "${CURRENT_BACKUP_DIR:-}" && -d "${CURRENT_BACKUP_DIR:-}" ]]; then
+        log_warn "如需还原本次已变更的配置文件，可执行: sudo bash ${VPSKIT_ROOT}/vpskit.sh --rollback ${CURRENT_BACKUP_DIR}"
+    fi
+    exit "$exit_code"
+}
+trap '_on_unexpected_error $LINENO' ERR
+
+# CLI 参数状态变量
+ACTION_MODE=""
+TARGET_MODULE=""
+ROLLBACK_TARGET=""
+DOCKER_PORT_SPEC=""
+UNBAN_TARGET=""
+NON_INTERACTIVE="false"
+SKIP_SSH_CONFIRM="false"
+FORCE_OS="false"
+SYNC_SRV_TEMPLATES="false"
+
+CLI_SSH_PORT=""
+CLI_PUBKEY=""
+CLI_PUBKEY_GITHUB=""
+CLI_CREATE_USER=""
+CLI_PERMIT_ROOT=""
+CLI_TIMEZONE=""
+CLI_SWAP_MB=""
+CLI_DOCKER_MIRROR=""
+CLI_KOMARI_ENDPOINT=""
+CLI_KOMARI_TOKEN=""
+CLI_KOMARI_DISABLE_WEB_SSH=""
+CLI_KOMARI_IGNORE_CERT=""
+CLI_SRV_DOMAIN=""
+CLI_SUI_ADMIN=""
+CLI_SUI_SUB_PATH=""
+
+show_help() {
+    cat <<EOF
+vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与安全加固工具箱
+
+用法:
+  sudo ./vpskit.sh                          进入交互式可视化菜单（推荐首次开荒使用）
+  sudo ./vpskit.sh [动作选项] [参数选项]    命令行直接执行指定流程
+
+动作选项:
+  --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
+  --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
+  --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
+  -m, --module <name>                       单独运行指定模块:
+                                              clean | base | docker | security | firewall | komari | srv | status | audit
+  --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
+  --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
+  --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
+  --audit                                   运行深度安全与 /srv 架构合规审计（检测野生监听进程、双栈防绕过、权限与内网 IP）
+  --allow-docker-port <port[/tcp|/udp]>     通过 UFW 放行 Docker 容器内部目标端口公网访问 (如 80/tcp)
+  --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行
+  --list-backups                            查看所有历史配置快照
+  --rollback [snapshot_dir]                 回滚配置快照（不填路径则回滚最新一次快照）
+  --install-cli                             将工具箱安装至 /opt/vps-init-kit 并注册全局命令 'vpskit'
+  -h, --help                                显示本帮助信息
+
+参数选项:
+  --ssh-port <1-65535>                      指定新的 SSH 端口 (默认: ${DEFAULT_SSH_PORT})
+  --pubkey "<ssh-ed25519 ...>"              直接传入 SSH 公钥字符串
+  --pubkey-github <username>                从 https://github.com/<username>.keys 自动拉取公钥
+  --create-user <username>                  可选创建普通 sudo (+docker) 运维用户并同步公钥
+  --permit-root <prohibit-password|no>      Root SSH 登录策略 (默认: ${PERMIT_ROOT_LOGIN})
+  --timezone <TZ>                           按需修改系统时区（默认不改，保留系统当前默认时区）
+  --swap-mb <MB>                            强制指定要创建的 Swap 大小 (单位 MB，0 表示不创建)
+  --docker-mirror <auto|official|cn>        Docker 软件源模式 (默认: auto 自动探测国内外)
+  --komari-endpoint <https://...>           Komari 主控面板地址（传入后自动部署 Komari Zig Agent）
+  --komari-token <TOKEN>                    Komari 节点鉴权 Token
+  --komari-enable-web-ssh                   允许 Komari 探针开启 Web SSH（默认自动禁用以保证安全）
+  --komari-ignore-cert                      允许 Komari 探针忽略自签名/不安全证书
+  --srv-domain <example.com>                预渲染 /srv Nginx 与 s-ui 片段所用的主域名
+  --sui-admin <username>                    预渲染 s-ui 管理域单账号放行规则所用的唯一管理员用户名
+  --sui-sub-path </sub/>                    预渲染订阅防扫片段所用的订阅路径前缀 (默认: /sub/)
+  -y, --yes, --non-interactive              非交互模式运行（使用默认值/CLI参数）
+  --skip-ssh-confirm                        跳过改 SSH 端口后的人工新窗口确认门禁（仅限确信安全组已放行时使用）
+  --force-os                                在非 Debian 13 (trixie) 系统上强制放行运行
+
+示例:
+  # 交互式开荒（最安全直观）
+  sudo ./vpskit.sh
+
+  # 半自动开荒 + 接入 Komari Zig Agent（保持系统默认时区，最后一步人工新窗口验证 SSH）
+  sudo ./vpskit.sh --all --ssh-port 22222 --pubkey-github yourname \\
+    --komari-endpoint https://status.example.com --komari-token <TOKEN>
+
+  # 单独接入或更新 Komari Zig Agent
+  sudo vpskit -m komari --komari-endpoint https://status.example.com --komari-token <TOKEN>
+EOF
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --all)
+                ACTION_MODE="all"
+                shift
+                ;;
+            --init-srv)
+                ACTION_MODE="module"
+                TARGET_MODULE="srv"
+                shift
+                ;;
+            --sync-srv-templates)
+                SYNC_SRV_TEMPLATES="true"
+                shift
+                ;;
+            --bans)
+                ACTION_MODE="bans"
+                shift
+                ;;
+            --unban)
+                ACTION_MODE="unban"
+                if [[ $# -gt 1 && "${2:-}" != --* ]]; then
+                    UNBAN_TARGET="$2"
+                    shift 2
+                else
+                    UNBAN_TARGET="self"
+                    shift
+                fi
+                ;;
+            --npm-reset-pw)
+                ACTION_MODE="npm-reset-pw"
+                shift
+                ;;
+            --audit)
+                ACTION_MODE="audit"
+                shift
+                ;;
+            -m|--module)
+                ACTION_MODE="module"
+                TARGET_MODULE="${2:-}"
+                [[ -z "$TARGET_MODULE" ]] && die "--module 需要指定模块名称 (clean|base|docker|security|firewall|komari|srv|status)"
+                shift 2
+                ;;
+            --allow-docker-port)
+                ACTION_MODE="allow-docker-port"
+                DOCKER_PORT_SPEC="${2:-}"
+                [[ -z "$DOCKER_PORT_SPEC" ]] && die "--allow-docker-port 需要指定端口 (如 80/tcp)"
+                shift 2
+                ;;
+            --deny-docker-port)
+                ACTION_MODE="deny-docker-port"
+                DOCKER_PORT_SPEC="${2:-}"
+                [[ -z "$DOCKER_PORT_SPEC" ]] && die "--deny-docker-port 需要指定端口 (如 80/tcp)"
+                shift 2
+                ;;
+            --list-backups)
+                ACTION_MODE="list-backups"
+                shift
+                ;;
+            --rollback)
+                ACTION_MODE="rollback"
+                if [[ $# -gt 1 && "${2:-}" != --* ]]; then
+                    ROLLBACK_TARGET="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --install-cli)
+                ACTION_MODE="install-cli"
+                shift
+                ;;
+            --ssh-port)
+                CLI_SSH_PORT="${2:-}"
+                shift 2
+                ;;
+            --pubkey)
+                CLI_PUBKEY="${2:-}"
+                shift 2
+                ;;
+            --pubkey-github)
+                CLI_PUBKEY_GITHUB="${2:-}"
+                shift 2
+                ;;
+            --create-user)
+                CLI_CREATE_USER="${2:-}"
+                shift 2
+                ;;
+            --permit-root)
+                CLI_PERMIT_ROOT="${2:-}"
+                shift 2
+                ;;
+            --timezone)
+                CLI_TIMEZONE="${2:-}"
+                shift 2
+                ;;
+            --swap-mb)
+                CLI_SWAP_MB="${2:-}"
+                shift 2
+                ;;
+            --docker-mirror)
+                CLI_DOCKER_MIRROR="${2:-}"
+                shift 2
+                ;;
+            --komari-endpoint)
+                CLI_KOMARI_ENDPOINT="${2:-}"
+                shift 2
+                ;;
+            --komari-token)
+                CLI_KOMARI_TOKEN="${2:-}"
+                shift 2
+                ;;
+            --komari-enable-web-ssh)
+                CLI_KOMARI_DISABLE_WEB_SSH="false"
+                shift
+                ;;
+            --komari-ignore-cert)
+                CLI_KOMARI_IGNORE_CERT="true"
+                shift
+                ;;
+            --srv-domain)
+                CLI_SRV_DOMAIN="${2:-}"
+                shift 2
+                ;;
+            --sui-admin)
+                CLI_SUI_ADMIN="${2:-}"
+                shift 2
+                ;;
+            --sui-sub-path)
+                CLI_SUI_SUB_PATH="${2:-}"
+                shift 2
+                ;;
+            -y|--yes|--non-interactive)
+                NON_INTERACTIVE="true"
+                shift
+                ;;
+            --skip-ssh-confirm)
+                SKIP_SSH_CONFIRM="true"
+                shift
+                ;;
+            --force-os)
+                FORCE_OS="true"
+                shift
+                ;;
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            *)
+                die "未知参数: $1（请使用 --help 查看支持的选项）"
+                ;;
+        esac
+    done
+}
+
+# 一键标准开荒全流程（使用统一会话快照点，支持整体回滚）
+run_full_init() {
+    require_root
+    run_all_detections
+    backup_init_session "full-init"
+
+    log_info "即将开始 Debian 13 标准开荒全流程（保守清理 -> 基础环境/BBR/Swap -> Docker -> SSH & UFW/Fail2ban -> Komari Zig Agent）"
+    run_module_clean
+    run_module_base
+    run_module_docker
+    # 模块 04 内部已协同调度模块 05（先开 UFW 新旧端口 -> 重载 SSH -> 新终端门禁验证 -> 撤旧端口 & 启 Fail2ban）
+    run_module_security "true"
+    run_module_komari_init
+    run_module_status
+    log_ok "恭喜！Debian 13 VPS 一键开荒与满配安全加固已全部完成。"
+}
+
+# 安装全局命令 vpskit
+install_global_cli() {
+    require_root
+    local target_dir="/opt/vps-init-kit"
+    if [[ "$VPSKIT_ROOT" != "$target_dir" ]]; then
+        install -d -m 0755 "$target_dir"
+        cp -a "${VPSKIT_ROOT}/." "$target_dir/"
+    fi
+    chmod +x "${target_dir}/vpskit.sh"
+    ln -sfn "${target_dir}/vpskit.sh" /usr/local/bin/vpskit
+    log_ok "已安装至 ${target_dir}，现在你可以在任意位置直接输入 'sudo vpskit' 启动工具箱！"
+}
+
+# 交互式 TUI 主菜单
+run_interactive_menu() {
+    require_root
+    detect_os
+    detect_virt
+
+    while true; do
+        detect_ssh_state
+        echo ""
+        printf '%b╔══════════════════════════════════════════════════════════════════╗%b\n' "$C_CYAN" "$C_RESET"
+        printf '%b║     vps-init-kit v%-6s | Debian 13 (Trixie) 开荒与安全工具箱   ║%b\n' "$C_CYAN" "$VPSKIT_VERSION" "$C_RESET"
+        printf '%b╠══════════════════════════════════════════════════════════════════╣%b\n' "$C_CYAN" "$C_RESET"
+        printf '║  系统: %-18s 架构: %-8s 虚拟化: %-15s ║\n' "${OS_ID}-${OS_VERSION_ID}" "$CPU_ARCH" "$VIRT_TYPE"
+        printf '║  当前 SSH 端口: %-9s                                        ║\n' "$CURRENT_SSH_PORT"
+        printf '%b╚══════════════════════════════════════════════════════════════════╝%b\n' "$C_CYAN" "$C_RESET"
+        echo ""
+        printf '  %b[1]%b 一键标准开荒全流程 %b(推荐新机首次执行: 01 -> 02 -> 03 -> 04+05 -> 06)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        echo "  ------------------------------------------------------------------"
+        printf '  %b[2]%b 保守安全清理与日志限额 %b(01-clean: 保留 cloud-init 与系统服务)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[3]%b 必备工具与底层调优     %b(02-base: vim/git/wget + NTP + BBR + Swap)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[4]%b 安装最新稳定版 Docker  %b(03-docker: 官方 deb822 源 + 日志防撑盘)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[5]%b SSH 密钥与端口安全加固 %b(04-security: 禁密码 + 防重置 + 零失联门禁)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[6]%b UFW 防火墙与 Fail2ban  %b(05-firewall: DOCKER-USER 防绕过 + systemd 封禁)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[7]%b Komari + Zig Agent 探针 %b(06-komari: 约 1.2MB 内存探针接入 / 主控部署)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[8]%b 初始化 /srv 容器编排栈  %b(07-srv: 00~08 独立目录 + 双救援白名单 + WARP 隔离)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        echo "  ------------------------------------------------------------------"
+        printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[a]%b 深度安全与架构合规审计  %b(--audit: 野生端口/双栈防绕过/0600 权限巡检)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[n]%b NPMplus 密码无损重置    %b(--npm-reset-pw: 自动查库邮箱并重置密码)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[p]%b Docker 容器端口公网放行 %b(ufw route 快捷面板)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[9]%b 查看服务器全景状态看板  %b(99-status)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[r]%b 备份快照查看与一键回滚  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[i]%b 注册全局快捷命令 (vpskit)%b(/usr/local/bin/vpskit)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[0]%b 退出工具箱\n' "$C_RED" "$C_RESET"
+        echo ""
+
+        local choice=""
+        prompt_input "请输入菜单编号" "1" choice
+        CURRENT_BACKUP_DIR=""
+
+        case "$choice" in
+            1) run_full_init ;;
+            2) run_module_clean ;;
+            3) run_module_base ;;
+            4) run_module_docker ;;
+            5) run_module_security "true" ;;
+            6) run_module_firewall ;;
+            7) run_module_komari ;;
+            8|s|S) run_module_srv_stacks ;;
+            b|B) firewall_bans_interactive_menu ;;
+            a|A) run_module_security_audit ;;
+            n|N) srv_npmplus_reset_password ;;
+            p|P) firewall_manage_docker_ports_menu ;;
+            9) run_module_status ;;
+            r|R)
+                backup_list_snapshots
+                if prompt_confirm "是否立即回滚最新一次快照？" "n"; then
+                    backup_restore_snapshot ""
+                fi
+                ;;
+            i|I) install_global_cli ;;
+            0|q|Q)
+                log_info "已退出 vps-init-kit。"
+                exit 0
+                ;;
+            *)
+                log_warn "无效选项: ${choice}"
+                ;;
+        esac
+    done
+}
+
+main() {
+    parse_args "$@"
+
+    case "$ACTION_MODE" in
+        "")
+            run_interactive_menu
+            ;;
+        all)
+            run_full_init
+            ;;
+        module)
+            require_root
+            run_all_detections
+            case "$TARGET_MODULE" in
+                clean|01)    run_module_clean ;;
+                base|02)     run_module_base ;;
+                docker|03)   run_module_docker ;;
+                security|04) run_module_security "true" ;;
+                firewall|05) run_module_firewall ;;
+                komari|06)   run_module_komari ;;
+                srv|07)      run_module_srv_stacks ;;
+                status|99)   run_module_status ;;
+                audit)       run_module_security_audit ;;
+                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|status|audit)" ;;
+            esac
+            ;;
+        bans)
+            require_root
+            firewall_show_bans
+            ;;
+        unban)
+            require_root
+            firewall_unban_ip "$UNBAN_TARGET"
+            ;;
+        npm-reset-pw)
+            require_root
+            srv_npmplus_reset_password
+            ;;
+        audit)
+            require_root
+            run_module_security_audit
+            ;;
+        allow-docker-port)
+            require_root
+            firewall_allow_docker_port "$DOCKER_PORT_SPEC"
+            ;;
+        deny-docker-port)
+            require_root
+            firewall_deny_docker_port "$DOCKER_PORT_SPEC"
+            ;;
+        list-backups)
+            require_root
+            backup_list_snapshots
+            ;;
+        rollback)
+            require_root
+            backup_restore_snapshot "$ROLLBACK_TARGET"
+            ;;
+        install-cli)
+            install_global_cli
+            ;;
+    esac
+}
+
+main "$@"

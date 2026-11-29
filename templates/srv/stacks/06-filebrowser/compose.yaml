@@ -1,0 +1,32 @@
+services:
+  filebrowser:
+    image: docker.io/filebrowser/filebrowser:latest
+    container_name: filebrowser
+    user: "20060:20060"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 备用轻量网盘：支持 Tailscale 直连或由 NPMplus 反代 http://filebrowser:8080
+      - "${FB_PORT}:8080/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - FB_PORT=8080
+      - FB_ADDRESS=0.0.0.0
+      - FB_DATABASE=/database/filebrowser.db
+      - FB_ROOT=/srv
+    volumes:
+      - /srv/data/filebrowser/files:/srv
+      - /srv/data/filebrowser/db:/database
+      - /srv/data/filebrowser/config:/config
+    networks:
+      - net_core
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_core:
+    external: true
