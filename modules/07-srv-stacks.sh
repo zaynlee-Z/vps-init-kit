@@ -327,6 +327,7 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/manager-plus"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-pacer"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/archive"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
@@ -406,10 +407,11 @@ plugins:
       skip_formats: []
 
     # [3] 多账号 5h/周剩余配额均衡器（动态写回 Priority 与 Weight 供 cpa-key-policy 调度）
+    # 注意：quota-pacer 手写解析器不支持行尾注释，首日预览确认打分无误后可将 auto_apply 改为 true
     quota-pacer:
       enabled: true
       priority: 30
-      auto_apply: false # 首日可在面板预览打分，确认符合预期后改为 true 开启全自动托管
+      auto_apply: false
       provider_scope: "all"
       antigravity_model_group: "gemini"
       interval: "15m"
