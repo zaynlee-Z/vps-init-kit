@@ -28,7 +28,8 @@
 6. **企业级 `/srv` 容器编排、双救援管理白名单与隔离 WARP 防送中 (`07-srv-stacks.sh`)**
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
-   - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/` 接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务。
+   - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
+   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将 7 大插件（`cpa-key-policy` / `privacyfilter` / `quota-pacer` / `cpa-manager-plus` / `live-routes` 及预装休眠的 `cpa-prometheus` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
 
 ---
@@ -123,7 +124,11 @@ git -C /opt/vps-init-kit pull
 sudo vpskit --init-srv --sync-srv-templates \
   --srv-domain example.com \
   --sui-admin your_admin_user \
-  --sui-sub-path /sub/
+  --sui-sub-path /sub/ \
+  --n100-ts-ip 100.64.0.254
+
+# 宿主机一键拉取、SHA-256 强校验并只读锁权安装 03-cpa 全套原生插件与归档器
+sudo vpskit --cpa-plugins
 ```
 
 ### 3. 封禁溯源雷达、一键解封自己与全盘安全合规审计

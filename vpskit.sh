@@ -20,7 +20,7 @@ _resolve_root_dir() {
 }
 
 readonly VPSKIT_ROOT="$(_resolve_root_dir)"
-readonly VPSKIT_VERSION="1.3.0"
+readonly VPSKIT_VERSION="1.4.0"
 
 # 优先加载本地私有覆盖配置（被 .gitignore 忽略，可安全存放 Token 等敏感参数）
 if [[ -f "${VPSKIT_ROOT}/config/local.conf" ]]; then
@@ -93,6 +93,7 @@ CLI_KOMARI_IGNORE_CERT=""
 CLI_SRV_DOMAIN=""
 CLI_SUI_ADMIN=""
 CLI_SUI_SUB_PATH=""
+CLI_N100_TS_IP=""
 
 show_help() {
     cat <<EOF
@@ -106,6 +107,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
+  --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
@@ -135,6 +137,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --srv-domain <example.com>                预渲染 /srv Nginx 与 s-ui 片段所用的主域名
   --sui-admin <username>                    预渲染 s-ui 管理域单账号放行规则所用的唯一管理员用户名
   --sui-sub-path </sub/>                    预渲染订阅防扫片段所用的订阅路径前缀 (默认: /sub/)
+  --n100-ts-ip <100.x.y.z>                  预渲染 N100 Prometheus 跨节点采集只读白名单的 Tailscale IP
   -y, --yes, --non-interactive              非交互模式运行（使用默认值/CLI参数）
   --skip-ssh-confirm                        跳过改 SSH 端口后的人工新窗口确认门禁（仅限确信安全组已放行时使用）
   --force-os                                在非 Debian 13 (trixie) 系统上强制放行运行
@@ -184,6 +187,10 @@ parse_args() {
                 ;;
             --npm-reset-pw)
                 ACTION_MODE="npm-reset-pw"
+                shift
+                ;;
+            --cpa-plugins|--cpa-sync-plugins)
+                ACTION_MODE="cpa-plugins"
                 shift
                 ;;
             --audit)
@@ -285,6 +292,10 @@ parse_args() {
                 CLI_SUI_SUB_PATH="${2:-}"
                 shift 2
                 ;;
+            --n100-ts-ip)
+                CLI_N100_TS_IP="${2:-}"
+                shift 2
+                ;;
             -y|--yes|--non-interactive)
                 NON_INTERACTIVE="true"
                 shift
@@ -367,6 +378,7 @@ run_interactive_menu() {
         printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[a]%b 深度安全与架构合规审计  %b(--audit: 野生端口/双栈防绕过/0600 权限巡检)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[n]%b NPMplus 密码无损重置    %b(--npm-reset-pw: 自动查库邮箱并重置密码)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[c]%b CPA 只读插件同步与校验  %b(--cpa-plugins: SHA256 强校验拉取并锁死 root:20030)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[p]%b Docker 容器端口公网放行 %b(ufw route 快捷面板)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b 查看服务器全景状态看板  %b(99-status)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[r]%b 备份快照查看与一键回滚  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -390,6 +402,7 @@ run_interactive_menu() {
             b|B) firewall_bans_interactive_menu ;;
             a|A) run_module_security_audit ;;
             n|N) srv_npmplus_reset_password ;;
+            c|C) srv_cpa_sync_plugins ;;
             p|P) firewall_manage_docker_ports_menu ;;
             9) run_module_status ;;
             r|R)
@@ -447,6 +460,10 @@ main() {
         npm-reset-pw)
             require_root
             srv_npmplus_reset_password
+            ;;
+        cpa-plugins)
+            require_root
+            srv_cpa_sync_plugins
             ;;
         audit)
             require_root

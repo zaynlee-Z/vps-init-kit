@@ -188,6 +188,17 @@ run_module_security_audit() {
                 fi
             fi
 
+            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
+                local col_ports col_nets
+                col_ports="$(docker port cpa-session-collector 2>/dev/null || true)"
+                col_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' cpa-session-collector 2>/dev/null || true)"
+                if [[ -n "$col_ports" ]] || grep -qw 'net_core' <<< "$col_nets"; then
+                    _audit_fail "cpa-session-collector 突破了私有网桥隔离 (ports=${col_ports:-none}, nets=${col_nets})"
+                else
+                    _audit_pass "cpa-session-collector 严格限制于 net_cpa_internal 私有网桥且零端口暴露"
+                fi
+            fi
+
             local cname expected_ip actual_ip
             for item in "npmplus:${NPM_NET_IP:-}" "s-ui:${SUI_NET_IP:-}" "warp:${WARP_NET_IP:-}"; do
                 cname="${item%%:*}"
@@ -204,7 +215,7 @@ run_module_security_audit() {
             done
         fi
 
-        # 5. 机密文件 0600 最小权限核查
+        # 5. 机密文件 0600 最小权限与 CPA 只读插件防篡改核查
         local bad_perms=() f mode
         shopt -s nullglob
         for f in /srv/ops/ports.env /srv/README.md /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
@@ -217,6 +228,17 @@ run_module_security_audit() {
             _audit_pass "全部 /srv 机密配置、片段与 .env 权限严格锁定为 0600"
         else
             _audit_fail "发现非 0600 权限的敏感文件: ${bad_perms[*]}"
+        fi
+
+        if [[ -d "/srv/data/cpa/plugins" ]]; then
+            local p_owner p_writable
+            p_owner="$(stat -c '%u:%g' /srv/data/cpa/plugins 2>/dev/null || echo "")"
+            p_writable="$(find /srv/data/cpa/plugins \( -not -user root -o -perm /022 \) -print -quit 2>/dev/null || true)"
+            if [[ "$p_owner" == "0:20030" && -z "$p_writable" ]]; then
+                _audit_pass "03-cpa 原生插件目录严格锁死 root:20030 只读防篡改边界"
+            else
+                _audit_fail "03-cpa 插件目录存在非 root 属主或组/全局写权限 (${p_owner}, 违规项: ${p_writable:-无})"
+            fi
         fi
     fi
 

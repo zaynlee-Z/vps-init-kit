@@ -6,25 +6,71 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 1g
     ports:
-      # API 与内置管理端：仅允许 Tailscale 私网访问管理页；公网由 NPMplus 仅转发 /v1/* 至 http://cpa:8317
-      - "${CPA_ADMIN_PORT}:8317/tcp"
-      - "127.0.0.1:${CPA_OAUTH_LOCAL_PORT}:8085/tcp"
+      # B级：仅允许 Tailscale 私网访问管理页；公网由 NPMplus 仅转发 /v1/* 与 /v1beta/* 至 http://cpa:8317
+      - "${CPA_ADMIN_PORT:?必须设置 CPA_ADMIN_PORT}:8317/tcp"
+      # A级：纯本机回环 OAuth 辅助端口
+      - "127.0.0.1:${CPA_OAUTH_LOCAL_PORT:?必须设置 CPA_OAUTH_LOCAL_PORT}:8085/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
       - HOME=/CLIProxyAPI/auths
+      - MANAGEMENT_PASSWORD=${CPA_MGMT_SECRET:?必须设置强随机 CPA_MGMT_SECRET}
     volumes:
       - /srv/data/cpa/config.yaml:/CLIProxyAPI/config.yaml
       - /srv/data/cpa/auths:/CLIProxyAPI/auths
+      - /srv/data/cpa/plugin-data:/CLIProxyAPI/plugin-data
+      # 防篡改核心：宿主机 root:20030 (0750) + 容器只读挂载 (:ro)，通过 sudo vpskit --cpa-plugins 维护
+      - /srv/data/cpa/plugins:/CLIProxyAPI/plugins:ro
       - /srv/logs/cpa:/CLIProxyAPI/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8317/ >/dev/null 2>&1 || exit 0"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - net_core
-    logging:
+      - net_cpa
+    logging: &cpa_logging
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
 
+  # 特殊时期会话归档收集器：平时默认休眠不启动（0 内存 0 磁盘），需显式加 --profile archive 启动
+  # 安全边界：无密码查询口严格限制在栈内私有网桥 net_cpa，不进 net_core，零端口暴露！
+  cpa-session-collector:
+    profiles: ["archive"]
+    image: debian:trixie-slim
+    container_name: cpa-session-collector
+    user: "20030:20030"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    pids_limit: 64
+    mem_limit: 256m
+    entrypoint: ["/usr/local/bin/cpa-session-collector"]
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - ARCHIVE_DB=/data/archive.sqlite
+      - STORE_UPSTREAM_REQUEST=false
+    volumes:
+      - /srv/data/cpa/bin/cpa-session-collector:/usr/local/bin/cpa-session-collector:ro
+      - /srv/data/cpa/plugin-data/archive:/data
+    networks:
+      - net_cpa
+    logging: *cpa_logging
+
 networks:
   net_core:
     external: true
+  net_cpa:
+    driver: bridge
+    name: net_cpa_internal

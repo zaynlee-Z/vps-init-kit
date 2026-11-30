@@ -371,8 +371,8 @@ _explain_npmplus_ban_for_ip() {
             st = substr(seg, qpos + 1)
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", st)
 
-            # 仅统计异常/拦截状态码
-            if (st ~ /^(401|403|404|429|444|451)$/) {
+            # 仅统计异常/拦截状态码（429 正常限流与 499 主动断流已豁免不封禁）
+            if (st ~ /^(40[0-8]|41[0-9]|42[0-8]|431|444|451)$/) {
                 hit++
                 last_ts = substr($1, 2) " " substr($2, 1, length($2)-1)
                 host = $3
@@ -385,11 +385,13 @@ _explain_npmplus_ban_for_ip() {
                 if (st == "444" && host ~ /^ops-/) reasons["非白名单探测管理后台(444)"]++
                 else if (st == "444" && host ~ /^sub\./) reasons["探测非订阅路径(444)"]++
                 else if (st == "444") reasons["未匹配泛解析默认站/非法路径(444)"]++
-                else if (st == "401") reasons["缺少或错误Bearer鉴权(401)"]++
+                else if (st == "400") reasons["畸形请求或违规URL传Key(400)"]++
+                else if (st == "401") reasons["缺少或错误API凭证头(401)"]++
                 else if (st == "403") reasons["权限拒绝/WAF或地区拦截(403)"]++
+                else if (st == "405") reasons["非法HTTP方法探测(405)"]++
                 else if (st == "451") reasons["GeoIP地区访问限制(451)"]++
                 else if (st == "404") reasons["高频目录/敏感文件扫描(404)"]++
-                else if (st == "429") reasons["触发高频速率限制(429)"]++
+                else reasons["异常4xx客户端探测(" st ")"]++
             }
         }
     }

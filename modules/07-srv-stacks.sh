@@ -157,18 +157,28 @@ EOF
             log_ok "已为已有档案增量补充 08-warp 与固定内网 IP: NPM=${NPM_NET_IP}, s-ui=${SUI_NET_IP}, WARP=${WARP_NET_IP} (本地调试 127.0.0.1:${WARP_LOCAL_PORT})"
         fi
 
-        # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀的持久化与 CLI 覆盖
+        # 兼容平滑升级：增量补齐 N100 Prometheus 专属只读采集令牌与 N100 Tailscale IP
+        if [[ -z "${PROM_SCRAPE_TOKEN:-}" ]]; then
+            PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
+            _upsert_ports_env_var "PROM_SCRAPE_TOKEN" "$PROM_SCRAPE_TOKEN"
+            log_ok "已为已有档案增量生成 N100 Prometheus 专属只读令牌 (PROM_SCRAPE_TOKEN)"
+        fi
+
+        # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀 / N100 TS IP 的持久化与 CLI 覆盖
         [[ -n "${CLI_SRV_DOMAIN:-}" ]] && SRV_DOMAIN="$CLI_SRV_DOMAIN"
         [[ -n "${CLI_SUI_ADMIN:-}" ]] && SUI_ADMIN_USER="$CLI_SUI_ADMIN"
         [[ -n "${CLI_SUI_SUB_PATH:-}" ]] && SUI_SUB_PATH="$(_normalize_sub_path "$CLI_SUI_SUB_PATH")"
+        [[ -n "${CLI_N100_TS_IP:-}" ]] && N100_TS_IP="$CLI_N100_TS_IP"
 
         SRV_DOMAIN="${SRV_DOMAIN:-example.com}"
         SUI_ADMIN_USER="${SUI_ADMIN_USER:-YOUR_ADMIN_USER}"
         SUI_SUB_PATH="$(_normalize_sub_path "${SUI_SUB_PATH:-/sub/}")"
+        N100_TS_IP="${N100_TS_IP:-100.64.0.254}"
 
         _upsert_ports_env_var "SRV_DOMAIN" "$SRV_DOMAIN"
         _upsert_ports_env_var "SUI_ADMIN_USER" "$SUI_ADMIN_USER"
         _upsert_ports_env_var "SUI_SUB_PATH" "$SUI_SUB_PATH"
+        _upsert_ports_env_var "N100_TS_IP" "$N100_TS_IP"
         return 0
     fi
 
@@ -201,6 +211,7 @@ EOF
     SRV_DOMAIN="${CLI_SRV_DOMAIN:-example.com}"
     SUI_ADMIN_USER="${CLI_SUI_ADMIN:-YOUR_ADMIN_USER}"
     SUI_SUB_PATH="$(_normalize_sub_path "${CLI_SUI_SUB_PATH:-/sub/}")"
+    N100_TS_IP="${CLI_N100_TS_IP:-100.64.0.254}"
 
     if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
         [[ -z "${CLI_SRV_DOMAIN:-}" ]] && prompt_input "请输入你的主域名以预渲染配置片段 (留空回车用 example.com)" "example.com" SRV_DOMAIN
@@ -214,6 +225,7 @@ EOF
 
     CPA_API_KEY="sk-cpa-$(_gen_secret_hex 20)"
     CPA_MGMT_SECRET="$(_gen_secret_hex 20)"
+    PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
     VW_ADMIN_TOKEN="$(_gen_secret_hex 24)"
 
     (
@@ -250,14 +262,16 @@ NPM_NET_IP=${NPM_NET_IP}
 SUI_NET_IP=${SUI_NET_IP}
 WARP_NET_IP=${WARP_NET_IP}
 
-# [业务域名与 s-ui 路由片段渲染参数]
+# [业务域名、s-ui 路由与 N100 监控穿透边界参数]
 SRV_DOMAIN="${SRV_DOMAIN}"
 SUI_ADMIN_USER="${SUI_ADMIN_USER}"
 SUI_SUB_PATH="${SUI_SUB_PATH}"
+N100_TS_IP="${N100_TS_IP}"
 
 # [初始随机高强度密钥]
 CPA_API_KEY="${CPA_API_KEY}"
 CPA_MGMT_SECRET="${CPA_MGMT_SECRET}"
+PROM_SCRAPE_TOKEN="${PROM_SCRAPE_TOKEN}"
 VW_ADMIN_TOKEN="${VW_ADMIN_TOKEN}"
 EOF
     )
@@ -306,27 +320,157 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o root -g root "${SRV_ROOT}/data/s-ui/db"
     install -d -m 0700 -o root -g root "${SRV_ROOT}/data/s-ui/cert"
 
-    # 03-cpa (UID 20030)
+    # 03-cpa (UID 20030 业务状态可写 + root:20030 插件二进制只读防篡改)
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/auths"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/manager-plus"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/archive"
+    install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
+    install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
     install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/logs/cpa"
+    local write_cpa_cfg="false"
     if [[ ! -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
+        write_cpa_cfg="true"
+    elif ! grep -q '^plugins:' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null && \
+         (grep -q '^# CLIProxyAPI (CPA) 初始安全配置' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null || [[ "${SYNC_SRV_TEMPLATES:-false}" == "true" ]]); then
+        [[ -z "${CURRENT_BACKUP_DIR:-}" ]] && backup_init_session "cpa-config-upgrade"
+        backup_register_target "${SRV_ROOT}/data/cpa/config.yaml"
+        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 7 插件安全加固版配置..."
+        write_cpa_cfg="true"
+    fi
+
+    if [[ "$write_cpa_cfg" == "true" ]]; then
         cat > "${SRV_ROOT}/data/cpa/config.yaml" <<EOF
-# CLIProxyAPI (CPA) 初始安全配置 (0600, UID 20030)
+# CLIProxyAPI (CPA) 生产安全与 7 插件协同配置 (0600, UID 20030)
+host: ""
 port: 8317
 auth-dir: "/CLIProxyAPI/auths"
+
 remote-management:
   allow-remote: true
-  secret-key: "${CPA_MGMT_SECRET}"
-disable-control-panel: false
+  secret-key: "" # 由环境变量 MANAGEMENT_PASSWORD 强口令保护
+  disable-control-panel: false
+
+# 管理员本人应急根密钥（熟人日常调用请在 cpa-key-policy 面板手动签发独立 cpa_xxx 子密钥）
 api-keys:
   - "${CPA_API_KEY}"
-request-retry: 3
+
+# 安全基线与统计开关
+ws-auth: true
+usage-statistics-enabled: true
 debug: false
+logging-to-file: false
+logs-max-total-size-mb: 30
+error-logs-max-files: 5
+pprof:
+  enable: false
+
+# 原生多号容灾自愈与长思考流式保活
+request-retry: 3
+max-retry-interval: 30
+quota-exceeded:
+  switch-project: true
+  switch-preview-model: true
+routing:
+  strategy: "round-robin"
+  session-affinity: false
+streaming:
+  keepalive-seconds: 15
+  bootstrap-retries: 1
+nonstream-keepalive-interval: 15
+
+# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取校验安装 .so）
+plugins:
+  enabled: true
+  dir: "/CLIProxyAPI/plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json"
+    - "https://cdn.jsdelivr.net/gh/xinghaix/CLIProxyAPI-Plugins-Store@cdn/registry-v2.json"
+  configs:
+    # [1] 熟人子密钥分权、单人 RPM 限流、日/周预算封顶与平滑权重轮询
+    cpa-key-policy:
+      enabled: true
+      priority: 100
+      state_file: "/CLIProxyAPI/plugin-data/key-policy/state.json"
+      global_weighted_round_robin: true
+
+    # [2] Gitleaks 敏感信息出站原地脱敏（保护私钥/Token/手机号/邮箱）
+    privacyfilter:
+      enabled: true
+      priority: 80
+      gitleaks_toml: ""
+      skip_models: []
+      skip_formats: []
+
+    # [3] 多账号 5h/周剩余配额均衡器（动态写回 Priority 与 Weight 供 cpa-key-policy 调度）
+    quota-pacer:
+      enabled: true
+      priority: 30
+      auto_apply: false # 首日可在面板预览打分，确认符合预期后改为 true 开启全自动托管
+      provider_scope: "all"
+      antigravity_model_group: "gemini"
+      interval: "15m"
+      immediate_probe_limit: 30
+      max_concurrency: 4
+      active_group_size: 10
+
+    # [4] 同进程本地 SQLite 用量成本报表、响应模型防降级监测与 Codex 窗口唤醒
+    cpa-manager-plus:
+      enabled: true
+      priority: 10
+      data_dir: "/CLIProxyAPI/plugin-data/manager-plus"
+
+    # [5] Prometheus 指标导出（预装休眠；打通家里 N100 采集时改为 true）
+    cpa-prometheus:
+      enabled: false
+      priority: 5
+      quota-refresh-interval: "5m"
+      include-disabled: false
+      max-concurrency: 4
+
+    # [6] 会话归档（预装休眠；特殊时期配合 docker compose --profile archive up -d 改为 true）
+    cpa-session-archive:
+      enabled: false
+      priority: -90
+      endpoint: "http://cpa-session-collector:8080"
+      queue_size: 64
+      max_body_bytes: 16777216
+      timeout: "10s"
+      store_upstream_request: false
+
+    # [7] 纯内存实时在途请求、重试与 Sub-agent 拓扑看板
+    live-routes:
+      enabled: true
+      priority: -100
 EOF
         chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
         chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
     fi
+
+    # 注册 03-cpa 归档库每日自动 GC 与 15GiB 磁盘红线清理守护任务 (守护 20GB 预算上限)
+    write_file_idempotent "/etc/cron.daily/vpskit-cpa-archive-gc" 0755 <<'EOF' || true
+#!/usr/bin/env bash
+# Managed by vps-init-kit: CPA session archive online GC & 15GiB ceiling guard
+set -euo pipefail
+ARCHIVE_DIR="/srv/data/cpa/plugin-data/archive"
+MAX_KB=$((15 * 1024 * 1024))
+
+[[ -d "$ARCHIVE_DIR" ]] || exit 0
+
+if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
+    docker exec cpa wget -qO- --post-data='' http://cpa-session-collector:8080/v1/maintenance/gc >/dev/null 2>&1 || true
+fi
+
+CUR_KB="$(du -sk "$ARCHIVE_DIR" 2>/dev/null | awk '{print $1}')"
+if [[ "${CUR_KB:-0}" -gt "$MAX_KB" ]]; then
+    logger -t vpskit-cpa-gc "WARN: CPA session archive exceeded 15GiB (${CUR_KB} KB), rotating archive files..."
+    docker stop cpa-session-collector >/dev/null 2>&1 || true
+    rm -f "${ARCHIVE_DIR}"/archive.sqlite*
+    rm -rf "${ARCHIVE_DIR}"/blobs/* 2>/dev/null || true
+fi
+EOF
 
     # 04-komari (UID 20040)
     install -d -m 0750 -o 20040 -g 20040 "${SRV_ROOT}/data/komari"
@@ -381,11 +525,17 @@ _render_srv_snippet() {
     local safe_domain="${SRV_DOMAIN:-example.com}"
     local safe_admin="${SUI_ADMIN_USER:-YOUR_ADMIN_USER}"
     local safe_sub="${SUI_SUB_PATH:-/sub/}"
+    local safe_n100_ip="${N100_TS_IP:-100.64.0.254}"
+    local safe_prom_tok="${PROM_SCRAPE_TOKEN:-}"
+    local safe_cpa_mgmt="${CPA_MGMT_SECRET:-}"
 
     # 剥离可能破坏 sed 分隔符的字符
     safe_domain="${safe_domain//[|&\\]/}"
     safe_admin="${safe_admin//[|&\\]/}"
     safe_sub="${safe_sub//[|&\\]/}"
+    safe_n100_ip="${safe_n100_ip//[|&\\]/}"
+    safe_prom_tok="${safe_prom_tok//[|&\\]/}"
+    safe_cpa_mgmt="${safe_cpa_mgmt//[|&\\]/}"
 
     (
         umask 077
@@ -396,6 +546,9 @@ _render_srv_snippet() {
             -e "s|__SRV_DOMAIN__|${safe_domain}|g" \
             -e "s|__SUI_ADMIN_USER__|${safe_admin}|g" \
             -e "s|__SUI_SUB_PATH__|${safe_sub}|g" \
+            -e "s|__N100_TS_IP__|${safe_n100_ip}|g" \
+            -e "s|__PROM_SCRAPE_TOKEN__|${safe_prom_tok}|g" \
+            -e "s|__CPA_MGMT_SECRET__|${safe_cpa_mgmt}|g" \
             "$src" > "$dst"
     )
     chmod 0600 "$dst"
@@ -496,7 +649,9 @@ TZ=${SRV_TZ}
 CLI_PROXY_IMAGE=docker.io/eceasy/cli-proxy-api:latest
 CPA_ADMIN_PORT=${CPA_ADMIN_PORT}
 CPA_OAUTH_LOCAL_PORT=${CPA_OAUTH_LOCAL_PORT}
+CPA_MGMT_SECRET=${CPA_MGMT_SECRET}
 EOF
+    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_MGMT_SECRET" "${CPA_MGMT_SECRET}"
 
     _write_env_once "${SRV_ROOT}/stacks/04-komari/.env" <<EOF
 TZ=${SRV_TZ}
@@ -637,6 +792,7 @@ _setup_tailscale_ufw_and_fail2ban() {
 
         write_file_idempotent "/etc/fail2ban/jail.d/10-vpskit-npmplus.local" 0644 <<EOF || true
 # Managed by vps-init-kit: Ban scanners on Docker 80/443 (ufw route) without locking host SSH
+# 豁免正常 200/204/304、正常限流 429 与客户端停止生成 499；2 分钟内触发 10 次异常 4xx/444 立即封禁
 [npmplus-scan]
 enabled = true
 backend = auto
@@ -646,8 +802,8 @@ logpath = /srv/logs/npmplus/*access.log
 banaction = vpskit-ufw-docker
 banaction_allports = vpskit-ufw-docker
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 172.16.0.0/12 ${self_ip} ${self_ip6}
-maxretry = 15
-findtime = 5m
+maxretry = 10
+findtime = 2m
 bantime = 12h
 bantime.increment = true
 bantime.maxtime = 4w
@@ -754,7 +910,16 @@ sudo vpskit --npm-reset-pw
 # 4. 深度安全与架构合规审计
 sudo vpskit --audit
 
-# 5. 验证 08-warp 隧道与 IPv6 出口状态
+# 5. 一键从官方源拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件
+sudo vpskit --cpa-plugins
+
+# 6. [特殊时期按需启用] 开启/关闭 03-cpa 会话归档收集器 (平时保持休眠 0 占用)
+# 开启：先修改 /srv/data/cpa/config.yaml 中 cpa-session-archive.enabled 为 true，再执行：
+# cd /srv/stacks/03-cpa && docker compose --profile archive up -d && docker restart cpa
+# 关闭：将 enabled 改回 false 后执行：
+# cd /srv/stacks/03-cpa && docker compose --profile archive stop && docker restart cpa
+
+# 7. 验证 08-warp 隧道与 IPv6 出口状态
 source /srv/ops/ports.env
 curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.com/cdn-cgi/trace | grep -E 'ip=|loc=|warp='
 \`\`\`
@@ -777,9 +942,11 @@ curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.c
 - **07-derper 私有中转** : DERP=\`${DERP_PORT}/tcp\` | STUN=\`${DERP_STUN_PORT}/udp\`
 - **08-warp 内网代理**   : 容器间调用 \`${WARP_NET_IP}:1080\` | 宿主机回环调试 \`127.0.0.1:${WARP_LOCAL_PORT}\`
 
-### 3. 本机初始高强度随机密钥
-- **CPA 调用 API Key**       : \`${CPA_API_KEY}\`
-- **CPA 远程管理 Secret**    : \`${CPA_MGMT_SECRET}\`
+### 3. 本机初始高强度随机密钥与跨节点监控边界
+- **CPA 应急根 API Key**   : \`${CPA_API_KEY}\` *(日常熟人分权请用 cpa-key-policy 签发子密钥)*
+- **CPA 远程管理 Secret**  : \`${CPA_MGMT_SECRET}\`
+- **N100 允许采集源 IP**   : \`${N100_TS_IP}\` *(修改请运行 \`sudo vpskit --init-srv --n100-ts-ip <IP>\`)*
+- **N100 Prometheus Token**: \`${PROM_SCRAPE_TOKEN}\` *(只读指标入口: \`https://ops-cpa.${SRV_DOMAIN}/prom-metrics\`)*
 - **Vaultwarden Admin Token**: \`${VW_ADMIN_TOKEN}\`
 
 ### 4. Tailscale 私有 DERP ACL 配置片段 (\`07-derper\`)
@@ -927,4 +1094,197 @@ for db in sorted(glob.glob('/srv/data/npmplus/**/*.sqlite', recursive=True)):
     fi
     unset new_pw new_pw_confirm
     log_ok "NPMplus 账号 (${target_email}) 密码重置成功！"
+}
+
+# ==============================================================================
+# 03-cpa 宿主机特权只读插件拉取、SHA256 强校验与锁权安装器 (vpskit --cpa-plugins)
+# 设计原则：cpa 容器进程永不拥有 /CLIProxyAPI/plugins 写权限 (:ro)；
+#           所有 .so 动态库与 collector 二进制仅在宿主机由 root 校验哈希后原子替换并锁死 root:20030 (0640/0750)。
+# ==============================================================================
+srv_cpa_sync_plugins() {
+    require_root
+    detect_os
+    log_step "03-cpa 原生插件宿主机安全拉取、SHA256 校验与只读锁权"
+
+    local goarch=""
+    case "${CPU_ARCH}" in
+        amd64|x86_64)  goarch="amd64" ;;
+        arm64|aarch64) goarch="arm64" ;;
+        *) die "当前 CPU 架构 (${CPU_ARCH}) 暂不支持预编译 CPA 原生插件 (仅支持 amd64/arm64)。" ;;
+    esac
+
+    local cmd
+    for cmd in curl jq unzip sha256sum; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            log_info "检测到缺少依赖工具 '${cmd}'，正在自动补装..."
+            apt_update_safe
+            apt_install_safe curl jq unzip coreutils
+            break
+        fi
+    done
+
+    _ensure_service_uid 20030 svc_cpa
+    local plugin_root="${SRV_ROOT}/data/cpa/plugins"
+    local target_so_dir="${plugin_root}/linux/${goarch}"
+    local target_bin_dir="${SRV_ROOT}/data/cpa/bin"
+    install -d -m 0750 -o root -g 20030 "$plugin_root"
+    install -d -m 0750 -o root -g 20030 "${plugin_root}/linux"
+    install -d -m 0750 -o root -g 20030 "$target_so_dir"
+    install -d -m 0750 -o root -g 20030 "$target_bin_dir"
+
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${tmp_dir}'" RETURN
+
+    local official_plugins=(
+        "cpa-key-policy|origin652/cpa-plugin-key-policy"
+        "privacyfilter|rheodev/cpa-plugin-privacyfilter"
+        "quota-pacer|xg1990/quota-pacer"
+        "live-routes|Roomen/cpa-live-routes"
+        "cpa-prometheus|giovannirco/cpa-prometheus-plugin"
+        "cpa-session-archive|linonetwo/cpa-session-archive"
+    )
+
+    local ok_cnt=0 fail_cnt=0
+    local entry pid repo rel_json tag_name zip_name zip_url sum_url exp_sha act_sha so_found
+
+    # 1. 拉取并校验官方商店 6 款 GitHub Release 插件 (+ session-collector 独立二进制)
+    for entry in "${official_plugins[@]}"; do
+        pid="${entry%%|*}"
+        repo="${entry#*|}"
+        log_info "正在查询 [${pid}] (${repo}) 最新 Release 元数据..."
+
+        rel_json="$(curl -fsSL --retry 3 -H "User-Agent: vps-init-kit/${VPSKIT_VERSION:-1.3}" \
+            "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null || true)"
+        if [[ -z "$rel_json" ]]; then
+            log_warn "无法获取 ${repo} Release 信息（可能受 GitHub API 速率限制），跳过 ${pid}。"
+            fail_cnt=$((fail_cnt + 1))
+            continue
+        fi
+
+        tag_name="$(jq -r '.tag_name // empty' <<< "$rel_json")"
+        read -r zip_name zip_url <<< "$(jq -r --arg arch "$goarch" \
+            '.assets[] | select(.name | test("_linux_" + $arch + "\\.zip$")) | "\(.name) \(.browser_download_url)"' \
+            <<< "$rel_json" | head -n 1)"
+
+        local sum_urls=() u
+        while IFS= read -r u; do
+            [[ -n "$u" ]] && sum_urls+=("$u")
+        done < <(jq -r '.assets[] | select(.name == "SHA256SUMS" or .name == "checksums.txt") | .browser_download_url' <<< "$rel_json")
+
+        if [[ -z "$zip_url" || "${#sum_urls[@]}" -eq 0 ]]; then
+            log_warn "[${pid}] 未找到适配 linux/${goarch} 的 zip 资产或 checksums 文件，跳过。"
+            fail_cnt=$((fail_cnt + 1))
+            continue
+        fi
+
+        : > "${tmp_dir}/${pid}.sums"
+        for u in "${sum_urls[@]}"; do
+            curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$u" >> "${tmp_dir}/${pid}.sums" 2>/dev/null || true
+            printf '\n' >> "${tmp_dir}/${pid}.sums"
+        done
+
+        if ! curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$zip_url" -o "${tmp_dir}/${zip_name}" || \
+           [[ ! -s "${tmp_dir}/${pid}.sums" ]]; then
+            log_warn "[${pid}] 下载资产失败，跳过。"
+            fail_cnt=$((fail_cnt + 1))
+            continue
+        fi
+
+        exp_sha="$(awk -v fn="$zip_name" '$2 == fn || $2 == "*"fn || $2 ~ "/"fn"$" {print $1; exit}' "${tmp_dir}/${pid}.sums")"
+        act_sha="$(sha256sum "${tmp_dir}/${zip_name}" | awk '{print $1}')"
+        if [[ -z "$exp_sha" || "${act_sha,,}" != "${exp_sha,,}" ]]; then
+            log_err "[${pid}] SHA-256 校验失败！(预期: ${exp_sha:-未知}, 实际: ${act_sha})，已拦截防篡改！"
+            fail_cnt=$((fail_cnt + 1))
+            continue
+        fi
+
+        install -d -m 0700 "${tmp_dir}/ext_${pid}"
+        unzip -oq "${tmp_dir}/${zip_name}" -d "${tmp_dir}/ext_${pid}"
+        so_found="$(find "${tmp_dir}/ext_${pid}" -type f -name "*.so" | head -n 1)"
+        if [[ -z "$so_found" ]]; then
+            log_warn "[${pid}] 解压包内未检索到 .so 动态库，跳过。"
+            fail_cnt=$((fail_cnt + 1))
+            continue
+        fi
+
+        rm -f "${target_so_dir}/${pid}"*.so "${plugin_root}/${pid}"*.so
+        install -m 0640 -o root -g 20030 "$so_found" "${target_so_dir}/$(basename "$so_found")"
+        ok_cnt=$((ok_cnt + 1))
+        log_ok "[${pid} ${tag_name}] SHA-256 校验通过 -> 已只读锁权写入 ${target_so_dir}/$(basename "$so_found")"
+
+        # 顺带同步 cpa-session-archive 配套的 collector 独立二进制（供特殊时期 --profile archive 使用）
+        if [[ "$pid" == "cpa-session-archive" ]]; then
+            local col_name="cpa-session-collector-linux-${goarch}"
+            local col_url col_exp col_act
+            col_url="$(jq -r --arg cn "$col_name" '.assets[] | select(.name == $cn) | .browser_download_url' <<< "$rel_json" | head -n 1)"
+            if [[ -n "$col_url" ]]; then
+                if curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$col_url" -o "${tmp_dir}/${col_name}"; then
+                    col_exp="$(awk -v fn="$col_name" '$2 == fn || $2 == "*"fn || $2 ~ "/"fn"$" {print $1; exit}' "${tmp_dir}/${pid}.sums")"
+                    col_act="$(sha256sum "${tmp_dir}/${col_name}" | awk '{print $1}')"
+                    if [[ -n "$col_exp" && "${col_act,,}" == "${col_exp,,}" ]]; then
+                        install -m 0750 -o root -g 20030 "${tmp_dir}/${col_name}" "${target_bin_dir}/cpa-session-collector"
+                        log_ok "[cpa-session-collector ${tag_name}] SHA-256 校验通过 -> 已写入 ${target_bin_dir}/cpa-session-collector"
+                    else
+                        log_warn "[cpa-session-collector] SHA-256 校验未通过，未更新二进制。"
+                    fi
+                fi
+            fi
+        fi
+    done
+
+    # 2. 拉取并校验 xinghaix v2 商店中的 cpa-manager-plus 本地 SQLite Runtime 插件
+    log_info "正在查询 [cpa-manager-plus] (xinghaix v2 registry) 最新元数据..."
+    local v2_json="" mp_ver="" mp_url="" mp_sha="" mp_act="" mp_so=""
+    v2_json="$(curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" \
+        "https://cdn.jsdelivr.net/gh/xinghaix/CLIProxyAPI-Plugins-Store@cdn/registry-v2.json" 2>/dev/null || \
+        curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" \
+        "https://raw.githubusercontent.com/xinghaix/CLIProxyAPI-Plugins-Store/main/registry-v2.json" 2>/dev/null || true)"
+
+    if [[ -n "$v2_json" ]]; then
+        mp_ver="$(jq -r '.plugins[] | select(.id == "cpa-manager-plus") | .version // empty' <<< "$v2_json" | head -n 1)"
+        read -r mp_url mp_sha <<< "$(jq -r --arg arch "$goarch" \
+            '.plugins[] | select(.id == "cpa-manager-plus") | .install.artifacts[] | select(.goos == "linux" and .goarch == $arch) | "\(.url) \(.sha256)"' \
+            <<< "$v2_json" | head -n 1)"
+        if [[ -n "$mp_url" && -n "$mp_sha" ]] && \
+           curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$mp_url" -o "${tmp_dir}/cpa-manager-plus.zip"; then
+            mp_act="$(sha256sum "${tmp_dir}/cpa-manager-plus.zip" | awk '{print $1}')"
+            if [[ "${mp_act,,}" == "${mp_sha,,}" ]]; then
+                install -d -m 0700 "${tmp_dir}/ext_mp"
+                unzip -oq "${tmp_dir}/cpa-manager-plus.zip" -d "${tmp_dir}/ext_mp"
+                mp_so="$(find "${tmp_dir}/ext_mp" -type f -name "*.so" | head -n 1)"
+                if [[ -n "$mp_so" ]]; then
+                    rm -f "${target_so_dir}/cpa-manager-plus"*.so "${plugin_root}/cpa-manager-plus"*.so
+                    install -m 0640 -o root -g 20030 "$mp_so" "${target_so_dir}/$(basename "$mp_so")"
+                    ok_cnt=$((ok_cnt + 1))
+                    log_ok "[cpa-manager-plus v${mp_ver}] SHA-256 校验通过 -> 已只读锁权写入 ${target_so_dir}/$(basename "$mp_so")"
+                fi
+            else
+                log_err "[cpa-manager-plus] SHA-256 校验失败！(预期: ${mp_sha}, 实际: ${mp_act})，已拦截！"
+                fail_cnt=$((fail_cnt + 1))
+            fi
+        else
+            log_warn "[cpa-manager-plus] 下载或解析失败。"
+            fail_cnt=$((fail_cnt + 1))
+        fi
+    else
+        log_warn "无法获取 xinghaix registry-v2.json，跳过 cpa-manager-plus。"
+        fail_cnt=$((fail_cnt + 1))
+    fi
+
+    # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库 0640)
+    chown -R root:20030 "$plugin_root" "$target_bin_dir"
+    find "$plugin_root" -type d -exec chmod 0750 {} +
+    find "$plugin_root" -type f -exec chmod 0640 {} +
+
+    echo ""
+    log_info "CPA 插件同步汇总: 成功=${ok_cnt} | 失败/跳过=${fail_cnt} (目录锁死 root:20030 只读)"
+
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa'; then
+        if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "检测到 cpa 容器正在运行，是否立即重启以加载最新插件动态库？" "y"; then
+            docker restart cpa >/dev/null
+            log_ok "cpa 容器已平滑重启并加载最新只读插件。"
+        fi
+    fi
 }
