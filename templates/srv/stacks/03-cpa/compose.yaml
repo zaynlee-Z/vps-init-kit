@@ -48,6 +48,43 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # 旁路用量持久化与配额监控面板（独立容器零接触 OAuth 文件，同源挂载于 ops-cpa.<主域名>/keeper/）
+  cpa-keeper:
+    image: ${CPA_KEEPER_IMAGE:-ghcr.io/willxup/cpa-usage-keeper:latest}
+    container_name: cpa-keeper
+    user: "20030:20030"
+    # 直接启动 Go 二进制绕过默认 entrypoint 的 chown/su-exec，实现纯非特权 20030:20030 + cap_drop ALL 运行
+    entrypoint: ["/app/cpa-usage-keeper"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 256m
+    ports:
+      # B级：Tailscale 私网直连备份入口，公网由 UFW DOCKER-USER 100% 隐身丢弃
+      - "${CPA_KEEPER_PORT:?必须设置 CPA_KEEPER_PORT}:8080/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - WORK_DIR=/data
+      - APP_BASE_PATH=/keeper
+      - CPA_BASE_URL=http://cpa:8317
+      - CPA_MANAGEMENT_KEY=${CPA_MGMT_SECRET:?必须设置 CPA_MGMT_SECRET}
+      - AUTH_ENABLED=true
+      - LOGIN_PASSWORD=${KEEPER_LOGIN_PASSWORD:?必须设置 KEEPER_LOGIN_PASSWORD}
+      - TRUSTED_PROXY_CIDRS=${NPM_NET_IP:-172.22.0.10}/32
+      - RANKING_ENABLED=false
+      - CPA_REQUEST_LOG_ACCESS_ENABLED=false
+    volumes:
+      - /srv/data/cpa/plugin-data/keeper:/data
+    networks:
+      - net_core
+      - net_cpa
+    depends_on:
+      - cpa
+    logging: *cpa_logging
+
   # 特殊时期会话归档收集器：平时默认休眠不启动（0 内存 0 磁盘），需显式加 --profile archive 启动
   # 安全边界：无密码查询口严格限制在栈内私有网桥 net_cpa，不进 net_core，零端口暴露！
   cpa-session-collector:

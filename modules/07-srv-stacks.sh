@@ -164,6 +164,29 @@ EOF
             log_ok "已为已有档案增量生成 N100 Prometheus 专属只读令牌 (PROM_SCRAPE_TOKEN)"
         fi
 
+        # 兼容平滑升级：增量补齐 cpa-usage-keeper 高位管理端口与登录密码
+        if [[ -z "${CPA_KEEPER_PORT:-}" || -z "${KEEPER_LOGIN_PASSWORD:-}" ]]; then
+            detect_ssh_state
+            _USED_PORTS_SESSION=(
+                "${CURRENT_SSH_PORT:-22}"
+                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
+                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
+                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_OAUTH_LOCAL_PORT:-0}"
+                "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}" "${FB_PORT:-0}"
+                "${DERP_PORT:-0}" "${DERP_STUN_PORT:-0}" "${WARP_LOCAL_PORT:-0}"
+            )
+            if [[ -z "${CPA_KEEPER_PORT:-}" ]]; then
+                CPA_KEEPER_PORT="$(_pick_unused_high_port)"
+                _upsert_ports_env_var "CPA_KEEPER_PORT" "$CPA_KEEPER_PORT"
+                log_ok "已为已有档案增量分配 cpa-usage-keeper 私网高位端口: ${CPA_KEEPER_PORT}/tcp"
+            fi
+            if [[ -z "${KEEPER_LOGIN_PASSWORD:-}" ]]; then
+                KEEPER_LOGIN_PASSWORD="$(_gen_secret_hex 16)"
+                _upsert_ports_env_var "KEEPER_LOGIN_PASSWORD" "$KEEPER_LOGIN_PASSWORD"
+                log_ok "已为已有档案增量生成 cpa-usage-keeper 登录密码 (KEEPER_LOGIN_PASSWORD)"
+            fi
+        fi
+
         # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀 / N100 TS IP 的持久化与 CLI 覆盖
         [[ -n "${CLI_SRV_DOMAIN:-}" ]] && SRV_DOMAIN="$CLI_SRV_DOMAIN"
         [[ -n "${CLI_SUI_ADMIN:-}" ]] && SUI_ADMIN_USER="$CLI_SUI_ADMIN"
@@ -196,6 +219,7 @@ EOF
     SUI_HY2_PORT="$(_pick_unused_high_port)"
     SUI_ANYTLS_PORT="$(_pick_unused_high_port)"
     CPA_ADMIN_PORT="$(_pick_unused_high_port)"
+    CPA_KEEPER_PORT="$(_pick_unused_high_port)"
     CPA_OAUTH_LOCAL_PORT="$(_pick_unused_high_port)"
     KOMARI_LOCAL_PORT="$(_pick_unused_high_port)"
     VW_LOCAL_PORT="$(_pick_unused_high_port)"
@@ -225,6 +249,7 @@ EOF
 
     CPA_API_KEY="sk-cpa-$(_gen_secret_hex 20)"
     CPA_MGMT_SECRET="$(_gen_secret_hex 20)"
+    KEEPER_LOGIN_PASSWORD="$(_gen_secret_hex 16)"
     PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
     VW_ADMIN_TOKEN="$(_gen_secret_hex 24)"
 
@@ -239,6 +264,7 @@ DOCKGE_PORT=${DOCKGE_PORT}
 NPM_ADMIN_PORT=${NPM_ADMIN_PORT}
 SUI_PANEL_PORT=${SUI_PANEL_PORT}
 CPA_ADMIN_PORT=${CPA_ADMIN_PORT}
+CPA_KEEPER_PORT=${CPA_KEEPER_PORT}
 FB_PORT=${FB_PORT}
 
 # [C级 公网代理入站随机高位端口 (s-ui)]
@@ -271,6 +297,7 @@ N100_TS_IP="${N100_TS_IP}"
 # [初始随机高强度密钥]
 CPA_API_KEY="${CPA_API_KEY}"
 CPA_MGMT_SECRET="${CPA_MGMT_SECRET}"
+KEEPER_LOGIN_PASSWORD="${KEEPER_LOGIN_PASSWORD}"
 PROM_SCRAPE_TOKEN="${PROM_SCRAPE_TOKEN}"
 VW_ADMIN_TOKEN="${VW_ADMIN_TOKEN}"
 EOF
@@ -326,7 +353,9 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/static"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/manager-plus"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/backups"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/logs"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-pacer"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/archive"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
@@ -389,7 +418,6 @@ plugins:
   dir: "/CLIProxyAPI/plugins"
   store-sources:
     - "https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json"
-    - "https://cdn.jsdelivr.net/gh/xinghaix/CLIProxyAPI-Plugins-Store@cdn/registry-v2.json"
   configs:
     # [1] 熟人子密钥分权、单人 RPM 限流、日/周预算封顶与平滑权重轮询
     cpa-key-policy:
@@ -419,11 +447,11 @@ plugins:
       max_concurrency: 4
       active_group_size: 10
 
-    # [4] 同进程本地 SQLite 用量成本报表、响应模型防降级监测与 Codex 窗口唤醒
-    cpa-manager-plus:
+    # [4] 官方 Keeper 桥接插件（侧边栏同源内嵌 cpa-usage-keeper 面板，需搭配 cpa-keeper 容器）
+    keeper:
       enabled: true
       priority: 10
-      data_dir: "/CLIProxyAPI/plugin-data/manager-plus"
+      keeper_url: "https://ops-cpa.${SRV_DOMAIN}/keeper/"
 
     # [5] Prometheus 指标导出（预装休眠；打通家里 N100 采集时改为 true）
     cpa-prometheus:
@@ -650,11 +678,19 @@ EOF
     _write_env_once "${SRV_ROOT}/stacks/03-cpa/.env" <<EOF
 TZ=${SRV_TZ}
 CLI_PROXY_IMAGE=docker.io/eceasy/cli-proxy-api:latest
+CPA_KEEPER_IMAGE=ghcr.io/willxup/cpa-usage-keeper:latest
 CPA_ADMIN_PORT=${CPA_ADMIN_PORT}
+CPA_KEEPER_PORT=${CPA_KEEPER_PORT}
 CPA_OAUTH_LOCAL_PORT=${CPA_OAUTH_LOCAL_PORT}
+NPM_NET_IP=${NPM_NET_IP}
 CPA_MGMT_SECRET=${CPA_MGMT_SECRET}
+KEEPER_LOGIN_PASSWORD=${KEEPER_LOGIN_PASSWORD}
 EOF
+    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_IMAGE" "ghcr.io/willxup/cpa-usage-keeper:latest"
+    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_PORT" "${CPA_KEEPER_PORT}"
+    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "NPM_NET_IP" "${NPM_NET_IP}"
     _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_MGMT_SECRET" "${CPA_MGMT_SECRET}"
+    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "KEEPER_LOGIN_PASSWORD" "${KEEPER_LOGIN_PASSWORD}"
 
     _write_env_once "${SRV_ROOT}/stacks/04-komari/.env" <<EOF
 TZ=${SRV_TZ}
@@ -888,12 +924,13 @@ _generate_srv_runbook() {
    - \`ops-dg.<你的主域名>\` -> \`http://dockge:5001\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
    - \`ops-npm.<你的主域名>\` -> \`https://npmplus:81\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
    - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | 开 WebSockets | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
-   - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`)
+   - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`，并同源挂载 \`/keeper/\` 用量面板)
    - \`sub.<你的主域名>\` -> \`http://s-ui:2096\` | Advanced 粘贴 \`sui-sub-guard.conf\` *(⚠️ 务必与 s-ui 订阅路径前缀一致)*
    - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`
    - \`pan.<你的主域名>\` -> \`http://filebrowser:8080\` | **不贴**管理白名单（公网正常访问与分享；开 Disable Request Buffering）
-3. **03-cpa 后台登录、上游绑号与熟人分发子 Key 流程**：
+3. **03-cpa 后台登录、Keeper 用量面板、上游绑号与熟人分发子 Key 流程**：
    - 通过 Tailscale (\`http://${ts_ip}:${CPA_ADMIN_PORT}/management.html\`) 或挂本机 \`s-ui\` 唯一管理员节点打开 \`https://ops-cpa.${SRV_DOMAIN}\`，输入底部附录的 **CPA 远程管理 Secret** 登录。
+   - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **给熟人发码**：点侧栏 \`Plugins -> CPA Key Policy\`，新建子密钥（设备注、RPM、日/周限额与允许模型），将一次性生成的 \`cpa_...\` 发给熟人（客户端填 \`https://api.${SRV_DOMAIN}/v1\`，切勿再把 \`cpa_...\` 写回 \`config.yaml\`）。
    - **开启自动均衡**：在 \`Plugins -> Quota Pacer\` 核对各账号剩余额度打分正常后，将 \`/srv/data/cpa/config.yaml\` 中 \`auto_apply: false\` 改为 \`true\` 并 \`docker restart cpa\`。
@@ -943,6 +980,7 @@ curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.c
 - **01-npmplus 管理后台**: \`https://${ts_ip}:${NPM_ADMIN_PORT}\` *(HTTPS 自签证书)*
 - **02-s-ui 节点面板**   : \`http://${ts_ip}:${SUI_PANEL_PORT}/app/\`
 - **03-cpa 管理面板**    : \`http://${ts_ip}:${CPA_ADMIN_PORT}/management.html\`
+- **03-cpa Keeper 面板** : \`http://${ts_ip}:${CPA_KEEPER_PORT}/keeper/\` *(同源域名: \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`)*
 - **06-filebrowser 调试**: \`http://${ts_ip}:${FB_PORT}\` *(公网共享请走 NPMplus 443 反代)*
 
 ### 2. 公网已放行端口与内网固定地址
@@ -954,6 +992,7 @@ curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.c
 ### 3. 本机初始高强度随机密钥与跨节点监控边界
 - **CPA 应急根 API Key**   : \`${CPA_API_KEY}\` *(日常熟人分权请用 cpa-key-policy 签发子密钥)*
 - **CPA 远程管理 Secret**  : \`${CPA_MGMT_SECRET}\`
+- **Keeper 登录密码**      : \`${KEEPER_LOGIN_PASSWORD}\`
 - **N100 允许采集源 IP**   : \`${N100_TS_IP}\` *(修改请运行 \`sudo vpskit --init-srv --n100-ts-ip <IP>\`)*
 - **N100 Prometheus Token**: \`${PROM_SCRAPE_TOKEN}\` *(只读指标入口: \`https://ops-cpa.${SRV_DOMAIN}/prom-metrics\`)*
 - **Vaultwarden Admin Token**: \`${VW_ADMIN_TOKEN}\`
@@ -1011,7 +1050,7 @@ run_module_srv_stacks() {
     printf '  %-24s : %s/tcp | net_core=%s (双救援)\n' "01-npmplus 后台端口" "$NPM_ADMIN_PORT" "$NPM_NET_IP"
     printf '  %-24s : %s/tcp | net_core=%s (双救援)\n' "02-s-ui 管理面板端口" "$SUI_PANEL_PORT" "$SUI_NET_IP"
     printf '  %-24s : Reality=%s/tcp | Hy2=%s/udp | AnyTLS=%s/tcp\n' "02-s-ui 预放行节点端口" "$SUI_REALITY_PORT" "$SUI_HY2_PORT" "$SUI_ANYTLS_PORT"
-    printf '  %-24s : %s/tcp (双救援: TS私网 + s-ui管理员域)\n' "03-cpa 管理端口" "$CPA_ADMIN_PORT"
+    printf '  %-24s : CPA=%s/tcp | Keeper=%s/tcp (双救援: TS私网 + s-ui管理员域)\n' "03-cpa 管理与 Keeper" "$CPA_ADMIN_PORT" "$CPA_KEEPER_PORT"
     printf '  %-24s : 公网经 NPMplus 443 反代共享 | TS直连=%s/tcp\n' "06-filebrowser 共享网盘" "$FB_PORT"
     printf '  %-24s : DERP=%s/tcp | STUN=%s/udp (防白嫖已开)\n' "07-derper 私有中转端口" "$DERP_PORT" "$DERP_STUN_PORT"
     printf '  %-24s : %s:1080 (内网) | 127.0.0.1:%s (调试)\n' "08-warp 独立出口代理" "$WARP_NET_IP" "$WARP_LOCAL_PORT"
@@ -1150,6 +1189,7 @@ srv_cpa_sync_plugins() {
         "cpa-key-policy|origin652/cpa-plugin-key-policy"
         "privacyfilter|rheodev/cpa-plugin-privacyfilter"
         "quota-pacer|xg1990/quota-pacer"
+        "keeper|Willxup/cpa-plugin-usage-keeper"
         "live-routes|Roomen/cpa-live-routes"
         "cpa-prometheus|giovannirco/cpa-prometheus-plugin"
         "cpa-session-archive|linonetwo/cpa-session-archive"
@@ -1158,7 +1198,7 @@ srv_cpa_sync_plugins() {
     local ok_cnt=0 fail_cnt=0
     local entry pid repo rel_json tag_name zip_name zip_url sum_url exp_sha act_sha so_found
 
-    # 1. 拉取并校验官方商店 6 款 GitHub Release 插件 (+ session-collector 独立二进制)
+    # 1. 拉取并校验官方商店全套 7 款 GitHub Release 插件 (+ session-collector 独立二进制)
     for entry in "${official_plugins[@]}"; do
         pid="${entry%%|*}"
         repo="${entry#*|}"
@@ -1243,43 +1283,11 @@ srv_cpa_sync_plugins() {
         fi
     done
 
-    # 2. 拉取并校验 xinghaix v2 商店中的 cpa-manager-plus 本地 SQLite Runtime 插件
-    log_info "正在查询 [cpa-manager-plus] (xinghaix v2 registry) 最新元数据..."
-    local v2_json="" mp_ver="" mp_url="" mp_sha="" mp_act="" mp_so=""
-    v2_json="$(curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" \
-        "https://cdn.jsdelivr.net/gh/xinghaix/CLIProxyAPI-Plugins-Store@cdn/registry-v2.json" 2>/dev/null || \
-        curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" \
-        "https://raw.githubusercontent.com/xinghaix/CLIProxyAPI-Plugins-Store/main/registry-v2.json" 2>/dev/null || true)"
-
-    if [[ -n "$v2_json" ]]; then
-        mp_ver="$(jq -r '.plugins[] | select(.id == "cpa-manager-plus") | .version // empty' <<< "$v2_json" | head -n 1)"
-        read -r mp_url mp_sha <<< "$(jq -r --arg arch "$goarch" \
-            '.plugins[] | select(.id == "cpa-manager-plus") | .install.artifacts[] | select(.goos == "linux" and .goarch == $arch) | "\(.url) \(.sha256)"' \
-            <<< "$v2_json" | head -n 1)"
-        if [[ -n "$mp_url" && -n "$mp_sha" ]] && \
-           curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$mp_url" -o "${tmp_dir}/cpa-manager-plus.zip"; then
-            mp_act="$(sha256sum "${tmp_dir}/cpa-manager-plus.zip" | awk '{print $1}')"
-            if [[ "${mp_act,,}" == "${mp_sha,,}" ]]; then
-                install -d -m 0700 "${tmp_dir}/ext_mp"
-                unzip -oq "${tmp_dir}/cpa-manager-plus.zip" -d "${tmp_dir}/ext_mp"
-                mp_so="$(find "${tmp_dir}/ext_mp" -type f -name "*.so" | head -n 1)"
-                if [[ -n "$mp_so" ]]; then
-                    rm -f "${target_so_dir}/cpa-manager-plus"*.so "${plugin_root}/cpa-manager-plus"*.so
-                    install -m 0640 -o root -g 20030 "$mp_so" "${target_so_dir}/$(basename "$mp_so")"
-                    ok_cnt=$((ok_cnt + 1))
-                    log_ok "[cpa-manager-plus v${mp_ver}] SHA-256 校验通过 -> 已只读锁权写入 ${target_so_dir}/$(basename "$mp_so")"
-                fi
-            else
-                log_err "[cpa-manager-plus] SHA-256 校验失败！(预期: ${mp_sha}, 实际: ${mp_act})，已拦截！"
-                fail_cnt=$((fail_cnt + 1))
-            fi
-        else
-            log_warn "[cpa-manager-plus] 下载或解析失败。"
-            fail_cnt=$((fail_cnt + 1))
-        fi
-    else
-        log_warn "无法获取 xinghaix registry-v2.json，跳过 cpa-manager-plus。"
-        fail_cnt=$((fail_cnt + 1))
+    # 2. 清理已弃用的旧第三方 cpa-manager-plus 动态库（已由官方 keeper + cpa-usage-keeper 容器替代）
+    if compgen -G "${target_so_dir}/cpa-manager-plus*.so" >/dev/null 2>&1 || \
+       compgen -G "${plugin_root}/cpa-manager-plus*.so" >/dev/null 2>&1; then
+        rm -f "${target_so_dir}/cpa-manager-plus"*.so "${plugin_root}/cpa-manager-plus"*.so
+        log_info "已清理旧版 cpa-manager-plus 动态库（已切换为官方 keeper 桥接插件 + cpa-keeper 容器）。"
     fi
 
     # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库 0640)

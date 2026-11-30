@@ -29,7 +29,7 @@
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
-   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将 7 大插件（`cpa-key-policy` / `privacyfilter` / `quota-pacer` / `cpa-manager-plus` / `live-routes` 及预装休眠的 `cpa-prometheus` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
+   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将全套 7 款官方插件（`cpa-key-policy` / `privacyfilter` / `quota-pacer` / `keeper` / `live-routes` 及预装休眠的 `cpa-prometheus` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`），并预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
 
 ---
@@ -164,7 +164,7 @@ sudo vpskit --audit
 
 1. **NPMplus 站点与鉴权避坑（关键）**：
    - **切勿启用 NPMplus Access List (HTTP Basic Auth)**：两个站点的 `Access List` 均须保持 `Publicly Accessible`。开启 Basic Auth 会占用 `Authorization` 请求头，导致 CPA 管理后台 JS 无限弹 `401` 密码框、AI 客户端 Bearer/API-Key 鉴权全部失效！真实白名单与鉴权由 `[Advanced]` 代码块强制接管。
-   - **管理端 `ops-cpa.<主域名>` -> `http://cpa:8317`**：勾选 `WebSockets Support`、开启 `Disable Response Buffering`、绑定泛域名 SSL 证书，在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/admin-cpa-guard.conf`（仅 Tailscale 与本机 `s-ui` 唯一管理员账号可达，陌生人静默 `444`；同时内置 `/prom-metrics` 供家里 N100 只读 Token 置换采集）。
+   - **管理端 `ops-cpa.<主域名>` -> `http://cpa:8317`**：勾选 `WebSockets Support`、开启 `Disable Response Buffering`、绑定泛域名 SSL 证书，在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/admin-cpa-guard.conf`（仅 Tailscale 与本机 `s-ui` 唯一管理员账号可达，陌生人静默 `444`；内置同源 `/keeper/` 转发至 `cpa-keeper` 供 `keeper` 侧边栏内嵌，及 `/prom-metrics` 供家里 N100 只读 Token 置换采集）。
    - **推理口 `api.<主域名>` -> `http://cpa:8317`**：**必开 `Disable Response Buffering`**（防 SSE 流式卡顿），**切勿勾选 `Block Common Exploits`**（防止熟人代码 Prompt 中的 SQL/Shell 触发误杀 `403`），在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/cpa-v1-guard.conf`（仅放行带合法凭证头的 `/v1/*` 与 `/v1beta/*`）。
 2. **后台绑号与子密钥分发**：
    - 使用 `/srv/ops/ports.env` 中的 `CPA_MGMT_SECRET` 登录 `https://ops-cpa.<主域名>/management.html`，在 `OAuth Providers` 中通过粘贴回调 URL 添加 Antigravity / Claude / Codex 账号。

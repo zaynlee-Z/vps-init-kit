@@ -164,7 +164,7 @@ run_module_security_audit() {
 
         local leaked_admin=()
         local p
-        for p in "${DOCKGE_PORT:-}" "${NPM_ADMIN_PORT:-}" "${SUI_PANEL_PORT:-}" "${CPA_ADMIN_PORT:-}" "${FB_PORT:-}"; do
+        for p in "${DOCKGE_PORT:-}" "${NPM_ADMIN_PORT:-}" "${SUI_PANEL_PORT:-}" "${CPA_ADMIN_PORT:-}" "${CPA_KEEPER_PORT:-}" "${FB_PORT:-}"; do
             [[ -z "$p" ]] && continue
             if grep -qE "(^|[[:space:]])${p}/tcp[[:space:]]+ALLOW" <<< "$ufw_out"; then
                 leaked_admin+=("$p")
