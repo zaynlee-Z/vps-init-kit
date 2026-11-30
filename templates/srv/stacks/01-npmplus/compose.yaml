@@ -19,6 +19,10 @@ services:
       - PUID=20010
       - PGID=20010
       - ACME_EMAIL=${ACME_EMAIL:-admin@example.com}
+      # 禁用 NPMplus 默认的 shortlived (6天空Subject/Gen-Y YE2) 证书，改用标准 classic RSA 兼容全平台 AI 客户端
+      - ACME_PROFILE=none
+      - ACME_KEY_TYPE=rsa
+      - ACME_KEY_SIZE=2048
       - DISABLE_HTTP=true
       - LOGROTATE=true
       - NGINX_LOAD_GEOIP2_MODULE=true
