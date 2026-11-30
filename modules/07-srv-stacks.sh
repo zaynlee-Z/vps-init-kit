@@ -978,7 +978,8 @@ _generate_srv_runbook() {
    cd /srv/stacks/02-s-ui && docker compose up -d
    cd /srv/stacks/08-warp && docker compose up -d
    # 后续业务组件按需启动（启动后再在 NPMplus 中 Enable 对应反代站点）：
-   # cd /srv/stacks/03-cpa && docker compose up -d
+   # 03-cpa 默认已开启会话归档，需加 --profile archive 一并拉起 cpa、cpa-keeper 与 collector：
+   # cd /srv/stacks/03-cpa && docker compose --profile archive up -d
    # cd /srv/stacks/04-komari && docker compose up -d
    # cd /srv/stacks/05-vaultwarden && docker compose up -d
    # cd /srv/stacks/06-filebrowser && docker compose up -d
@@ -1010,7 +1011,7 @@ _generate_srv_runbook() {
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **给熟人发码**：点侧栏 \`Plugins -> CPA Key Policy\`，新建子密钥（设备注、RPM、日/周限额与允许模型），将一次性生成的 \`cpa_...\` 发给熟人（客户端填 \`https://api.${SRV_DOMAIN}/v1\`，切勿再把 \`cpa_...\` 写回 \`config.yaml\`）。
-   - **均衡、告警与客户端审计**：\`Quota Pacer\` 已开启 \`auto_apply: true\`，每 15 分钟自动按剩余额度写回 \`Priority/Weight\`；\`Lamplighter\` 可在侧栏设置页直接填写 Bark/Telegram Webhook 与 5h 自动点火开关；\`Client Guard\` 默认 \`log-only\` 只观察不拦截，确认各熟人客户端后再按需切 \`enforce\`。
+   - **均衡、防漏、保护与告警协同**：\`Quota Pacer\`（\`auto_apply: true\`）每 15 分钟自动写回 \`Priority/Weight\`；\`cpa-reductant\`（已预生成 \`hmac.key\`）负责出站脱敏与流式回程还原；\`codex-switch-guard\`（\`strip\`）保障 Codex 多号切路由续接；\`antigravity-proactive-refresh\` 主动提前续期防 \`401\`；\`Lamplighter\` 可在侧栏设置页填写 Bark/Telegram Webhook 与 5h 自动点火；\`Client Guard\` 默认 \`log-only\` 只观察不拦截，确认后再按需切 \`enforce\`。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
@@ -1036,11 +1037,11 @@ sudo vpskit --audit
 # 5. 一键从官方源拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件
 sudo vpskit --cpa-plugins
 
-# 6. [特殊时期按需启用] 开启/关闭 03-cpa 会话归档收集器 (平时保持休眠 0 占用)
-# 开启：先修改 /srv/data/cpa/config.yaml 中 cpa-session-archive.enabled 为 true，再执行：
+# 6. [按需启停] 关闭/重新开启 03-cpa 会话归档收集器 (默认已开启并受每日 15GiB GC 红线守护)
+# 关闭：先修改 /srv/data/cpa/config.yaml 中 cpa-session-archive.enabled 为 false，再执行（务必指定服务名防停掉 cpa/cpa-keeper）：
+# cd /srv/stacks/03-cpa && docker compose --profile archive stop cpa-session-collector && docker restart cpa
+# 开启：将 enabled 改回 true 后执行：
 # cd /srv/stacks/03-cpa && docker compose --profile archive up -d && docker restart cpa
-# 关闭：将 enabled 改回 false 后执行：
-# cd /srv/stacks/03-cpa && docker compose --profile archive stop && docker restart cpa
 
 # 7. 验证 08-warp 隧道与 IPv6 出口状态
 source /srv/ops/ports.env
