@@ -354,6 +354,15 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/client-guard"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant"
+    # 预生成 32 字节强随机 HMAC 持久化密钥（cpa-reductant 在首次命中脱敏前不会自动落盘，但 UI 会 stat 检查 >=32 字节）
+    if [[ ! -s "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key" ]]; then
+        (
+            umask 077
+            head -c 32 /dev/urandom > "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
+        )
+        chown 20030:20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
+        chmod 0600 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
+    fi
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-switch-guard"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-pacer"
