@@ -841,7 +841,7 @@ _generate_srv_runbook() {
    - **非管理员节点用户**：在 \`s-ui\` 路由层直接 \`reject\` 拦截，无法触达管理域与内网 IP。
 2. **公开/共享业务服务（经 NPMplus 443 公网 HTTPS 暴露，外网可正常访问）**
    - **02-s-ui 订阅服务** (\`http://s-ui:2096\`)：配 \`sui-sub-guard.conf\` 仅放行订阅路径前缀。
-   - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\` 仅放行带 Bearer Key 的 \`/v1/*\`。
+   - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\` 仅放行带合法凭证头（Bearer / x-api-key / x-goog-api-key）的 \`/v1/*\` 与 \`/v1beta/*\`。
    - **04-komari / 05-vaultwarden / 06-filebrowser 共享网盘** (\`http://filebrowser:8080\`)：通过 NPMplus 反代普通三级域名（如 \`pan.<你的域名>\`，**不贴**管理白名单），外网可直接访问与使用分享链接。
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
@@ -881,14 +881,20 @@ _generate_srv_runbook() {
      --sui-sub-path </自定义订阅前缀/>
    \`\`\`
 2. **NPMplus 站点配置对照表**（共用 \`*.<你的主域名>\` 泛域名证书，Cloudflare 设为灰云仅 DNS，\`Settings -> Default Site\` 设为 \`444\`）：
-   - \`ops-dg.<你的主域名>\` -> \`http://dockge:5001\` | Advanced 粘贴 \`admin-rescue-guard.conf\`
-   - \`ops-npm.<你的主域名>\` -> \`https://npmplus:81\` | Advanced 粘贴 \`admin-rescue-guard.conf\`
-   - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
-   - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`, 开 Disable Response Buffering)
+   - **⚠️ 鉴权铁律**：所有站点的 \`Access List\` 均保持 \`Publicly Accessible\`（**切勿启用 NPMplus Basic Auth 密码弹窗**，否则会覆盖 \`Authorization: Bearer\` 头导致后台无限 401 弹窗及 AI 客户端报错；真白名单与鉴权由下方 Advanced 代码块接管）。
+   - \`ops-dg.<你的主域名>\` -> \`http://dockge:5001\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
+   - \`ops-npm.<你的主域名>\` -> \`https://npmplus:81\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
+   - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | 开 WebSockets | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
+   - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`)
    - \`sub.<你的主域名>\` -> \`http://s-ui:2096\` | Advanced 粘贴 \`sui-sub-guard.conf\` *(⚠️ 务必与 s-ui 订阅路径前缀一致)*
-   - \`api.<你的主域名>\` -> \`http://cpa:8317\` | Advanced 粘贴 \`cpa-v1-guard.conf\`
+   - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`
    - \`pan.<你的主域名>\` -> \`http://filebrowser:8080\` | **不贴**管理白名单（公网正常访问与分享；开 Disable Request Buffering）
-3. **s-ui 路由一键导入**：
+3. **03-cpa 后台登录、上游绑号与熟人分发子 Key 流程**：
+   - 通过 Tailscale (\`http://${ts_ip}:${CPA_ADMIN_PORT}/management.html\`) 或挂本机 \`s-ui\` 唯一管理员节点打开 \`https://ops-cpa.${SRV_DOMAIN}\`，输入底部附录的 **CPA 远程管理 Secret** 登录。
+   - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
+   - **给熟人发码**：点侧栏 \`Plugins -> CPA Key Policy\`，新建子密钥（设备注、RPM、日/周限额与允许模型），将一次性生成的 \`cpa_...\` 发给熟人（客户端填 \`https://api.${SRV_DOMAIN}/v1\`，切勿再把 \`cpa_...\` 写回 \`config.yaml\`）。
+   - **开启自动均衡**：在 \`Plugins -> Quota Pacer\` 核对各账号剩余额度打分正常后，将 \`/srv/data/cpa/config.yaml\` 中 \`auto_apply: false\` 改为 \`true\` 并 \`docker restart cpa\`。
+4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
 

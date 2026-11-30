@@ -158,7 +158,19 @@ sudo vpskit --audit
   sudo vpskit --deny-docker-port 80/tcp
   ```
 
-### 5. 配置快照查看与一键回滚
+### 5. `03-cpa` NPMplus 反代鉴权与插件开荒指南
+
+`03-cpa` 容器启动后，按以下规范在 NPMplus 中配置反代与下游分发（详细本机密钥与预渲染代码见服务器 `/srv/README.md` 及 `/srv/ops/nginx-snippets/`）：
+
+1. **NPMplus 站点与鉴权避坑（关键）**：
+   - **切勿启用 NPMplus Access List (HTTP Basic Auth)**：两个站点的 `Access List` 均须保持 `Publicly Accessible`。开启 Basic Auth 会占用 `Authorization` 请求头，导致 CPA 管理后台 JS 无限弹 `401` 密码框、AI 客户端 Bearer/API-Key 鉴权全部失效！真实白名单与鉴权由 `[Advanced]` 代码块强制接管。
+   - **管理端 `ops-cpa.<主域名>` -> `http://cpa:8317`**：勾选 `WebSockets Support`、开启 `Disable Response Buffering`、绑定泛域名 SSL 证书，在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/admin-cpa-guard.conf`（仅 Tailscale 与本机 `s-ui` 唯一管理员账号可达，陌生人静默 `444`；同时内置 `/prom-metrics` 供家里 N100 只读 Token 置换采集）。
+   - **推理口 `api.<主域名>` -> `http://cpa:8317`**：**必开 `Disable Response Buffering`**（防 SSE 流式卡顿），**切勿勾选 `Block Common Exploits`**（防止熟人代码 Prompt 中的 SQL/Shell 触发误杀 `403`），在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/cpa-v1-guard.conf`（仅放行带合法凭证头的 `/v1/*` 与 `/v1beta/*`）。
+2. **后台绑号与子密钥分发**：
+   - 使用 `/srv/ops/ports.env` 中的 `CPA_MGMT_SECRET` 登录 `https://ops-cpa.<主域名>/management.html`，在 `OAuth Providers` 中通过粘贴回调 URL 添加 Antigravity / Claude / Codex 账号。
+   - 在侧栏 `Plugins -> CPA Key Policy` 为熟人逐个签发独立 `cpa_...` 子密钥（限定 RPM、日/周预算与模型范围）；在 `Quota Pacer` 预览打分无误后将 `/srv/data/cpa/config.yaml` 中 `auto_apply` 改为 `true` 重启 `cpa` 即开启 5h 额度全自动均衡。
+
+### 6. 配置快照查看与一键回滚
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：
 
 ```bash
