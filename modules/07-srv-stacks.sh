@@ -547,8 +547,16 @@ MAX_KB=$((15 * 1024 * 1024))
 
 [[ -d "$ARCHIVE_DIR" ]] || exit 0
 
+was_running="false"
 if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
-    docker exec cpa wget -qO- --post-data='' http://cpa-session-collector:8080/v1/maintenance/gc >/dev/null 2>&1 || true
+    was_running="true"
+    docker exec cpa sh -c '
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsS -m 30 -X POST http://cpa-session-collector:8080/v1/maintenance/gc
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO- -T 30 --post-data="" http://cpa-session-collector:8080/v1/maintenance/gc
+        fi
+    ' >/dev/null 2>&1 || true
 fi
 
 CUR_KB="$(du -sk "$ARCHIVE_DIR" 2>/dev/null | awk '{print $1}')"
@@ -557,6 +565,9 @@ if [[ "${CUR_KB:-0}" -gt "$MAX_KB" ]]; then
     docker stop cpa-session-collector >/dev/null 2>&1 || true
     rm -f "${ARCHIVE_DIR}"/archive.sqlite*
     rm -rf "${ARCHIVE_DIR}"/blobs/* 2>/dev/null || true
+    if [[ "$was_running" == "true" ]]; then
+        docker start cpa-session-collector >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 
@@ -1256,8 +1267,12 @@ srv_cpa_sync_plugins() {
         "cpa-session-archive|linonetwo/cpa-session-archive"
     )
 
-    local ok_cnt=0 fail_cnt=0
+    local ok_cnt=0 fail_cnt=0 col_updated="false"
     local entry pid repo rel_json tag_name zip_name zip_url sum_url exp_sha act_sha so_found
+    local gh_auth_hdr=()
+    if [[ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]]; then
+        gh_auth_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN}}")
+    fi
 
     # 1. 拉取并校验官方商店全套 11 款 GitHub Release 插件 (+ session-collector 独立二进制)
     for entry in "${official_plugins[@]}"; do
@@ -1265,7 +1280,8 @@ srv_cpa_sync_plugins() {
         repo="${entry#*|}"
         log_info "正在查询 [${pid}] (${repo}) 最新 Release 元数据..."
 
-        rel_json="$(curl -fsSL --retry 3 -H "User-Agent: vps-init-kit/${VPSKIT_VERSION:-1.3}" \
+        rel_json="$(curl -fsSL --retry 3 -H "User-Agent: vps-init-kit/${VPSKIT_VERSION:-1.4}" \
+            "${gh_auth_hdr[@]}" \
             "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null || true)"
         if [[ -z "$rel_json" ]]; then
             log_warn "无法获取 ${repo} Release 信息（可能受 GitHub API 速率限制），跳过 ${pid}。"
@@ -1335,6 +1351,7 @@ srv_cpa_sync_plugins() {
                     col_act="$(sha256sum "${tmp_dir}/${col_name}" | awk '{print $1}')"
                     if [[ -n "$col_exp" && "${col_act,,}" == "${col_exp,,}" ]]; then
                         install -m 0750 -o root -g 20030 "${tmp_dir}/${col_name}" "${target_bin_dir}/cpa-session-collector"
+                        col_updated="true"
                         log_ok "[cpa-session-collector ${tag_name}] SHA-256 校验通过 -> 已写入 ${target_bin_dir}/cpa-session-collector"
                     else
                         log_warn "[cpa-session-collector] SHA-256 校验未通过，未更新二进制。"
@@ -1365,6 +1382,10 @@ srv_cpa_sync_plugins() {
 
     if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa'; then
         if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "检测到 cpa 容器正在运行，是否立即重启以加载最新插件动态库？" "y"; then
+            if [[ "$col_updated" == "true" ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
+                docker restart cpa-session-collector >/dev/null
+                log_ok "cpa-session-collector 容器已同步重启并加载最新归档器二进制。"
+            fi
             docker restart cpa >/dev/null
             log_ok "cpa 容器已平滑重启并加载最新只读插件。"
         fi

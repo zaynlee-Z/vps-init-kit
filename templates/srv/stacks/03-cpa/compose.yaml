@@ -98,6 +98,8 @@ services:
     cap_drop:
       - ALL
     read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     pids_limit: 64
     mem_limit: 256m
     entrypoint: ["/usr/local/bin/cpa-session-collector"]
