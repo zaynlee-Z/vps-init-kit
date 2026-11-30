@@ -29,7 +29,7 @@
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
-   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将全套 11 款官方插件（`client-guard` / `cpa-reductant` / `cpa-key-policy` / `codex-switch-guard` / `quota-auto-balance` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `live-routes` / `cpa-session-archive` 及预装休眠的 `cpa-prometheus`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`），并预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
+   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将全套 11 款官方插件（`client-guard` / `cpa-reductant` / `cpa-key-policy` / `codex-switch-guard` / `quota-pacer` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `live-routes` / `cpa-session-archive` 及预装休眠的 `cpa-prometheus`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`），并预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
 
 ---
@@ -168,7 +168,7 @@ sudo vpskit --audit
    - **推理口 `api.<主域名>` -> `http://cpa:8317`**：**必开 `Disable Response Buffering`**（防 SSE 流式卡顿），**切勿勾选 `Block Common Exploits`**（防止熟人代码 Prompt 中的 SQL/Shell 触发误杀 `403`），在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/cpa-v1-guard.conf`（仅放行带合法凭证头的 `/v1/*` 与 `/v1beta/*`）。
 2. **后台绑号与子密钥分发**：
    - 使用 `/srv/ops/ports.env` 中的 `CPA_MGMT_SECRET` 登录 `https://ops-cpa.<主域名>/management.html`，在 `OAuth Providers` 中通过粘贴回调 URL 添加 Antigravity / Claude / Codex 账号。
-   - 在侧栏 `Plugins -> CPA Key Policy` 为熟人逐个签发独立 `cpa_...` 子密钥（限定 RPM、日/周预算与模型范围）；`Quota Auto-Balance` 自动同步配额权重，`Lamplighter` 可在设置页配置 Bark/Telegram 告警与 5h 点火，`Client Guard` 默认观察模式可在确认后切换强制拦截。
+   - 在侧栏 `Plugins -> CPA Key Policy` 为熟人逐个签发独立 `cpa_...` 子密钥（限定 RPM、日/周预算与模型范围）；`Quota Pacer` 已开启 `auto_apply: true` 自动均衡配额权重，`Lamplighter` 可在设置页配置 Bark/Telegram 告警与 5h 点火，`Client Guard` 默认观察模式可在确认后切换强制拦截。
 
 ### 6. 配置快照查看与一键回滚
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：

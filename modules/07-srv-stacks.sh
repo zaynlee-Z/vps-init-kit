@@ -356,7 +356,7 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-switch-guard"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-pacer"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/lamplighter"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/backups"
@@ -365,15 +365,7 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
     install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/logs/cpa"
-    # 预建 quota-auto-balance 原始权重记录文件（防止 Docker 单文件挂载创建成目录）及只读挂载点占位文件
-    if [[ ! -f "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json" ]]; then
-        printf '{}\n' > "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
-        chown 20030:20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
-        chmod 0600 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
-    fi
-    if [[ ! -f "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json" ]]; then
-        install -m 0640 -o root -g 20030 /dev/null "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json"
-    fi
+    rm -f "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json"
     local write_cpa_cfg="false"
     if [[ ! -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
         write_cpa_cfg="true"
@@ -482,15 +474,18 @@ plugins:
       max_pending: 8192
       diagnostics: "actions"
 
-    # [5] 全渠道与 Antigravity 分模型池自动配额均衡（动态写回 Priority/Weight，并支持无损还原手工权重）
-    quota-auto-balance:
+    # [5] 多账号 5h/周剩余配额均衡器（动态写回 Priority 与 Weight 供 cpa-key-policy 调度）
+    # 注意：quota-pacer 手写解析器不支持行尾注释，切勿在下方键值后追加 # 注释
+    quota-pacer:
       enabled: true
       priority: 30
-      auto_balance_enabled: true
-      sync_interval_seconds: 900
-      priority_healthy: 0
-      priority_low: -5
-      priority_critical: -10
+      auto_apply: true
+      provider_scope: "all"
+      antigravity_model_group: "gemini"
+      interval: "15m"
+      immediate_probe_limit: 30
+      max_concurrency: 4
+      active_group_size: 10
 
     # [6] Antigravity OAuth Access Token 主动提前续期（防 Google 提前吊销触发 401）
     antigravity-proactive-refresh:
@@ -995,7 +990,7 @@ _generate_srv_runbook() {
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **给熟人发码**：点侧栏 \`Plugins -> CPA Key Policy\`，新建子密钥（设备注、RPM、日/周限额与允许模型），将一次性生成的 \`cpa_...\` 发给熟人（客户端填 \`https://api.${SRV_DOMAIN}/v1\`，切勿再把 \`cpa_...\` 写回 \`config.yaml\`）。
-   - **均衡、告警与客户端审计**：\`Quota Auto-Balance\` 默认每 15 分钟自动写回 \`Priority/Weight\`（支持一键还原手工权重）；\`Lamplighter\` 可在侧栏设置页直接填写 Bark/Telegram Webhook 与 5h 自动点火开关；\`Client Guard\` 默认 \`log-only\` 只观察不拦截，确认各熟人客户端后再按需切 \`enforce\`。
+   - **均衡、告警与客户端审计**：\`Quota Pacer\` 已开启 \`auto_apply: true\`，每 15 分钟自动按剩余额度写回 \`Priority/Weight\`；\`Lamplighter\` 可在侧栏设置页直接填写 Bark/Telegram Webhook 与 5h 自动点火开关；\`Client Guard\` 默认 \`log-only\` 只观察不拦截，确认各熟人客户端后再按需切 \`enforce\`。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
@@ -1252,7 +1247,7 @@ srv_cpa_sync_plugins() {
         "cpa-reductant|Moraxyc/cpa-reductant"
         "cpa-key-policy|origin652/cpa-plugin-key-policy"
         "codex-switch-guard|Rat0323/cpa-plugin-codex-switch-guard"
-        "quota-auto-balance|brownsoo/cpa-quota-auto-balance"
+        "quota-pacer|xg1990/quota-pacer"
         "antigravity-proactive-refresh|Senn-s-Team/cpa-antigravity-proactive-refresh"
         "lamplighter|PosvdM/cpa-plugin-lamplighter"
         "keeper|Willxup/cpa-plugin-usage-keeper"
@@ -1349,15 +1344,16 @@ srv_cpa_sync_plugins() {
         fi
     done
 
-    # 2. 清理已淘汰的旧版插件动态库（cpa-manager-plus -> keeper; privacyfilter -> cpa-reductant; quota-pacer -> quota-auto-balance）
+    # 2. 清理已淘汰的旧版插件动态库（cpa-manager-plus -> keeper; privacyfilter -> cpa-reductant; quota-auto-balance -> quota-pacer）
     local legacy_pid
-    for legacy_pid in cpa-manager-plus privacyfilter quota-pacer; do
+    for legacy_pid in cpa-manager-plus privacyfilter quota-auto-balance; do
         if compgen -G "${target_so_dir}/${legacy_pid}*.so" >/dev/null 2>&1 || \
            compgen -G "${plugin_root}/${legacy_pid}*.so" >/dev/null 2>&1; then
             rm -f "${target_so_dir}/${legacy_pid}"*.so "${plugin_root}/${legacy_pid}"*.so
             log_info "已清理已淘汰的旧插件动态库: ${legacy_pid}"
         fi
     done
+    rm -f "${plugin_root}/quota_auto_balance_originals.json"
 
     # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库与只读占位 0640)
     chown -R root:20030 "$plugin_root" "$target_bin_dir"
