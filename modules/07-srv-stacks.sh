@@ -352,15 +352,28 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/auths"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/static"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/client-guard"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-switch-guard"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/lamplighter"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/backups"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/logs"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-pacer"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/archive"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
     install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/logs/cpa"
+    # 预建 quota-auto-balance 原始权重记录文件（防止 Docker 单文件挂载创建成目录）及只读挂载点占位文件
+    if [[ ! -f "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json" ]]; then
+        printf '{}\n' > "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
+        chown 20030:20030 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
+        chmod 0600 "${SRV_ROOT}/data/cpa/plugin-data/quota-auto-balance/originals.json"
+    fi
+    if [[ ! -f "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json" ]]; then
+        install -m 0640 -o root -g 20030 /dev/null "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json"
+    fi
     local write_cpa_cfg="false"
     if [[ ! -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
         write_cpa_cfg="true"
@@ -368,13 +381,13 @@ _setup_srv_directories_and_permissions() {
          (grep -q '^# CLIProxyAPI (CPA) 初始安全配置' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null || [[ "${SYNC_SRV_TEMPLATES:-false}" == "true" ]]); then
         [[ -z "${CURRENT_BACKUP_DIR:-}" ]] && backup_init_session "cpa-config-upgrade"
         backup_register_target "${SRV_ROOT}/data/cpa/config.yaml"
-        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 7 插件安全加固版配置..."
+        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 11 插件安全加固版配置..."
         write_cpa_cfg="true"
     fi
 
     if [[ "$write_cpa_cfg" == "true" ]]; then
         cat > "${SRV_ROOT}/data/cpa/config.yaml" <<EOF
-# CLIProxyAPI (CPA) 生产安全与 7 插件协同配置 (0600, UID 20030)
+# CLIProxyAPI (CPA) 生产安全与 11 插件协同配置 (0600, UID 20030)
 host: ""
 port: 8317
 auth-dir: "/CLIProxyAPI/auths"
@@ -398,7 +411,7 @@ error-logs-max-files: 5
 pprof:
   enable: false
 
-# 原生多号容灾自愈与长思考流式保活
+# 原生多号容灾自愈、Prompt Cache 会话粘性与长思考流式保活
 request-retry: 3
 max-retry-interval: 30
 quota-exceeded:
@@ -406,54 +419,103 @@ quota-exceeded:
   switch-preview-model: true
 routing:
   strategy: "round-robin"
-  session-affinity: false
+  session-affinity: true
 streaming:
   keepalive-seconds: 15
   bootstrap-retries: 1
 nonstream-keepalive-interval: 15
 
-# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取校验安装 .so）
+# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取 SHA256 校验安装 11 款官方 .so）
 plugins:
   enabled: true
   dir: "/CLIProxyAPI/plugins"
   store-sources:
     - "https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json"
   configs:
-    # [1] 熟人子密钥分权、单人 RPM 限流、日/周预算封顶与平滑权重轮询
+    # [1] 按 API Key 识别与限制下游客户端（默认 log-only 只观察不拦截，面板确认后再按需切 enforce）
+    client-guard:
+      enabled: true
+      priority: 120
+      default_mode: "log-only"
+      default_allow:
+        - "re:^codex[_ -]"
+        - "re:^claude-cli/"
+      extra_headers:
+        - "X-Client"
+      fail_open: true
+      data_dir: "/CLIProxyAPI/plugin-data/client-guard"
+      recent_limit: 300
+
+    # [2] 可逆敏感信息脱敏（排在 cpa-key-policy 之前确保别名请求生效；流式回程自动还原，关 NER 省内存）
+    cpa-reductant:
+      enabled: true
+      priority: 110
+      secrets: true
+      personal: true
+      kinds:
+        home: false
+        userhost: false
+        ip: false
+        bucket: false
+      key_path: "/CLIProxyAPI/plugin-data/reductant/hmac.key"
+      scope_isolation: true
+      model:
+        enabled: false
+
+    # [3] 熟人子密钥分权、单人 RPM 限流、日/周预算封顶与平滑权重轮询
     cpa-key-policy:
       enabled: true
       priority: 100
       state_file: "/CLIProxyAPI/plugin-data/key-policy/state.json"
       global_weighted_round_robin: true
 
-    # [2] Gitleaks 敏感信息出站原地脱敏（保护私钥/Token/手机号/邮箱）
-    privacyfilter:
+    # [4] Codex 多号切路由安全保护（排在脱敏后做终检；strip 策略无缝剥离跨号加密状态继续故障转移）
+    codex-switch-guard:
       enabled: true
-      priority: 80
-      gitleaks_toml: ""
-      skip_models: []
-      skip_formats: []
+      priority: 60
+      route_affinity: true
+      persistence_enabled: true
+      state_file: "/CLIProxyAPI/plugin-data/codex-switch-guard/route-state-v1.json"
+      compaction_policy: "strip"
+      state_ttl: "4h"
+      max_sessions: 4096
+      max_pending: 8192
+      diagnostics: "actions"
 
-    # [3] 多账号 5h/周剩余配额均衡器（动态写回 Priority 与 Weight 供 cpa-key-policy 调度）
-    # 注意：quota-pacer 手写解析器不支持行尾注释，首日预览确认打分无误后可将 auto_apply 改为 true
-    quota-pacer:
+    # [5] 全渠道与 Antigravity 分模型池自动配额均衡（动态写回 Priority/Weight，并支持无损还原手工权重）
+    quota-auto-balance:
       enabled: true
       priority: 30
-      auto_apply: false
-      provider_scope: "all"
-      antigravity_model_group: "gemini"
-      interval: "15m"
-      immediate_probe_limit: 30
-      max_concurrency: 4
-      active_group_size: 10
+      auto_balance_enabled: true
+      sync_interval_seconds: 900
+      priority_healthy: 0
+      priority_low: -5
+      priority_critical: -10
 
-    # [4] 官方 Keeper 桥接插件（侧边栏同源内嵌 cpa-usage-keeper 面板，需搭配 cpa-keeper 容器）
+    # [6] Antigravity OAuth Access Token 主动提前续期（防 Google 提前吊销触发 401）
+    antigravity-proactive-refresh:
+      enabled: true
+      priority: 20
+      refresh_interval_seconds: 1500
+      early_refresh_seconds: 900
+
+    # [7] 多渠道 5h 窗口重置自动点火与 Bark/Telegram/Webhook 额度告警（面板可随时配置推送与点火开关）
+    lamplighter:
+      enabled: true
+      priority: 15
+      models_api_key: "${CPA_API_KEY}"
+      data_dir: "/CLIProxyAPI/plugin-data/lamplighter"
+      poll_interval_seconds: 600
+      request_timeout_seconds: 20
+      passive_skip_seconds: 60
+
+    # [8] 官方 Keeper 桥接插件（侧边栏同源内嵌 cpa-usage-keeper 面板，需搭配 cpa-keeper 容器）
     keeper:
       enabled: true
       priority: 10
       keeper_url: "https://ops-cpa.${SRV_DOMAIN}/keeper/"
 
-    # [5] Prometheus 指标导出（预装休眠；打通家里 N100 采集时改为 true）
+    # [9] Prometheus 指标导出（预装休眠；打通家里 N100 采集时改为 true）
     cpa-prometheus:
       enabled: false
       priority: 5
@@ -461,9 +523,9 @@ plugins:
       include-disabled: false
       max-concurrency: 4
 
-    # [6] 会话归档（预装休眠；特殊时期配合 docker compose --profile archive up -d 改为 true）
+    # [10] 会话归档（当前开启，需配合 docker compose --profile archive up -d；后续停用改 false 并 stop collector）
     cpa-session-archive:
-      enabled: false
+      enabled: true
       priority: -90
       endpoint: "http://cpa-session-collector:8080"
       queue_size: 64
@@ -471,7 +533,7 @@ plugins:
       timeout: "10s"
       store_upstream_request: false
 
-    # [7] 纯内存实时在途请求、重试与 Sub-agent 拓扑看板
+    # [11] 纯内存实时在途请求、重试与 Sub-agent 拓扑看板
     live-routes:
       enabled: true
       priority: -100
@@ -933,7 +995,7 @@ _generate_srv_runbook() {
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **给熟人发码**：点侧栏 \`Plugins -> CPA Key Policy\`，新建子密钥（设备注、RPM、日/周限额与允许模型），将一次性生成的 \`cpa_...\` 发给熟人（客户端填 \`https://api.${SRV_DOMAIN}/v1\`，切勿再把 \`cpa_...\` 写回 \`config.yaml\`）。
-   - **开启自动均衡**：在 \`Plugins -> Quota Pacer\` 核对各账号剩余额度打分正常后，将 \`/srv/data/cpa/config.yaml\` 中 \`auto_apply: false\` 改为 \`true\` 并 \`docker restart cpa\`。
+   - **均衡、告警与客户端审计**：\`Quota Auto-Balance\` 默认每 15 分钟自动写回 \`Priority/Weight\`（支持一键还原手工权重）；\`Lamplighter\` 可在侧栏设置页直接填写 Bark/Telegram Webhook 与 5h 自动点火开关；\`Client Guard\` 默认 \`log-only\` 只观察不拦截，确认各熟人客户端后再按需切 \`enforce\`。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
@@ -1186,9 +1248,13 @@ srv_cpa_sync_plugins() {
     trap "rm -rf '${tmp_dir}'" RETURN
 
     local official_plugins=(
+        "client-guard|Samuel-wyj/cpa-client-guard"
+        "cpa-reductant|Moraxyc/cpa-reductant"
         "cpa-key-policy|origin652/cpa-plugin-key-policy"
-        "privacyfilter|rheodev/cpa-plugin-privacyfilter"
-        "quota-pacer|xg1990/quota-pacer"
+        "codex-switch-guard|Rat0323/cpa-plugin-codex-switch-guard"
+        "quota-auto-balance|brownsoo/cpa-quota-auto-balance"
+        "antigravity-proactive-refresh|Senn-s-Team/cpa-antigravity-proactive-refresh"
+        "lamplighter|PosvdM/cpa-plugin-lamplighter"
         "keeper|Willxup/cpa-plugin-usage-keeper"
         "live-routes|Roomen/cpa-live-routes"
         "cpa-prometheus|giovannirco/cpa-prometheus-plugin"
@@ -1198,7 +1264,7 @@ srv_cpa_sync_plugins() {
     local ok_cnt=0 fail_cnt=0
     local entry pid repo rel_json tag_name zip_name zip_url sum_url exp_sha act_sha so_found
 
-    # 1. 拉取并校验官方商店全套 7 款 GitHub Release 插件 (+ session-collector 独立二进制)
+    # 1. 拉取并校验官方商店全套 11 款 GitHub Release 插件 (+ session-collector 独立二进制)
     for entry in "${official_plugins[@]}"; do
         pid="${entry%%|*}"
         repo="${entry#*|}"
@@ -1283,14 +1349,17 @@ srv_cpa_sync_plugins() {
         fi
     done
 
-    # 2. 清理已弃用的旧第三方 cpa-manager-plus 动态库（已由官方 keeper + cpa-usage-keeper 容器替代）
-    if compgen -G "${target_so_dir}/cpa-manager-plus*.so" >/dev/null 2>&1 || \
-       compgen -G "${plugin_root}/cpa-manager-plus*.so" >/dev/null 2>&1; then
-        rm -f "${target_so_dir}/cpa-manager-plus"*.so "${plugin_root}/cpa-manager-plus"*.so
-        log_info "已清理旧版 cpa-manager-plus 动态库（已切换为官方 keeper 桥接插件 + cpa-keeper 容器）。"
-    fi
+    # 2. 清理已淘汰的旧版插件动态库（cpa-manager-plus -> keeper; privacyfilter -> cpa-reductant; quota-pacer -> quota-auto-balance）
+    local legacy_pid
+    for legacy_pid in cpa-manager-plus privacyfilter quota-pacer; do
+        if compgen -G "${target_so_dir}/${legacy_pid}*.so" >/dev/null 2>&1 || \
+           compgen -G "${plugin_root}/${legacy_pid}*.so" >/dev/null 2>&1; then
+            rm -f "${target_so_dir}/${legacy_pid}"*.so "${plugin_root}/${legacy_pid}"*.so
+            log_info "已清理已淘汰的旧插件动态库: ${legacy_pid}"
+        fi
+    done
 
-    # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库 0640)
+    # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库与只读占位 0640)
     chown -R root:20030 "$plugin_root" "$target_bin_dir"
     find "$plugin_root" -type d -exec chmod 0750 {} +
     find "$plugin_root" -type f -exec chmod 0640 {} +
