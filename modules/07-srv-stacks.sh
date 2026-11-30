@@ -323,6 +323,7 @@ _setup_srv_directories_and_permissions() {
     # 03-cpa (UID 20030 业务状态可写 + root:20030 插件二进制只读防篡改)
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/auths"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/static"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/key-policy"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/manager-plus"

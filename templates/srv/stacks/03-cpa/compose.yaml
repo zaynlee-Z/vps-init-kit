@@ -3,6 +3,9 @@ services:
     image: ${CLI_PROXY_IMAGE:-docker.io/eceasy/cli-proxy-api:latest}
     container_name: cpa
     user: "20030:20030"
+    # 将配置文件指向可写数据目录 /CLIProxyAPI/work/config.yaml，彻底解决非 root (20030) 下
+    # 自动拉取面板静态页 (/static/management.html) 与网页端保存配置创建临时文件的 permission denied 问题
+    command: ["./CLIProxyAPI", "-config", "/CLIProxyAPI/work/config.yaml"]
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -18,16 +21,19 @@ services:
     environment:
       - TZ=${TZ:-Etc/UTC}
       - HOME=/CLIProxyAPI/auths
+      - MANAGEMENT_STATIC_PATH=/CLIProxyAPI/work/static
       - MANAGEMENT_PASSWORD=${CPA_MGMT_SECRET:?必须设置强随机 CPA_MGMT_SECRET}
     volumes:
-      - /srv/data/cpa/config.yaml:/CLIProxyAPI/config.yaml
+      - /srv/data/cpa:/CLIProxyAPI/work
       - /srv/data/cpa/auths:/CLIProxyAPI/auths
       - /srv/data/cpa/plugin-data:/CLIProxyAPI/plugin-data
-      # 防篡改核心：宿主机 root:20030 (0750) + 容器只读挂载 (:ro)，通过 sudo vpskit --cpa-plugins 维护
+      # 防篡改核心：宿主机 root:20030 (0750) + 双路径只读挂载 (:ro)，通过 sudo vpskit --cpa-plugins 维护
       - /srv/data/cpa/plugins:/CLIProxyAPI/plugins:ro
+      - /srv/data/cpa/plugins:/CLIProxyAPI/work/plugins:ro
+      - /srv/data/cpa/bin:/CLIProxyAPI/work/bin:ro
       - /srv/logs/cpa:/CLIProxyAPI/logs
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8317/ >/dev/null 2>&1 || exit 0"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8317"]
       interval: 30s
       timeout: 5s
       retries: 3
