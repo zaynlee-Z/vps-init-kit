@@ -182,7 +182,13 @@ def lines(raw):
 
 
 def countries(raw):
-    codes = {value for _, value in lines(raw)}
+    items = [value for _, value in lines(raw)]
+    if any(v.startswith("!") for v in items):
+        require(all(v.startswith("!") and len(v) == 3 for v in items), "invalid allow-only country")
+        allowed = {v[1:] for v in items}
+        require(allowed <= ISO, "invalid ISO country")
+        return sorted(ISO - allowed)
+    codes = set(items)
     require(codes <= ISO, "invalid ISO country")
     return sorted(codes)
 

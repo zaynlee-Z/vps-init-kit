@@ -434,6 +434,7 @@ run_interactive_menu() {
 main() {
     case "${1:-}" in
         --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--sync-whitelist|--sync-drop)
+            trap - ERR
             edge_cli "$@"
             return
             ;;

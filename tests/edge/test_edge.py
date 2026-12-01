@@ -118,9 +118,13 @@ class PolicyTests(unittest.TestCase):
     def test_t03_lists_empty_expiry_and_gateway(self):
         self.assertEqual(p.whitelist((self.edge.ops / "source-whitelist.conf").read_text()), [])
         self.assertEqual(p.countries("  US # x\nUS\n"), ["US"])
-        for raw in ["XX", "us", "# comment\x00", "AUS", "US CN"]:
+        self.assertEqual(p.countries("!CN\n"), sorted(p.ISO - {"CN"}))
+        for raw in ["XX", "us", "# comment\x00", "AUS", "US CN", "!CN\nUS", "!XX"]:
             with self.assertRaises(ValueError):
                 p.countries(raw)
+        eff_cn = self.edge.with_probes(self.c, p.countries("!CN\n"))
+        self.assertEqual(eff_cn["allow_probe"][1], "CN")
+        self.assertIn(eff_cn["deny_probe"][1], p.countries("!CN\n"))
         for bad in [
             "0.0.0.0/0",
             "::/0",

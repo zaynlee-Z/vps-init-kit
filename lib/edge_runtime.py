@@ -35,6 +35,13 @@ MOUNT = "/etc/vpskit-edge"
 MMDB_MOUNT = "/etc/vpskit-geoip"
 JAILS = {"npmplus-guard": "guard", "npmplus-auth-scan": "scan", "sshd": "ssh"}
 BOOT = "observation"
+PROBE_POOL = (
+    ("CN", "223.5.5.5"),
+    ("US", "8.8.8.8"),
+    ("JP", "133.130.0.1"),
+    ("DE", "194.25.2.129"),
+    ("GB", "194.168.4.100"),
+)
 NPM_NGINX_SH = (
     'if [ "${PUID:-0}" != "0" ]; then '
     'exec su-exec "$PUID:${PGID:-$PUID}" nginx -e /dev/null "$@"; '
@@ -530,6 +537,21 @@ http {
         atomic(self.state / "policy.json", prev)
         return ver
 
+    def with_probes(self, c, codes):
+        c = dict(c)
+        allow_ip, allow_country = c["allow_probe"]
+        if allow_country in codes:
+            pick = next(([addr, cc] for cc, addr in PROBE_POOL if cc not in codes), None)
+            require(pick, "no allowed country available for probe")
+            c["allow_probe"] = pick
+        if codes:
+            deny_ip, deny_country = c["deny_probe"]
+            if deny_country not in codes:
+                pick = next(([addr, cc] for cc, addr in PROBE_POOL if cc in codes), None)
+                require(pick, "add a matching deny_probe in edge.json for this country list")
+                c["deny_probe"] = pick
+        return c
+
     def preview_policy(self):
         c = self.conf()
         codes = countries((self.ops / "geo-deny-countries.conf").read_text())
@@ -537,7 +559,9 @@ http {
         geo, _, _ = memberships(
             records, read_json(self.state / "ddns.json", {}), time.time(), c["bridge_gateway"]
         )
-        version, probes = self.version(c, codes, geo, (self.ops / "Country.mmdb").read_bytes())
+        version, probes = self.version(
+            self.with_probes(c, codes), codes, geo, (self.ops / "Country.mmdb").read_bytes()
+        )
         self.candidate(version, probes)
         print("candidate", version, " ".join(name for name, *_ in probes))
 
@@ -590,7 +614,8 @@ http {
             recovery, old_probes = self.version(prev["config"], prev["countries"], retained, backup)
         try:
             db = (self.ops / "Country.mmdb").read_bytes()
-            version, probes = self.version(c, codes, geo, db)
+            eff = self.with_probes(c, codes)
+            version, probes = self.version(eff, codes, geo, db)
             atomic(journal, dict(stage="probe", desired=version))
             grant += revision_batch(version)
             nft(grant, check=True)
@@ -611,7 +636,7 @@ http {
             atomic(
                 state,
                 dict(
-                    config=c,
+                    config=eff,
                     mmdb=dbfile,
                     countries=codes,
                     geo=geo,
