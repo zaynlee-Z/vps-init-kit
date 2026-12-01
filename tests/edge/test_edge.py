@@ -583,7 +583,21 @@ class PolicyTests(unittest.TestCase):
         ):
             e.migrate(False)
             self.assertFalse(any(a[:2] == ("ufw", "route") for a in calls))
-            e.migrate(True)
+            f2b_booting = {"left": 1}
+
+            def race_cmd(*args, **kw):
+                if (
+                    not old
+                    and args[:2] == ("fail2ban-client", "get")
+                    and args[-1] == "actions"
+                    and f2b_booting["left"]
+                ):
+                    f2b_booting["left"] -= 1
+                    raise RuntimeError("fail2ban-client get failed (255)")
+                return cmd(*args, **kw)
+
+            with patch.object(rt, "run", side_effect=race_cmd), patch.object(time, "sleep"):
+                e.migrate(True)
             cleanup = [a for a in calls if a[0] == "ufw" and "delete" in a]
             self.assertEqual(len(cleanup), 4)
             self.assertLess(calls.index(("systemctl", "restart", "fail2ban")), calls.index(cleanup[0]))

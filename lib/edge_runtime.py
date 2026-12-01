@@ -862,10 +862,18 @@ http {
         run("fail2ban-client", "-t")
         run("systemctl", "daemon-reload")
         run("systemctl", "restart", "fail2ban")
-        for jail in JAILS:
-            require(
-                "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"), f"{jail} did not switch"
-            )
+        for i in range(25):
+            try:
+                for jail in JAILS:
+                    require(
+                        "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
+                        f"{jail} did not switch",
+                    )
+                break
+            except RuntimeError:
+                if i == 24:
+                    raise
+                time.sleep(0.4)
         self.replay_legacy()
         self.verify_handoff(read_json(self.state / "handoff.json", []))
         # Old actions can already have withdrawn their own rules on restart.
