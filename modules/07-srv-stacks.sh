@@ -888,45 +888,11 @@ _setup_tailscale_ufw_and_fail2ban() {
         firewall_allow_docker_port "${DERP_PORT}/tcp"
         firewall_allow_docker_port "3478/udp"
         ufw reload >/dev/null 2>&1 || true
-        log_ok "UFW 规则同步完成（IPv4/IPv6 DOCKER-USER 双栈防绕过已激活，所有后台高位端口对公网 100% 隐身）。"
+        log_ok "UFW 规则同步完成；按 C1–C3 核验 Docker 双栈后台端口和管理路径。"
     fi
 
-    # 3. Fail2ban 注册 NPMplus 专用转发链封禁动作（精准掐断容器 80/443，绝不误锁宿主机 SSH）
-    if command -v fail2ban-client >/dev/null 2>&1; then
-        detect_network
-        local self_ip="${PUBLIC_IPV4:-}"
-        local self_ip6="${PUBLIC_IPV6:-}"
-        install -m 0644 "${VPSKIT_ROOT}/templates/srv/fail2ban/filter-npmplus-scan.conf" \
-            /etc/fail2ban/filter.d/npmplus-scan.conf
-        install -m 0644 "${VPSKIT_ROOT}/templates/srv/fail2ban/action-vpskit-ufw-docker.conf" \
-            /etc/fail2ban/action.d/vpskit-ufw-docker.conf
+    log_info "边缘 Web jail 通过 --edge-migrate 单独接入。参见 docs/edge-manual-migration.md。"
 
-        # 平滑迁移：若旧版配置使用的是 banaction = ufw，先释放旧宿主机 INPUT 封禁项，防止升级后遗留孤儿规则
-        if grep -q '^banaction = ufw$' /etc/fail2ban/jail.d/10-vpskit-npmplus.local 2>/dev/null; then
-            fail2ban-client set npmplus-scan unban --all >/dev/null 2>&1 || true
-        fi
-
-        write_file_idempotent "/etc/fail2ban/jail.d/10-vpskit-npmplus.local" 0644 <<EOF || true
-# Managed by vps-init-kit: Ban scanners on Docker 80/443 (ufw route) without locking host SSH
-# 豁免正常 200/204/304、正常限流 429 与客户端停止生成 499；2 分钟内触发 10 次异常 4xx/444 立即封禁
-[npmplus-scan]
-enabled = true
-backend = auto
-port = 80,443
-filter = npmplus-scan
-logpath = /srv/logs/npmplus/*access.log
-banaction = vpskit-ufw-docker
-banaction_allports = vpskit-ufw-docker
-ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 172.16.0.0/12 ${self_ip} ${self_ip6}
-maxretry = 10
-findtime = 2m
-bantime = 12h
-bantime.increment = true
-bantime.maxtime = 4w
-EOF
-        systemctl restart fail2ban
-        log_ok "Fail2ban 已启用 [npmplus-scan] 转发链精准封禁（真封容器 80/443，不连坐宿主机 SSH）。"
-    fi
 }
 
 # 生成 /srv/README.md 本机专属速查档案 (0600)
@@ -974,6 +940,7 @@ _generate_srv_runbook() {
 2. **按需逐个启动容器栈**：
    \`\`\`bash
    cd /srv/stacks/00-dockge && docker compose up -d
+   # 使用仓库 docs/edge-manual-migration.md 完成 C1/C2 的日志、网卡、后台高位端口与管理路径预检。
    cd /srv/stacks/01-npmplus && docker compose up -d
    cd /srv/stacks/02-s-ui && docker compose up -d
    cd /srv/stacks/08-warp && docker compose up -d
@@ -1113,6 +1080,7 @@ run_module_srv_stacks() {
     _ensure_docker_net_core
     _init_or_load_srv_ports
     _setup_srv_directories_and_permissions
+    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}"
     _render_stack_files
     _setup_tailscale_ufw_and_fail2ban
     _generate_srv_runbook

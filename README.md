@@ -20,7 +20,7 @@
    - **保留 `root` 仅密钥登录**（`PermitRootLogin prohibit-password`），支持粘贴公钥或从 GitHub (`github.com/<user>.keys`) 自动拉取并严格校验格式；可选创建普通 `sudo`（含 `docker` 组）用户。
    - **兼容保留 `cloud-init`**：通过 `00-vpskit-hardening.conf` 最高优先级覆盖及 `/etc/cloud/cloud.cfg.d/99-vpskit-ssh.cfg`（`ssh_pwauth: false`）防止云平台重启重置密码开关；自动处理 `ssh.socket` 端口劫持。
    - **UFW + Docker 双栈防绕过**：向 `/etc/ufw/after.rules` 与 `/etc/ufw/after6.rules` 幂等注入 IPv4/IPv6 `DOCKER-USER` 链防护规则，彻底解决 `docker run -p` 绕过 UFW 裸奔公网的问题。
-   - **Fail2ban 职责分离联动封禁**：SSH 采用 `systemd` + 宿主机 `ufw` 入站封禁；Web 容器网关采用专用 `vpskit-ufw-docker`（`ufw route` 转发链精准掐断容器 `80/443`，真封公网扫描器且永不误锁宿主机 SSH），内置封禁溯源雷达与一键解封自己工具。
+   - **Fail2ban 分层封禁**：基础 SSH jail 使用 systemd；按 C1–C3 切换后，guard、auth-scan、sshd 分别使用独立的 nft 超时集合。迁移工具接管旧 vpskit-ufw-docker 和 sshd UFW 封禁。
    - **零失联安全门禁**：先放行防火墙新旧双端口 -> `sshd -t` 语法校验并平滑重载 -> **暂停等待你新开终端窗口实测登录确认** -> 确认成功后再撤除旧 22 端口；测试失败或中断一键原子回滚！
 5. **Komari + Zig Agent 极轻量监控探针 (`06-komari.sh`)**
    - 原生集成 [`luodaoyi/komari-zig-agent`](https://github.com/luodaoyi/komari-zig-agent)（内存仅约 ~1.2MB RSS），支持国内外网络自动切换 jsDelivr 加速拉取，默认开启 `--disable-web-ssh` 强化被控端安全。
@@ -184,3 +184,7 @@ sudo vpskit --list-backups
 # 一键回滚最新一次变更
 sudo vpskit --rollback
 ```
+
+## 存量 VPS 边缘防护
+
+`vpskit --edge-render --root <预览目录> --config <配置.json>` 可独立渲染 NPMplus 与 nftables 配置。现网按 C1 盘点、C2 日志与管理路径验证、C3 分层切换，保留现有手工 Compose 和 UFW 静态规则。命令、交接记录、应急卸表与验收表见[存量服务器接入与回滚手册](docs/edge-manual-migration.md)。

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check VPSKit NPMplus file log sizes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logrotate -s /var/lib/logrotate/vpskit-npmplus.status /srv/ops/edge-runtime/npmplus.logrotate

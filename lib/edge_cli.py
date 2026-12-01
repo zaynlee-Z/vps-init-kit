@@ -1,0 +1,117 @@
+"""Independent VPSKit edge commands. Only render accepts an alternate root."""
+
+import argparse
+import os
+from pathlib import Path
+import sys
+
+from edge_policy import require
+from edge_runtime import Edge, lock, run
+
+
+def main(argv):
+    action = argv[0].removeprefix("--")
+    parser = argparse.ArgumentParser(prog="vpskit --" + action)
+    if action == "edge-render":
+        parser.add_argument("--root", type=Path, default=Path("/"))
+        parser.add_argument("--config", type=Path)
+        parser.add_argument("--domain", default="example.com")
+    elif action == "edge-migrate":
+        parser.add_argument("--commit", action="store_true")
+    elif action == "edge-rollback":
+        parser.add_argument("--force", action="store_true")
+        parser.add_argument("--finish", action="store_true")
+    elif action == "edge-ticket":
+        parser.add_argument("op", choices=["ban", "unban"])
+        parser.add_argument("kind", choices=["ssh", "guard", "scan"])
+        parser.add_argument("address")
+        parser.add_argument("seconds", type=int, nargs="?", default=0)
+        parser.add_argument("start", type=float, nargs="?")
+    elif action == "edge-unban":
+        parser.add_argument("address", nargs="?", default="self")
+    args = parser.parse_args(argv[1:])
+    root = getattr(args, "root", Path("/")).resolve()
+    require(root != Path("/") or os.geteuid() == 0, "root required")
+    edge = Edge(root)
+    if action == "edge-render":
+        edge.render(args.config, args.domain)
+        print(edge.base)
+        return
+    if action == "edge-ticket":
+        edge.ticket(
+            args.op,
+            args.kind,
+            args.address,
+            args.seconds,
+            int(args.start) if args.start is not None else None,
+        )
+        return
+    emergency = action == "edge-rollback" and args.force
+    if emergency:
+        try:
+            edge.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with lock(edge.state / "publish.lock", emergency=True):
+                edge.rollback(args.finish, True)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            print(f"WARN 应急回滚清单或状态异常：{error}", file=sys.stderr)
+            for unit in (
+                "vpskit-whitelist-sync.timer",
+                "vpskit-drop-sync.timer",
+                "vpskit-edge-nft.service",
+            ):
+                try:
+                    run("systemctl", "disable", "--now", unit)
+                except (RuntimeError, OSError) as failure:
+                    print(f"WARN {failure}", file=sys.stderr)
+            # Independent of damaged JSON, missing backups or publication locks.
+            run("nft", "destroy", "table", "inet", "vpskit_edge")
+            print(
+                "已应急卸载自有表；请从 C1 备份恢复旧 jail、systemd 依赖与后台端口防护。",
+                file=sys.stderr,
+            )
+        return
+    with lock(edge.state / "publish.lock"):
+        if action in ("sync-drop", "sync-whitelist", "edge-migrate"):
+            require(
+                (edge.state / "enabled").exists() and not (edge.state / "rollback.json").exists(),
+                "edge inactive or rolling back",
+            )
+        if action == "edge-restore":
+            edge.restore()
+        elif action == "edge-migrate":
+            edge.migrate(args.commit)
+        elif action == "edge-rollback":
+            edge.rollback(args.finish, args.force)
+        elif action == "sync-whitelist":
+            edge.policy()
+        elif action == "sync-drop":
+            edge.drop()
+        elif action == "edge-unban":
+            edge.unban(args.address)
+        elif action == "edge-bans":
+            import time
+
+            for r in edge.bans():
+                print(
+                    r["kind"],
+                    r["ip"],
+                    "ttl",
+                    -1 if r["expiry"] == -1 else max(0, round(r["expiry"] - time.time())),
+                )
+        elif action == "edge-probe":
+            edge.preview_policy()
+        elif action == "edge-check-ports":
+            edge.check_ports()
+        elif action == "edge-check-logs":
+            edge.check_logs()
+        elif action == "edge-audit":
+            edge.audit()
+        else:
+            parser.error("unknown operation")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+        sys.exit(f"vpskit edge: {error}")

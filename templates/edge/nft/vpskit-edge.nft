@@ -1,0 +1,17 @@
+table inet vpskit_edge {
+__SETS__
+    chain intel_drop_check {
+__EXEMPT__
+        ip saddr @drop_v4 counter drop
+        ip6 saddr @drop_v6 counter drop
+    }
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname != @wan_ifaces return
+        ct direction reply return
+        icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return
+        fib daddr type local tcp dport @admin_tcp counter drop
+__BANS__
+        ct state != { established, related } jump intel_drop_check
+    }
+}

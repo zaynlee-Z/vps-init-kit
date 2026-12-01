@@ -54,6 +54,7 @@ source "${VPSKIT_ROOT}/modules/06-komari.sh"
 source "${VPSKIT_ROOT}/modules/07-srv-stacks.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/modules/99-status.sh"
+source "${VPSKIT_ROOT}/modules/08-edge.sh"
 
 # 全局异常捕获提示
 _on_unexpected_error() {
@@ -105,6 +106,13 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
 
 动作选项:
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
+  --edge-render [--root DIR] [--config JSON]  只渲染边缘组件，可在空目录预览
+  --edge-restore | --sync-drop | --sync-whitelist
+  --edge-migrate [--commit] | --edge-rollback [--finish | --force]
+  --edge-probe | --edge-check-ports | --edge-check-logs
+                                              C2 候选探针、容器端口与脱敏日志覆盖核验
+  --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
+                                              独立运行态审计、按集合查封禁与解封
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
@@ -424,6 +432,12 @@ run_interactive_menu() {
 }
 
 main() {
+    case "${1:-}" in
+        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--sync-whitelist|--sync-drop)
+            edge_cli "$@"
+            return
+            ;;
+    esac
     parse_args "$@"
 
     case "$ACTION_MODE" in

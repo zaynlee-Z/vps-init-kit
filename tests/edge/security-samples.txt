@@ -1,0 +1,5 @@
+[2026-11-30T18:30:30-05:00] peer=192.0.2.17 site=fallback method=GET reason=guard status=444
+[2026-12-01T07:30:30+09:00] peer=2001:db8::15 site=api method=POST reason=auth status=401
+[2026-11-30T18:30:31-05:00] peer=192.0.2.18 site=api method=GET reason=none status=451
+[2026-11-30T18:30:32-05:00] peer=192.0.2.19 site=api method=POST reason=none status=429
+[2026-11-30T18:30:33-05:00] peer=2001:db8::16 site=sub method=GET reason=none status=499

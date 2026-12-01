@@ -1,8 +1,12 @@
 # 本地私有配置（可安全存放 KOMARI_TOKEN 等密钥，不纳入版本控制）
 config/local.conf
 
-# 运行日志与临时文件
+# 运行日志、Python 字节码与临时备份文件
 *.log
+*.bak
+*:Zone.Identifier
+__pycache__/
+*.py[cod]
 *.swp
 *.swo
 *~

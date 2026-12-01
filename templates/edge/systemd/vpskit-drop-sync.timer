@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh both Spamhaus DROP families daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

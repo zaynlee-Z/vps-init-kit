@@ -1,0 +1,1198 @@
+"""Apply validated policy to the single VPSKit table and the pinned NPMplus image."""
+
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import re
+import subprocess
+import time
+import urllib.request
+
+from edge_policy import (
+    BASE,
+    TPL,
+    ISO,
+    FAMILIES,
+    atomic,
+    config,
+    countries,
+    firewall,
+    ip,
+    memberships,
+    parse_bans,
+    read_json,
+    require,
+    sha,
+    validate_feed,
+    whitelist,
+)
+
+TABLE = "inet vpskit_edge"
+MOUNT = "/etc/vpskit-edge"
+MMDB_MOUNT = "/etc/vpskit-geoip"
+JAILS = {"npmplus-guard": "guard", "npmplus-auth-scan": "scan", "sshd": "ssh"}
+BOOT = "observation"
+NPM_NGINX_SH = (
+    'if [ "${PUID:-0}" != "0" ]; then '
+    'exec su-exec "$PUID:${PGID:-$PUID}" nginx -e /dev/null "$@"; '
+    'fi; exec nginx -e /dev/null "$@"'
+)
+FB = BASE / "templates/srv/fail2ban"
+FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
+FILES.update(
+    {
+        "action.d/vpskit-edge.conf": FB / "action-vpskit-edge.conf",
+        "jail.d/99-vpskit-edge.local": FB / "jail-vpskit-edge.local",
+    }
+)
+
+
+def run(*args, data=None):
+    try:
+        p = subprocess.run(
+            args,
+            input=data,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{args[0]} {args[1]} timed out") from None
+    # nginx -T and Fail2ban diagnostics can contain credentials. Never echo stdout/stderr.
+    if p.returncode:
+        raise RuntimeError(f"{args[0]} {args[1]} failed ({p.returncode})")
+    return p.stdout
+
+
+def npm_nginx(*args):
+    return run("docker", "exec", "npmplus", "sh", "-ceu", NPM_NGINX_SH, "sh", *args)
+
+
+def nft(batch, check=False):
+    if batch.strip():
+        with lock(Path("/srv/ops/edge-runtime/state/nft.lock")):
+            run("nft", *(["-c"] if check else []), "-f", "-", data=batch + "\n")
+
+
+def table_exists():
+    return any(
+        x.get("table", {}).get("name") == "vpskit_edge" and x["table"]["family"] == "inet"
+        for x in json.loads(run("nft", "-j", "list", "tables"))["nftables"]
+    )
+
+
+def replacement(name, nets):
+    batch = f"flush set {TABLE} {name}\n"
+    if nets:
+        batch += f"add element {TABLE} {name} {{ " + ", ".join(nets) + " }\n"
+    return batch
+
+
+def static_batch(prefix, nets):
+    return "".join(
+        replacement(f"{prefix}_v{v}", [x for x in nets if ip.ip_network(x).version == v])
+        for v in FAMILIES
+    )
+
+
+def elements(name):
+    items = json.loads(run("nft", "-j", "list", "set", "inet", "vpskit_edge", name))["nftables"]
+    return next(item["set"].get("elem", []) for item in items if "set" in item)
+
+
+def ranges(items):
+    result = []
+    for x in items:
+        if isinstance(x, str):
+            result.append(ip.ip_network(x))
+        elif "prefix" in x:
+            result.append(ip.ip_network(f"{x['prefix']['addr']}/{x['prefix']['len']}"))
+        elif "range" in x:
+            result.extend(ip.summarize_address_range(*map(ip.ip_address, x["range"])))
+        else:
+            raise ValueError("unexpected nft interval encoding")
+    return list(ip.collapse_addresses(result))
+
+
+def read_static(prefix, expected=None):
+    result = []
+    counts = {}
+    for v in FAMILIES:
+        items = elements(f"{prefix}_v{v}")
+        nets = ranges(items)
+        if expected is not None:
+            want = [ip.ip_network(x) for x in expected if ip.ip_network(x).version == v]
+            require(nets == list(ip.collapse_addresses(want)), f"{prefix}_v{v} readback mismatch")
+        counts[str(v)] = len(items)
+        result.extend(map(str, nets))
+    return result, counts
+
+
+def revision_batch(version):
+    return replacement("policy_revision", [str(int(version[:8], 16))])
+
+
+def intersect(old, new):
+    result = set()
+    for a in map(ip.ip_network, old):
+        for b in map(ip.ip_network, new):
+            if a.version == b.version and a.overlaps(b):
+                result.add(str(a if a.prefixlen >= b.prefixlen else b))
+    return sorted(result)
+
+
+@contextlib.contextmanager
+def lock(path, emergency=False):
+    with path.open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if emergency else 0))
+        except BlockingIOError:
+            print("WARN 应急回滚正在中止同步任务，发布锁仍被持有")
+        yield
+
+
+def switch_link(link, target):
+    new = link.with_name("." + link.name + ".next")
+    new.unlink(missing_ok=True)
+    new.symlink_to(target)
+    os.replace(new, link)
+
+
+def base_http(domain, admins, fallbacks):
+    sites = {f"{n}.{domain}": n for n in ("api", "sub", "status")}
+    sites.update({f"{n}.{domain}": "admin" for n in admins})
+    sites.update({n: "fallback" for n in fallbacks if n != "_"})
+    return (
+        (TPL / "nginx/http-base.conf")
+        .read_text()
+        .replace("__SITES__", "\n    ".join(f'"{k}" {v};' for k, v in sites.items()))
+    )
+
+
+class Edge:
+    def __init__(self, root):
+        self.ops = root / "srv/ops"
+        self.base = self.ops / "edge-runtime"
+        self.ng = self.base / "nginx"
+        self.databases = root / "srv/data/vpskit-geoip"
+        self.state = self.base / "state"
+        self.nftdir = self.base / "nft"
+        self.etc = root / "etc"
+        self.root = root
+
+    def render(self, supplied=None, domain="example.com"):
+        for path, mode in [
+            (self.ops, 0o700),
+            (self.base, 0o755),
+            (self.ng, 0o755),
+            (self.databases, 0o755),
+            (self.state, 0o700),
+            (self.nftdir, 0o700),
+            (self.ng / BOOT, 0o755),
+        ]:
+            path.mkdir(mode=mode, parents=True, exist_ok=True)
+            if path != self.ops:
+                path.chmod(mode)
+        for name in ("source-whitelist.conf", "geo-deny-countries.conf"):
+            p = self.ops / name
+            require(not p.is_symlink(), f"{name}: expected a private regular file")
+            if not p.exists():
+                atomic(p, (TPL / name).read_bytes())
+            p.chmod(0o600)
+            if self.root == Path("/"):
+                os.chown(p, 0, 0)
+        c = json.loads(supplied.read_text()) if supplied else read_json(self.ops / "edge.json")
+        if c is not None:
+            c = config(c)
+        else:
+            from edge_policy import DNS_NAME
+
+            require(DNS_NAME.fullmatch(domain), "invalid site domain")
+        with lock(self.state / "publish.lock"):
+            site = (
+                base_http(c["domain"], c["admin_sites"], c["fallback_names"])
+                if c
+                else base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
+            )
+            if (self.state / "enabled").exists():
+                require(
+                    self.ng.joinpath("http-base.conf").read_text() == site
+                    and c
+                    and self.nftdir.joinpath("edge.nft").read_text() == firewall(c),
+                    "active topology changed; coordinate C2/C3 reconfiguration",
+                )
+            atomic(self.ng / "http-base.conf", site, 0o644)
+            # Before C3 a mounted ordinary guard is inert and requires no MMDB.
+            atomic(
+                self.ng / BOOT / "policy.conf", "map $host $vpskit_region_deny { default 0; }\n", 0o644
+            )
+            atomic(self.ng / BOOT / "region.conf", "# C2 observation\n", 0o644)
+            if not (self.ng / "current").is_symlink():
+                switch_link(self.ng / "current", BOOT)
+            atomic(self.ng / "ordinary.conf", f"include {MOUNT}/current/region.conf;\n", 0o644)
+            atomic(self.base / "npmplus.logrotate", (TPL / "logrotate/npmplus").read_bytes())
+            shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
+            if c:
+                atomic(self.nftdir / "edge.nft", firewall(c))
+                atomic(self.ops / "edge.json", c)
+
+    def conf(self):
+        return config(read_json(self.ops / "edge.json"))
+
+    def restore(self):
+        c = self.conf()
+        initial = not table_exists()
+        marker = self.state / "enabled"
+        if not initial:
+            require(
+                marker.exists() or (self.state / "restoring").exists(),
+                "existing table without VPSKit ownership marker; inspect first",
+            )
+            self.replay_legacy()
+            atomic(marker, "1\n")
+            (self.state / "restoring").unlink(missing_ok=True)
+            return
+        rules = firewall(c)
+        require((self.nftdir / "edge.nft").read_text() == rules, "snapshot/topology mismatch")
+        saved = read_json(self.state / "drop-status.json", {}).get("active", {})
+        blocks = [n for fam in saved.values() for n in fam["networks"]]
+        # New boot starts with zero intelligence exceptions. Clip the active
+        # Nginx grant list before Docker starts; the timer revalidates DDNS.
+        if (self.ng / "current").resolve().name != BOOT and not (self.state / "policy.json").exists():
+            switch_link(self.ng / "current", BOOT)
+        if (self.ng / "current").resolve().name != BOOT:
+            version = self.boot_restrict()
+            rules += revision_batch(version)
+        nft(rules + static_batch("drop", blocks), check=True)
+        atomic(self.state / "restoring", "1\n")
+        nft(rules + static_batch("drop", blocks))
+        atomic(self.state / "tickets.json", {})
+        self.replay_legacy()
+        for r in read_json(self.state / "rollback.json", {}).get("bans", []):
+            self.write_ticket(r["kind"], r["ip"], {}, int(time.time()))
+        atomic(marker, "1\n")
+        (self.state / "restoring").unlink(missing_ok=True)
+
+    def protected(self, c):
+        nets = [ip.ip_network(s) for s in c["protected"] + [r["address"] for r in c["web"]]]
+        for row in json.loads(run("ip", "-j", "address")):
+            nets.extend(ip.ip_network(a["local"]) for a in row["addr_info"])
+        for fam in ["-4", "-6"]:
+            nets.extend(
+                ip.ip_network(r["gateway"].split("%")[0])
+                for r in json.loads(run("ip", "-j", fam, "route", "show", "default"))
+                if "gateway" in r
+            )
+        for line in Path("/etc/resolv.conf").read_text().splitlines():
+            fields = line.split()
+            if fields[:1] == ["nameserver"]:
+                nets.append(ip.ip_network(fields[1].split("%")[0]))
+        return nets
+
+    def drop(self):
+        path = self.state / "drop-status.json"
+        state = read_json(path, {})
+        old = state.get("active", {})
+        active = {}
+        try:
+            protected = self.protected(self.conf())
+            for v in FAMILIES:
+                url = f"https://www.spamhaus.org/drop/drop_v{v}.json"
+                with urllib.request.urlopen(url, timeout=45) as response:
+                    require(response.status == 200, "DROP HTTP error")
+                    raw = response.read(8 * 1024 * 1024 + 1)
+                require(len(raw) <= 8 * 1024 * 1024, "DROP too large")
+                fam = validate_feed(raw, v, protected, old.get(str(v)))
+                fam.update(url=url, fetched=int(time.time()))
+                active[str(v)] = fam
+            blocks = [n for fam in active.values() for n in fam["networks"]]
+            batch = static_batch("drop", blocks)
+            nft(batch, check=True)
+            nft(batch)
+            try:
+                _, counts = read_static("drop", blocks)
+            except Exception:
+                nft(static_batch("drop", [n for fam in old.values() for n in fam["networks"]]))
+                raise
+            for v, count in counts.items():
+                active[v]["kernel_elements"] = count
+            atomic(path, dict(active=active, attempt="ok", time=int(time.time())))
+        except Exception as e:
+            atomic(path, dict(active=old, attempt=str(e), time=int(time.time())))
+            raise
+
+    def version(self, c, codes, geo, db):
+        identity = dict(
+            codes=codes,
+            geo=geo,
+            db=sha(db),
+            gateway=c["bridge_gateway"],
+            probes=[c["allow_probe"], c["deny_probe"], c["unknown_probe"]],
+            policy=2,
+        )
+        version = sha(json.dumps(identity, sort_keys=True).encode())[:24]
+        folder = self.ng / version
+        folder.mkdir(exist_ok=True)
+        folder.chmod(0o755)
+        mmdb = self.databases / (identity["db"] + ".mmdb")
+        if not mmdb.exists() or sha(mmdb.read_bytes()) != identity["db"]:
+            atomic(mmdb, db, 0o644)
+        allow_ip, allow_country = c["allow_probe"]
+        require(allow_country in ISO and allow_country not in codes, "allow probe policy")
+        require(
+            not any(ip.ip_address(allow_ip) in ip.ip_network(n) for n in geo),
+            "allow probe is whitelisted",
+        )
+        probes = [("allow", allow_ip, allow_country, 0)]
+        if codes:
+            deny_ip, deny_country = c["deny_probe"]
+            require(deny_country in codes, "deny probe policy")
+            probes.append(("deny", deny_ip, deny_country, 1))
+        probes.append(("unknown", c["unknown_probe"], "", 1))
+        cfg = f"""geoip2 {MMDB_MOUNT}/{mmdb.name} {{
+    $vpskit_country source=$vpskit_peer country iso_code;
+}}
+geo $vpskit_peer $vpskit_geo {{
+    default 0;
+"""
+        cfg += "".join(f"    {x} 1;\n" for x in geo) + "}\n"
+        cfg += "map $vpskit_country $vpskit_country_denied {\n    default 1;\n"
+        cfg += "".join(f"    {x} 0;\n" for x in sorted(ISO - set(codes))) + "}\n"
+        gw = ip.ip_address(c["bridge_gateway"])
+        cfg += f"geo $vpskit_peer $vpskit_gateway {{ default 0; {gw} 1; }}\n"
+        cfg += 'map "$vpskit_gateway:$vpskit_geo:$vpskit_country_denied" $vpskit_region_deny { default 1; "0:0:0" 0; "0:1:0" 0; "0:1:1" 0; }\n'
+        # The only code assigning a synthetic peer runs on a Unix-only listener.
+        # A constant URI selects the fixed sample; no request header selects an IP.
+        server = (
+            "server {\n    listen unix:__SOCKET__;\n    server_name localhost;\n    access_log off;\n"
+        )
+        for name, addr, _, deny in probes:
+            address = ip.ip_address(addr)
+            if deny:
+                require(
+                    not any(address in ip.ip_network(n) for n in geo), f"{name} probe is whitelisted"
+                )
+            server += f'''    location = /{name} {{
+        set $vpskit_peer "{address}";
+        error_page 451 = @probe_denied;
+        if ($vpskit_region_deny) {{ return 451; }}
+        return 200 "{version}|$vpskit_country|0";
+    }}
+'''
+        server += f'''    location @probe_denied {{
+        add_header Cache-Control no-store always;
+        return 451 "{version}|$vpskit_country|1";
+    }}
+    location / {{ return 404; }}
+}}
+'''
+        atomic(folder / "region.conf", (TPL / "nginx/region.conf").read_bytes(), 0o644)
+        atomic(
+            folder / "policy.conf",
+            cfg + server.replace("__SOCKET__", "/tmp/vpskit-edge-active.sock"),
+            0o644,
+        )
+        pre = """load_module modules/ngx_http_geoip2_module.so;
+pid /tmp/vpskit-edge-candidate.pid;
+error_log /dev/null crit;
+events {}
+http {
+    access_log off;
+    client_body_temp_path /tmp/vpskit-edge-body_temp;
+    proxy_temp_path /tmp/vpskit-edge-proxy_temp;
+    fastcgi_temp_path /tmp/vpskit-edge-fastcgi_temp;
+    uwsgi_temp_path /tmp/vpskit-edge-uwsgi_temp;
+    scgi_temp_path /tmp/vpskit-edge-scgi_temp;
+    map $realip_remote_addr $vpskit_peer { default $realip_remote_addr; "" $remote_addr; }
+"""
+        region_check = f"""server {{
+    listen unix:/tmp/vpskit-edge-candidate-region.sock;
+    server_name region-check.invalid;
+    access_log off;
+    include {MOUNT}/{version}/region.conf;
+    location / {{ return 204; }}
+}}
+"""
+        atomic(
+            folder / "probe.conf",
+            pre
+            + cfg
+            + server.replace("__SOCKET__", "/tmp/vpskit-edge-candidate.sock")
+            + region_check
+            + "}\n",
+            0o644,
+        )
+        return version, probes
+
+    def probe(self, version, probes, sock):
+        for name, _, country, deny in probes:
+            res = run(
+                "docker",
+                "exec",
+                "npmplus",
+                "curl",
+                "-sS",
+                "--max-time",
+                "3",
+                "--unix-socket",
+                f"/tmp/vpskit-edge-{sock}.sock",
+                "-i",
+                "http://localhost/" + name,
+            )
+            head, _, body = res.replace("\r", "").partition("\n\n")
+            require(
+                head.split()[1] == ("451" if deny else "200")
+                and body == f"{version}|{country}|{deny}"
+                and (not deny or "cache-control: no-store" in head.lower()),
+                f"{sock} {name} probe mismatch",
+            )
+
+    def wait_probe(self, version, probes, sock):
+        for i in range(25):
+            try:
+                self.probe(version, probes, sock)
+                return
+            except (ValueError, RuntimeError):
+                if i == 24:
+                    raise
+                time.sleep(0.2)
+
+    def candidate(self, version, probes):
+        conf = f"{MOUNT}/{version}/probe.conf"
+        npm_nginx("-c", conf, "-t")
+        run(
+            "docker",
+            "exec",
+            "npmplus",
+            "rm",
+            "-f",
+            "/tmp/vpskit-edge-candidate.sock",
+            "/tmp/vpskit-edge-candidate-region.sock",
+            "/tmp/vpskit-edge-candidate.pid",
+        )
+        try:
+            npm_nginx("-c", conf)
+            self.wait_probe(version, probes, "candidate")
+        finally:
+            try:
+                npm_nginx("-c", conf, "-s", "stop")
+            except RuntimeError:
+                pass
+            run(
+                "docker",
+                "exec",
+                "npmplus",
+                "rm",
+                "-rf",
+                "/tmp/vpskit-edge-candidate.sock",
+                "/tmp/vpskit-edge-candidate-region.sock",
+                "/tmp/vpskit-edge-candidate.pid",
+                "/tmp/vpskit-edge-body_temp",
+                "/tmp/vpskit-edge-proxy_temp",
+                "/tmp/vpskit-edge-fastcgi_temp",
+                "/tmp/vpskit-edge-uwsgi_temp",
+                "/tmp/vpskit-edge-scgi_temp",
+            )
+
+    def activate(self, version, probes):
+        switch_link(self.ng / "current", version)
+        npm_nginx("-t")
+        npm_nginx("-s", "reload")
+        self.wait_probe(version, probes, "active")
+
+    def boot_restrict(self):
+        # Prevent an expired/NXDOMAIN exception from reviving before DNS is up.
+        prev = read_json(self.state / "policy.json")
+        require(prev, "missing last validated policy")
+        db = (self.state / prev["mmdb"]).read_bytes()
+        ver, probes = self.version(prev["config"], prev["countries"], [], db)
+        switch_link(self.ng / "current", ver)
+        prev.update(geo=[], exempt=[], version=ver, probes=probes)
+        atomic(self.state / "policy.json", prev)
+        return ver
+
+    def preview_policy(self):
+        c = self.conf()
+        codes = countries((self.ops / "geo-deny-countries.conf").read_text())
+        records = whitelist((self.ops / "source-whitelist.conf").read_text())
+        geo, _, _ = memberships(
+            records, read_json(self.state / "ddns.json", {}), time.time(), c["bridge_gateway"]
+        )
+        version, probes = self.version(c, codes, geo, (self.ops / "Country.mmdb").read_bytes())
+        self.candidate(version, probes)
+        print("candidate", version, " ".join(name for name, *_ in probes))
+
+    def policy(self):
+        state = self.state / "policy.json"
+        prev = read_json(state, {})
+        c = self.conf()
+        now = time.time()
+        invalid = None
+        try:
+            records = whitelist((self.ops / "source-whitelist.conf").read_text())
+        except (ValueError, OSError) as e:
+            if not prev:
+                raise
+            records, invalid = prev["records"], str(e)
+        try:
+            codes = countries((self.ops / "geo-deny-countries.conf").read_text())
+        except (ValueError, OSError) as e:
+            if not prev:
+                raise
+            codes, invalid = prev["countries"], str(e)
+        cachepath = self.state / "ddns.json"
+        try:
+            geo, exempt, cache = memberships(records, read_json(cachepath, {}), now, c["bridge_gateway"])
+        except ValueError as e:
+            if not prev:
+                raise
+            records, codes, invalid = prev["records"], prev["countries"], str(e)
+            geo, exempt, cache = memberships(records, read_json(cachepath, {}), now, c["bridge_gateway"])
+        if invalid:
+            geo = intersect(prev["geo"], geo)
+            exempt = intersect(prev["exempt"], exempt)
+            codes = prev["countries"]
+        atomic(cachepath, cache)
+        old_geo = prev.get("geo", [])
+        retained = intersect(old_geo, geo)
+        actual, _ = read_static("source_exempt_web")
+        retain_nft = intersect(actual, exempt)
+        hold = static_batch("source_exempt_web", retain_nft)
+        grant = static_batch("source_exempt_web", exempt)
+        journal = self.state / "publish.json"
+        atomic(journal, dict(stage="revoke", geo=geo, exempt=exempt))
+        nft(hold, check=True)
+        nft(grant, check=True)
+        nft(hold)
+        # Recovery policy contains only grants still valid in both generations.
+        recovery = BOOT
+        if prev:
+            backup = (self.state / prev["mmdb"]).read_bytes()
+            recovery, old_probes = self.version(prev["config"], prev["countries"], retained, backup)
+        try:
+            db = (self.ops / "Country.mmdb").read_bytes()
+            version, probes = self.version(c, codes, geo, db)
+            atomic(journal, dict(stage="probe", desired=version))
+            grant += revision_batch(version)
+            nft(grant, check=True)
+            if version == prev.get("version") and (self.ng / "current").resolve().name == version:
+                try:
+                    self.probe(version, probes, "active")
+                except (ValueError, RuntimeError):
+                    self.candidate(version, probes)
+                    self.activate(version, probes)
+            else:
+                self.candidate(version, probes)
+                self.activate(version, probes)
+            nft(grant)
+            read_static("source_exempt_web", exempt)
+            dbfile = "country-" + sha(db) + ".mmdb"
+            if not (self.state / dbfile).exists():
+                atomic(self.state / dbfile, db)
+            atomic(
+                state,
+                dict(
+                    config=c,
+                    mmdb=dbfile,
+                    countries=codes,
+                    geo=geo,
+                    exempt=exempt,
+                    cache=cache,
+                    records=records,
+                    version=version,
+                    probes=probes,
+                ),
+            )
+            atomic(journal, dict(stage="active", desired=version, nft_verified=exempt))
+        except Exception as e:
+            atomic(journal, dict(stage="recovering", error=str(e), recovery=recovery))
+            nft(hold)
+            if prev:
+                self.activate(recovery, old_probes)
+                nft(revision_batch(recovery))
+                prev.update(geo=retained, exempt=retain_nft, version=recovery, probes=old_probes)
+                atomic(state, prev)
+            else:
+                switch_link(self.ng / "current", BOOT)
+                npm_nginx("-t")
+                npm_nginx("-s", "reload")
+            atomic(journal, dict(stage="last-good", error=str(e), active=recovery))
+            raise
+        keep = {version, recovery, BOOT}
+        for child in self.ng.iterdir():
+            if re.fullmatch("[0-9a-f]{24}", child.name) and child.name not in keep:
+                shutil.rmtree(child)
+        keep_databases = {name.removeprefix("country-") for name in (dbfile, prev.get("mmdb", ""))}
+        for child in self.databases.glob("*.mmdb"):
+            if re.fullmatch(r"[0-9a-f]{64}\.mmdb", child.name) and child.name not in keep_databases:
+                child.unlink()
+        for child in self.state.glob("country-*.mmdb"):
+            if child.name not in (dbfile, prev.get("mmdb")):
+                child.unlink()
+        if invalid:
+            raise ValueError("applied expiry reconciliation to last valid inputs: " + invalid)
+
+    def ticket(self, op, kind, addr, seconds=0, start=None):
+        require(kind in JAILS.values() and op in ("ban", "unban"), "invalid action")
+        addr = str(ip.ip_address(addr))
+        with lock(self.state / "tickets.lock"):
+            now = int(time.time())
+            live = read_json(self.state / "tickets.json", {})
+            key = f"{kind}/{addr}"
+            if op == "ban":
+                require(seconds == -1 or seconds > 0, "invalid ticket duration")
+                live[key] = -1 if seconds == -1 else (start if start is not None else now) + seconds
+            else:
+                live.pop(key, None)
+            self.write_ticket(kind, addr, live, now)
+            atomic(self.state / "tickets.json", live)
+
+    def write_ticket(self, kind, addr, live, now):
+        key = f"{kind}/{addr}"
+        deadlines = [live.get(key, 0)]
+        for r in read_json(self.state / "handoff.json", []):
+            if r["kind"] == kind and r["ip"] == addr:
+                deadlines.append(r["expiry"])
+        transfer = read_json(self.state / "rollback.json", {})
+        deadlines.extend(
+            int(r["expiry"]) for r in transfer.get("bans", []) if r["kind"] == kind and r["ip"] == addr
+        )
+        expiry = -1 if -1 in deadlines else max(deadlines)
+        name = f"f2b_{kind}_v{ip.ip_address(addr).version}"
+        batch = f"destroy element {TABLE} {name} {{ {addr} }}\n"
+        if expiry == -1 or expiry > now:
+            ttl = "" if expiry == -1 else f" timeout {expiry - now}s"
+            batch += f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
+        nft(batch)
+
+    def replay_legacy(self, previous=()):
+        with lock(self.state / "tickets.lock"):
+            records = read_json(self.state / "handoff.json", [])
+            live = read_json(self.state / "tickets.json", {})
+            for kind, addr in {(r["kind"], r["ip"]) for r in [*previous, *records]}:
+                self.write_ticket(kind, addr, live, int(time.time()))
+
+    def bans(self):
+        result = []
+        for kind in JAILS.values():
+            for v in FAMILIES:
+                # Text expiry carries explicit units across nft versions.
+                out = run("nft", "list", "set", "inet", "vpskit_edge", f"f2b_{kind}_v{v}")
+                match = re.search(r"elements\s*=\s*\{([^}]*)\}", out)
+                if not match:
+                    continue
+                for entry in match[1].split(","):
+                    words = entry.split()
+                    require(words, "empty dynamic element")
+                    expiry = -1
+                    if "timeout" in words or "expires" in words:
+                        require("expires" in words, "missing dynamic expiry")
+                        expiry = time.time() + duration_seconds(words[words.index("expires") + 1])
+                    result.append(dict(kind=kind, ip=str(ip.ip_address(words[0])), expiry=expiry))
+        return result
+
+    def unban(self, target):
+        if target == "self":
+            ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+            require(ssh, "cannot determine caller IP from SSH_CONNECTION; pass an explicit IP")
+            target = ssh[0].removeprefix("::ffff:")
+        addr = None if target == "all" else str(ip.ip_address(target))
+        # fail2ban synchronously invokes actionunban; take tickets.lock afterwards.
+        # Still clear local tickets and kernel sets if fail2ban is stopped.
+        try:
+            if addr is None:
+                run("fail2ban-client", "unban", "--all")
+            else:
+                run("fail2ban-client", "unban", addr)
+        except RuntimeError as e:
+            print(f"WARN fail2ban-client unban skipped ({e}); clearing kernel sets directly")
+        with lock(self.state / "tickets.lock"):
+            records = read_json(self.state / "handoff.json", [])
+            atomic(self.state / "handoff.json", [r for r in records if addr and r["ip"] != addr])
+            live = read_json(self.state / "tickets.json", {})
+            if addr is None:
+                live = {}
+            else:
+                for kind in JAILS.values():
+                    live.pop(f"{kind}/{addr}", None)
+            for r in self.bans():
+                if addr is None or addr == r["ip"]:
+                    self.write_ticket(r["kind"], r["ip"], live, int(time.time()))
+            atomic(self.state / "tickets.json", live)
+
+    def legacy(self):
+        records = []
+        for jail, kind, action in [
+            ("npmplus-scan", "guard", "vpskit-ufw-docker"),
+            ("sshd", "ssh", "ufw"),
+        ]:
+            if jail == "npmplus-scan":
+                status = run("fail2ban-client", "status")
+                listed = re.search(r"Jail list:\s*(.*)", status)
+                require(listed, "unrecognized jail list")
+                if jail not in listed[1].replace(",", " ").split():
+                    require("npmplus-guard" not in listed[1], "new jails already active")
+                    continue
+            actions = run("fail2ban-client", "get", jail, "actions").strip().splitlines()
+            require(
+                [s.strip() for s in actions if s.strip() and not s.endswith(":")] == [action],
+                f"{jail}: unexpected legacy actions",
+            )
+            raw = run("fail2ban-client", "get", jail, "banip", "--with-time")
+            for r in parse_bans(raw, jail):
+                records.append(dict(r, kind=kind, action=action, origin="legacy:" + jail))
+        return records
+
+    def snapshot(self):
+        old = read_json(self.state / "handoff.json", [])
+        records = self.legacy()
+        atomic(self.state / "handoff.json", records)
+        self.replay_legacy(old)
+        self.verify_handoff(records)
+        return records
+
+    def verify_handoff(self, records):
+        current = {(r["kind"], r["ip"]): r["expiry"] for r in self.bans()}
+        for r in records:
+            if r["expiry"] > time.time() + 2:
+                expires = current.get((r["kind"], r["ip"]), 0)
+                require(expires == -1 or expires >= r["expiry"] - 2, "handoff TTL mismatch")
+
+    def overlay(self):
+        result = {self.etc / "fail2ban" / path: source.read_bytes() for path, source in FILES.items()}
+        result[self.etc / "systemd/system/fail2ban.service.d/70-vpskit-edge.conf"] = (
+            TPL / "systemd/fail2ban-edge.conf"
+        ).read_bytes()
+        return result
+
+    @contextlib.contextmanager
+    def quiet_old_jails(self):
+        # Only the short commit window. Leave UFW rules in place while the old
+        # actions stop (the historical web action also deletes a generic REJECT).
+        # The audited exact-spec cleanup below is the sole UFW writer.
+        actions = []
+        try:
+            existing = (
+                run("fail2ban-client", "status").partition("Jail list:")[2].replace(",", " ").split()
+            )
+            for jail, action in [("sshd", "ufw"), ("npmplus-scan", "vpskit-ufw-docker")]:
+                if jail not in existing:
+                    continue
+                require(
+                    action in run("fail2ban-client", "get", jail, "actions").split(),
+                    "unexpected legacy writer",
+                )
+                args = (jail, "action", action, "actionunban")
+                old = run("fail2ban-client", "get", *args).strip()
+                run("fail2ban-client", "set", jail, "idle", "on")
+                actions.append((jail, action, old))
+                run("fail2ban-client", "set", *args, "/bin/true")
+            yield
+        finally:
+            for jail, action, old in actions:
+                active = (
+                    run("fail2ban-client", "status").partition("Jail list:")[2].replace(",", " ").split()
+                )
+                if jail in active and action in run("fail2ban-client", "get", jail, "actions").split():
+                    run("fail2ban-client", "set", jail, "action", action, "actionunban", old)
+                    run("fail2ban-client", "set", jail, "idle", "off")
+
+    def migrate(self, commit):
+        require(not (self.state / "rollback.json").exists(), "rollback pending")
+        phase = self.state / "migration.json"
+        status = read_json(phase, {})
+        if status.get("phase") == "active":
+            return
+        if status.get("phase") == "installing":
+            try:
+                ssh_actions = run("fail2ban-client", "get", "sshd", "actions").split()
+            except RuntimeError:
+                ssh_actions = []
+            if "ufw" in ssh_actions:
+                with self.quiet_old_jails():
+                    self.snapshot()
+                    self.install_jails()
+            else:
+                self.install_jails()
+            return
+        if commit:
+            with self.quiet_old_jails():
+                self.prepare_migration()
+                self.install_jails()
+        else:
+            records = self.snapshot()
+            print(f"已交接 {len(records)} 条活动 ticket。核验独立 canary 的新表计数后执行 --commit。")
+
+    def prepare_migration(self):
+        records = self.snapshot()
+        rules = owned_rules(run("ufw", "status", "numbered"), records)
+        atomic(self.state / "ufw-handoff.json", rules)
+        backup = self.state / "legacy-overlay"
+        backup.mkdir(mode=0o700, exist_ok=True)
+        for i, p in enumerate(self.overlay()):
+            if p.exists():
+                atomic(backup / str(i), p.read_bytes())
+            else:
+                (backup / str(i)).unlink(missing_ok=True)
+        atomic(self.state / "migration.json", {"phase": "installing"})
+
+    def install_jails(self):
+        for p, raw in self.overlay().items():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            atomic(p, raw, 0o644)
+        run("fail2ban-client", "-t")
+        run("systemctl", "daemon-reload")
+        run("systemctl", "restart", "fail2ban")
+        for jail in JAILS:
+            require(
+                "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"), f"{jail} did not switch"
+            )
+        self.replay_legacy()
+        self.verify_handoff(read_json(self.state / "handoff.json", []))
+        # Old actions can already have withdrawn their own rules on restart.
+        # Use exact specs still present, never a stale numbered-rule index.
+        candidates = read_json(self.state / "ufw-handoff.json", [])
+        still = owned_rules(run("ufw", "status", "numbered"), read_json(self.state / "handoff.json", []))
+        for rule in candidates:
+            if rule in still:
+                run("ufw", *rule)
+        atomic(self.state / "migration.json", {"phase": "active"})
+
+    def rollback(self, finish, force):
+        path = self.state / "rollback.json"
+        errors = []
+
+        def step(fn):
+            try:
+                return fn()
+            except Exception as e:
+                if not force:
+                    raise
+                errors.append(str(e))
+
+        for name in ["whitelist", "drop"]:
+            step(lambda: run("systemctl", "disable", "--now", f"vpskit-{name}-sync.timer"))
+            if force:
+                step(lambda: run("systemctl", "stop", f"vpskit-{name}-sync.service"))
+        # CLI syncs share publish.lock and check rollback.json after acquiring it.
+        if not path.exists():
+            rows = step(self.bans)
+            atomic(
+                path, {"bans": rows or [], "time": int(time.time()), "inventory_ok": rows is not None}
+            )
+        inventory = step(lambda: read_json(path)) or {}
+        rows = inventory.get("bans", [])
+        if force and not isinstance(rows, list):
+            rows = []
+            errors.append("rollback inventory unreadable")
+        now = time.time()
+        print("回滚交接清单（kind IP 剩余秒；-1 永久）", flush=True)
+        for row in rows:
+            if row["expiry"] == -1 or row["expiry"] > now:
+                print(
+                    row["kind"],
+                    row["ip"],
+                    -1 if row["expiry"] == -1 else int(row["expiry"] - now),
+                    flush=True,
+                )
+
+        def restore_files():
+            phase = self.state / "migration.json"
+            if phase.exists():
+                backup = self.state / "legacy-overlay"
+                require(backup.is_dir(), "missing legacy overlay backup")
+                for i, p in enumerate(self.overlay()):
+                    old = backup / str(i)
+                    if old.exists():
+                        atomic(p, old.read_bytes(), 0o644)
+                    else:
+                        p.unlink(missing_ok=True)
+                run("systemctl", "daemon-reload")
+                run("fail2ban-client", "-t")
+                run("systemctl", "restart", "fail2ban")
+                phase.unlink()
+
+        def detach_region():
+            link = self.ng / "current"
+            if link.is_symlink() and link.resolve().name != BOOT:
+                before = os.readlink(link)
+                switch_link(link, BOOT)
+                try:
+                    npm_nginx("-t")
+                    npm_nginx("-s", "reload")
+                except Exception:
+                    switch_link(link, before)
+                    raise
+
+        step(detach_region)
+        step(restore_files)
+        if force and not (self.state / "legacy-overlay").is_dir():
+            for p, content in self.overlay().items():
+                if p.is_file() and p.read_bytes() == content:
+                    p.unlink()
+            step(lambda: run("systemctl", "daemon-reload"))
+            step(lambda: run("systemctl", "restart", "fail2ban"))
+        # Emergency cleanup also works when migration state/backups were lost.
+        dropin = self.etc / "systemd/system/fail2ban.service.d/70-vpskit-edge.conf"
+        if dropin.exists() and dropin.read_bytes() == (TPL / "systemd/fail2ban-edge.conf").read_bytes():
+            dropin.unlink()
+            step(lambda: run("systemctl", "daemon-reload"))
+        if not (finish or force):
+            print("新表仍在。按清单在旧 jail 核对/接管后，用 --finish 卸表。")
+            return
+
+        def verify():
+            legacy = self.legacy()
+            actual = {(r["kind"], r["ip"]): r["expiry"] for r in legacy}
+            ufw_rules = owned_rules(run("ufw", "status", "numbered"), legacy)
+            for r in rows:
+                if r["expiry"] != -1 and r["expiry"] <= time.time():
+                    continue
+                k = "ssh" if r["kind"] == "ssh" else "guard"
+                require(
+                    r["expiry"] != -1 and actual.get((k, r["ip"]), 0) >= int(r["expiry"]) - 2,
+                    "old jail coverage/expiry incomplete",
+                )
+                require(
+                    all(rule in ufw_rules for rule in rule_specs(k, r["ip"])),
+                    "old UFW coverage incomplete",
+                )
+
+        step(verify)
+        step(lambda: run("systemctl", "disable", "--now", "vpskit-edge-nft.service"))
+        if force:
+            run("nft", "destroy", "table", "inet", "vpskit_edge")
+        elif table_exists():
+            nft("delete table " + TABLE)
+        (self.state / "enabled").unlink(missing_ok=True)
+        for name in (
+            "handoff.json",
+            "tickets.json",
+            "migration.json",
+            "policy.json",
+            "publish.json",
+            "restoring",
+        ):
+            (self.state / name).unlink(missing_ok=True)
+        atomic(self.state / "last-rollback.json", dict(inventory, warnings=errors))
+        path.unlink()
+        if errors:
+            print("强制卸表后的待核验项：", *errors, sep="\n")
+
+    def check_logs(self, full_coverage=True):
+        # Keep the full dump in memory; the Advanced sections may contain keys.
+        text = npm_nginx("-T")
+        expected = "[$time_iso8601] peer=$vpskit_peer site=$vpskit_site method=$vpskit_method reason=$vpskit_reason status=$status"
+        require(
+            re.search(r"(?m)^\s*log_format alog '" + re.escape(expected) + r"';", text),
+            "unexpected alog format",
+        )
+        directives = re.findall(r"(?m)^\s*access_log\s+([^;]+);", text)
+        require("/data/nginx/logs/access.log alog" in directives, "missing parent security access_log")
+        for rule in directives:
+            target = rule.split()[0]
+            if target.startswith("/data/nginx/logs/") and target.endswith("access.log"):
+                require(rule.endswith(" alog"), "unsafe format in jail input")
+        print(
+            "HTTP alog verified"
+            + ("; verify per-site inheritance with fresh events" if full_coverage else "")
+        )
+        pattern = re.compile(
+            r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\] peer=(\S+) site=(api|sub|status|admin|fallback|other) method=[A-Z]+ reason=(none|guard|auth) status=\d{3}$"
+        )
+        seen = set()
+        gateway = self.conf()["bridge_gateway"]
+        primary = self.root / "srv/logs/npmplus/access.log"
+        require(primary.is_file(), "missing access.log")
+        for name in ("access", "fallback_access"):
+            path = self.root / f"srv/logs/npmplus/{name}.log"
+            if not path.is_file():
+                continue
+            for line in run("tail", "-n", "2000", str(path)).splitlines():
+                m = pattern.fullmatch(line)
+                if not m:
+                    continue  # Files can still contain records from before C2.
+                addr = ip.ip_address(m[1])
+                require(str(addr) != gateway, "桥网关 .1 被记为客户端；暂停该族入口")
+                seen.add(m[2])
+        if full_coverage:
+            missing = {"api", "sub", "status", "admin", "fallback"} - seen
+            require(not missing, "missing recent safe log classes: " + ", ".join(sorted(missing)))
+            print("日志覆盖已观测", ", ".join(sorted(seen)))
+
+    def audit_isolation(self):
+        require((self.ng.stat().st_mode & 0o777) == 0o755, "nginx runtime dir mode != 0755")
+        for d in (self.state, self.nftdir):
+            require((d.stat().st_mode & 0o777) == 0o700, f"{d.name} dir mode != 0700")
+        for name in ("source-whitelist.conf", "geo-deny-countries.conf", "edge.json", "Country.mmdb"):
+            p = self.ops / name
+            if not p.exists():
+                continue
+            require(not p.is_symlink() and p.is_file(), f"{name}: must be regular file")
+            st = p.stat()
+            require((st.st_mode & 0o777) == 0o600, f"{name}: mode != 0600")
+            if self.root == Path("/"):
+                require(st.st_uid == 0 and st.st_gid == 0, f"{name}: owner != root:root")
+        logdir = self.root / "srv/logs/npmplus"
+        if logdir.exists():
+            require((logdir.stat().st_mode & 0o022) == 0, "npmplus log dir writable by group/others")
+        forbidden = tuple(
+            str((self.ops / rel).resolve())
+            for rel in (
+                "source-whitelist.conf",
+                "geo-deny-countries.conf",
+                "edge.json",
+                "Country.mmdb",
+                "nginx-snippets",
+                "edge-runtime/state",
+                "edge-runtime/nft",
+            )
+        )
+        containers = run("docker", "ps", "--format", "{{.Names}}").splitlines()
+        require("npmplus" in containers, "npmplus container not running")
+        active_policy = (self.ng / "current").resolve().name != BOOT
+        for cname in containers:
+            mounts = json.loads(run("docker", "inspect", "--format", "{{json .Mounts}}", cname)) or []
+            by_dest = {}
+            for m in mounts:
+                src = str(Path(m["Source"]).resolve()) if m.get("Source") else ""
+                if src:
+                    prefix = src.rstrip("/") + "/"
+                    for bad in forbidden:
+                        require(
+                            src != bad and not src.startswith(bad + "/") and not bad.startswith(prefix),
+                            f"{cname} mounts private host path {bad}",
+                        )
+                by_dest[m.get("Destination")] = m
+            if cname == "npmplus":
+                edge_m = by_dest.get(MOUNT)
+                require(
+                    edge_m
+                    and edge_m.get("RW") is False
+                    and Path(edge_m.get("Source", "")).resolve() == self.ng.resolve(),
+                    "npmplus missing read-only /etc/vpskit-edge mount",
+                )
+                if active_policy:
+                    geo_m = by_dest.get(MMDB_MOUNT)
+                    require(
+                        geo_m
+                        and geo_m.get("RW") is False
+                        and Path(geo_m.get("Source", "")).resolve() == self.databases.resolve(),
+                        f"npmplus missing read-only {MMDB_MOUNT} mount",
+                    )
+
+    def check_ports(self, running=False):
+        c = self.conf()
+        admin = set(c["admin_tcp"])
+        if running:
+            require(set(elements("admin_tcp")) == admin, "kernel admin port set mismatch")
+        containers = run("docker", "ps", "--format", "{{.Names}}").splitlines()
+        for name in containers:
+            ports = (
+                json.loads(run("docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", name))
+                or {}
+            )
+            for target, bindings in ports.items():
+                for bind in bindings or []:
+                    addr = ip.ip_address(bind["HostIp"])
+                    port = int(bind["HostPort"])
+                    print(name, target, addr, port)
+                    internal = name in (
+                        "cpa",
+                        "cpa-keeper",
+                        "dockge",
+                        "filebrowser",
+                        "komari",
+                        "warp",
+                    ) or (name, target) in [
+                        ("npmplus", "81/tcp"),
+                        ("s-ui", "2095/tcp"),
+                        ("s-ui", "2096/tcp"),
+                    ]
+                    if internal and not (addr.is_loopback or addr in ip.ip_network("100.64.0.0/10")):
+                        require(
+                            target.endswith("/tcp") and port in admin,
+                            f"{name} published port missing from WAN guard",
+                        )
+                    if not internal and target.endswith("/tcp"):
+                        require(port not in admin, f"{name} public listener overlaps admin_tcp")
+                    if name == "npmplus" and target == "80/tcp":
+                        require(addr.is_loopback, "NPMplus public HTTP enabled")
+
+    def audit(self):
+        c = self.conf()
+        self.audit_isolation()
+        self.check_ports(running=True)
+        self.check_logs(full_coverage=False)
+        state = read_json(self.state / "drop-status.json", {})
+        print("DROP latest attempt", state.get("attempt", "未同步"))
+        for v, info in state.get("active", {}).items():
+            readback = ranges(elements("drop_v" + v))
+            require(list(map(str, readback)) == info["networks"], "DROP coverage drift")
+            print(
+                "IPv" + v,
+                "source_records",
+                info["source_records"],
+                "kernel_elements",
+                len(elements("drop_v" + v)),
+            )
+        prev = read_json(self.state / "policy.json", {})
+        print("policy publication", read_json(self.state / "publish.json", {}))
+        if prev:
+            self.probe(prev["version"], prev["probes"], "active")
+            read_static("source_exempt_web", prev["exempt"])
+            markers = elements("policy_revision")
+            require(
+                len(markers) == 1 and int(str(markers[0]), 0) == int(prev["version"][:8], 16),
+                "nft policy revision drift",
+            )
+            print("worker + nft revision and coverage verified", prev["version"])
+        topology = json.loads(run("docker", "network", "inspect", "net_core"))[0]
+        gateways = {
+            str(ip.ip_address(x["Gateway"])) for x in topology["IPAM"]["Config"] if x.get("Gateway")
+        } | {str(ip.ip_address(c["bridge_gateway"]))}
+        if not topology["EnableIPv6"]:
+            print("WARN net_core IPv6=false；须用公网双栈新请求核实 peer，发现网关源时停止该族入口")
+        for name in ("access", "fallback_access"):
+            p = self.root / f"srv/logs/npmplus/{name}.log"
+            if p.exists():
+                for line in run("tail", "-n", "1000", str(p)).splitlines():
+                    if any(f" peer={g} " in line for g in gateways):
+                        raise ValueError("检测到桥网关洗白；停止该公网族监听，勿豁免网关或信任 XFF")
+        for jail in JAILS:
+            print(jail, "effective ignoreip:", run("fail2ban-client", "get", jail, "ignoreip").strip())
+
+
+def rule_specs(kind, addr):
+    if kind == "ssh":
+        return [["delete", "reject", "from", addr, "to", "any"]]
+    return [
+        ["route", "delete", "reject", "proto", proto, "from", addr, "to", "any", "port", port]
+        for port, proto in [("80", "tcp"), ("443", "udp"), ("443", "tcp")]
+    ]
+
+
+def owned_rules(status, records):
+    rules = []
+    for r in records:
+        addr = r["ip"]
+        for rule in rule_specs(r["kind"], addr):
+            dest, action = (
+                ("Anywhere", "IN") if r["kind"] == "ssh" else (rule[-1] + "/" + rule[4], "FWD")
+            )
+            comment = r"(?:\s+# by Fail2Ban\b.*)?" if r["kind"] == "ssh" else ""
+            pattern = rf"^\[\s*\d+\]\s+{re.escape(dest)}(?: \(v6\))?\s+REJECT {action}\s+{re.escape(addr)}(?:\s+\(v6\))?{comment}\s*$"
+            if re.search(pattern, status, re.MULTILINE):
+                rules.append(rule)
+    return rules
+
+
+def duration_seconds(text):
+    parts = re.findall(r"(\d+)(ms|[dhms])", text)
+    require(parts and "".join(n + u for n, u in parts) == text, "invalid nft expires")
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(int(n) * units[u] for n, u in parts)

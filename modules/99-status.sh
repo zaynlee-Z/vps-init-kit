@@ -50,10 +50,13 @@ run_module_status() {
     local f2b_status="${C_YELLOW}未安装${C_RESET}"
     if command -v fail2ban-client >/dev/null 2>&1; then
         if systemctl is-active --quiet fail2ban 2>/dev/null; then
-            local banned_ssh banned_npm
-            banned_ssh="$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}' || echo "0")"
-            banned_npm="$(fail2ban-client status npmplus-scan 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}' || echo "0")"
-            f2b_status="${C_GREEN}运行中${C_RESET} (当前封禁: sshd=${banned_ssh:-0}, npmplus-scan=${banned_npm:-0})"
+            local jail count
+            f2b_status="${C_GREEN}运行中${C_RESET}"
+            for jail in sshd npmplus-scan npmplus-guard npmplus-auth-scan; do
+                if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')"; then
+                    f2b_status+=" ${jail}=${count}"
+                fi
+            done
         else
             f2b_status="${C_RED}已停止${C_RESET}"
         fi
@@ -171,7 +174,7 @@ run_module_security_audit() {
             fi
         done
         if [[ "${#leaked_admin[@]}" -eq 0 ]]; then
-            _audit_pass "所有 B 级管理后台高位端口对公网 100% 隐身（未在 UFW 公网放行）"
+            _audit_pass "未发现显式 UFW 后台放行；仍需核对双栈 Docker 发布及 WAN 原始目的拦截"
         else
             _audit_fail "以下管理后台端口被误放行到公网 UFW: ${leaked_admin[*]}"
         fi
@@ -218,7 +221,7 @@ run_module_security_audit() {
         # 5. 机密文件 0600 最小权限与 CPA 只读插件防篡改核查
         local bad_perms=() f mode
         shopt -s nullglob
-        for f in /srv/ops/ports.env /srv/README.md /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
+        for f in /srv/ops/ports.env /srv/README.md /srv/ops/source-whitelist.conf /srv/ops/geo-deny-countries.conf /srv/ops/edge.json /srv/ops/Country.mmdb /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
             [[ ! -e "$f" ]] && continue
             mode="$(stat -c '%a' "$f" 2>/dev/null || echo "")"
             [[ "$mode" != "600" ]] && bad_perms+=("${f}(${mode})")
@@ -242,14 +245,18 @@ run_module_security_audit() {
         fi
     fi
 
+    if edge_managed; then
+        edge_cli --edge-audit || _audit_fail "边缘运行态审计未通过"
+    fi
+
     # 6. Fail2ban 规则与转发链动作核查
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         _audit_pass "Fail2ban 入侵防御守护进程运行正常"
-        if [[ -f /etc/fail2ban/jail.d/10-vpskit-npmplus.local ]]; then
+        if ! edge_managed && [[ -f /etc/fail2ban/jail.d/10-vpskit-npmplus.local ]]; then
             if grep -q "banaction = vpskit-ufw-docker" /etc/fail2ban/jail.d/10-vpskit-npmplus.local 2>/dev/null; then
                 _audit_pass "[npmplus-scan] 已采用转发链精准封禁动作 (vpskit-ufw-docker)，真封 443 且不误锁 SSH"
             else
-                _audit_warn "[npmplus-scan] 仍在使用旧版 ufw 动作（运行 sudo vpskit --init-srv 可升级为转发链精准封禁）"
+                _audit_warn "[npmplus-scan] 仍在使用旧版 ufw 动作（请参照 docs/edge-manual-migration.md 盘点并迁移）"
             fi
         fi
     else

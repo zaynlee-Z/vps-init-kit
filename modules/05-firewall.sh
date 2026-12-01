@@ -201,6 +201,7 @@ EOF
 
 # 配置并启动 Fail2ban（基于 Debian 13 systemd backend + ufw banaction）
 firewall_setup_fail2ban() {
+    if edge_managed; then log_info "保留边缘受管 jail"; return; fi
     local ssh_port="$1"
     log_info "正在安装并配置 Fail2ban (systemd 日志后端 + UFW 封禁联动)..."
     apt_install_safe fail2ban python3-systemd
@@ -343,74 +344,9 @@ _is_valid_ip_literal() {
     [[ -n "$ip" && ${#ip} -le 45 && "$ip" =~ ^[0-9a-fA-F.:]+$ ]] && [[ "$ip" == *.* || "$ip" == *:* ]]
 }
 
-# 解析 NPMplus 日志，为指定被封 IP 输出命中的域名、状态码分布与可读原因归因
-_explain_npmplus_ban_for_ip() {
-    local target_ip="$1"
-    local log_files=()
-    local f
-    shopt -s nullglob
-    for f in /srv/logs/npmplus/*access.log; do
-        [[ -s "$f" ]] && log_files+=("$f")
-    done
-    shopt -u nullglob
-
-    if [[ "${#log_files[@]}" -eq 0 ]]; then
-        printf '      └─ 日志详情: 暂无 /srv/logs/npmplus/*access.log 记录\n'
-        return 0
-    fi
-
-    # NPMplus alog 标准列: $1=[dd/Mon/yyyy:HH:MM:SS $2=+zzzz] $3=host $4=remote_addr $5=req_time "$request" $status
-    awk -v ip="$target_ip" '
-    $4 == ip {
-        # 提取双引号内的 request 与紧随其后的三位数 status
-        if (match($0, /"[^"]*"[[:space:]]+[0-9]{3}/)) {
-            seg = substr($0, RSTART, RLENGTH)
-            sub(/^"/, "", seg)
-            qpos = index(seg, "\"")
-            req = substr(seg, 1, qpos - 1)
-            st = substr(seg, qpos + 1)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", st)
-
-            # 仅统计异常/拦截状态码（429 正常限流与 499 主动断流已豁免不封禁）
-            if (st ~ /^(40[0-8]|41[0-9]|42[0-8]|431|444|451)$/) {
-                hit++
-                last_ts = substr($1, 2) " " substr($2, 1, length($2)-1)
-                host = $3
-                hosts[host]++
-                codes[st]++
-                last_req = req
-                last_host = host
-                last_st = st
-
-                if (st == "444" && host ~ /^ops-/) reasons["非白名单探测管理后台(444)"]++
-                else if (st == "444" && host ~ /^sub\./) reasons["探测非订阅路径(444)"]++
-                else if (st == "444") reasons["未匹配泛解析默认站/非法路径(444)"]++
-                else if (st == "400") reasons["畸形请求或违规URL传Key(400)"]++
-                else if (st == "401") reasons["缺少或错误API凭证头(401)"]++
-                else if (st == "403") reasons["权限拒绝/WAF或地区拦截(403)"]++
-                else if (st == "405") reasons["非法HTTP方法探测(405)"]++
-                else if (st == "451") reasons["GeoIP地区访问限制(451)"]++
-                else if (st == "404") reasons["高频目录/敏感文件扫描(404)"]++
-                else reasons["异常4xx客户端探测(" st ")"]++
-            }
-        }
-    }
-    END {
-        if (hit == 0) {
-            printf "      └─ 日志详情: 当前日志轮转周期内未检索到该 IP 的 4xx/444 记录（可能来自更早日志或手动封禁）\n"
-            exit 0
-        }
-        h_str = ""; for (h in hosts) h_str = (h_str ? h_str ", " : "") h "(" hosts[h] "次)"
-        r_str = ""; for (r in reasons) r_str = (r_str ? r_str " + " : "") r
-        printf "      ├─ 触发网站 : %s\n", h_str
-        printf "      ├─ 封禁原因 : %s (累计异常命中 %d 次)\n", r_str, hit
-        printf "      └─ 最后请求 : [%s] %s -> \"%s\" (HTTP %s)\n", last_ts, last_host, last_req, last_st
-    }
-    ' "${log_files[@]}"
-}
-
 # 全景展示当前所有被封锁 IP、触发网站与原因分析
 firewall_show_bans() {
+    if edge_managed; then edge_cli --edge-bans; return; fi
     require_root
     log_step "Fail2ban & UFW 封禁雷达（被封 IP / 触发站点 / 原因溯源）"
 
@@ -466,7 +402,7 @@ firewall_show_bans() {
             printf '  %b[%d] %s%b%b\n' "$C_YELLOW" "$idx" "$ip" "$C_RESET" "$self_tag"
 
             if [[ "$j" == "npmplus-scan" ]]; then
-                _explain_npmplus_ban_for_ip "$ip"
+                echo "      └─ 旧 Web jail 命中"
             elif [[ "$j" == "sshd" ]]; then
                 local ssh_summary=""
                 ssh_summary="$(journalctl -u ssh -n 500 --no-pager 2>/dev/null | grep -F "$ip" | tail -n 1 || true)"
@@ -512,6 +448,8 @@ firewall_unban_ip() {
         log_info "已自动识别你当前的本机公网 IP: ${target}"
     fi
 
+    if edge_managed; then edge_cli --edge-unban "$target"; return; fi
+
     local jails_raw jails=()
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         jails_raw="$(fail2ban-client status 2>/dev/null | awk -F: '/Jail list/ {gsub(/[,]/, " ", $2); print $2}' || true)"
@@ -538,14 +476,6 @@ firewall_unban_ip() {
             unbanned_any="true"
         fi
     done
-
-    # 双保险：同步清理 UFW 转发链与宿主机入站链中可能残留的同 IP 拒绝规则
-    if command -v ufw >/dev/null 2>&1; then
-        ufw route delete reject proto tcp from "$target" to any port 443 >/dev/null 2>&1 && unbanned_any="true" || true
-        ufw route delete reject proto udp from "$target" to any port 443 >/dev/null 2>&1 && unbanned_any="true" || true
-        ufw route delete reject proto tcp from "$target" to any port 80 >/dev/null 2>&1 && unbanned_any="true" || true
-        ufw delete reject from "$target" to any >/dev/null 2>&1 && unbanned_any="true" || true
-    fi
 
     if [[ "$unbanned_any" == "true" ]]; then
         log_ok "IP ${target} 已彻底解除全部封锁！"

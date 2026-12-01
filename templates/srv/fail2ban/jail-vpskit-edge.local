@@ -1,0 +1,31 @@
+[npmplus-scan]
+enabled = false
+
+[sshd]
+enabled = true
+backend = systemd
+action = vpskit-edge[kind=ssh]
+
+[npmplus-guard]
+enabled = true
+backend = auto
+filter = npmplus-guard
+action = vpskit-edge[kind=guard]
+logpath = /srv/logs/npmplus/*access.log
+maxretry = 10
+findtime = 2m
+bantime = 12h
+bantime.increment = true
+bantime.maxtime = 4w
+
+[npmplus-auth-scan]
+enabled = true
+backend = auto
+filter = npmplus-auth-scan
+action = vpskit-edge[kind=scan]
+logpath = /srv/logs/npmplus/*access.log
+maxretry = 10
+findtime = 2m
+bantime = 12h
+bantime.increment = true
+bantime.maxtime = 4w

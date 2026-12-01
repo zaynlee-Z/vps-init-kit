@@ -1,0 +1,359 @@
+"""Offline validation and rendering for the VPSKit edge policy (Python 3.11+)."""
+
+import hashlib
+import ipaddress as ip
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+BASE = Path(__file__).resolve().parents[1]
+TPL = BASE / "templates/edge"
+ISO = set((TPL / "iso3166.txt").read_text().split())
+FAMILIES = (4, 6)
+MIN_RECORDS = {4: 1382, 6: 72}
+DNS_NAME = re.compile(
+    r"(?=.{1,253}$)(?:(?!-)[a-z0-9-]{1,63}(?<!-)\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+    re.IGNORECASE | re.ASCII,
+)
+PROTECTED = tuple(
+    map(
+        ip.ip_network,
+        (
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+            "::/96",
+            "::ffff:0:0/96",
+            "100::/64",
+            "2001:db8::/32",
+            "fc00::/7",
+            "fe80::/10",
+            "fec0::/10",
+            "ff00::/8",
+        ),
+    )
+)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def atomic(path, data, mode=0o600):
+    if isinstance(data, (list, dict)):
+        data = json.dumps(data, sort_keys=True, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write(data.encode() if isinstance(data, str) else data)
+            os.fchmod(f.fileno(), mode)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def read_json(path, default=None):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def port_list(values):
+    require(
+        isinstance(values, list) and all(type(p) is int and 0 < p <= 65535 for p in values),
+        "invalid port list",
+    )
+    return sorted(set(values))
+
+
+def config(data):
+    require(DNS_NAME.fullmatch(data["domain"]), "invalid domain")
+    for key in ["admin_sites", "fallback_names"]:
+        require(
+            isinstance(data[key], list) and all(re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in data[key]),
+            key,
+        )
+    require(
+        data["wan"] and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", w) for w in data["wan"]), "invalid WAN"
+    )
+    require(data["web"] and data["ssh_tcp"], "web and SSH entries required")
+    backend = set(port_list(data["admin_tcp"]))
+    ssh = set(port_list(data["ssh_tcp"]))
+    for row in data["web"]:
+        require(row["wan"] in data["wan"], "web WAN")
+        row["address"] = str(ip.ip_address(row["address"]))
+        require(not (set(port_list(row["tcp"]) + [80]) & (backend | ssh)), "TCP port role overlap")
+        port_list(row["udp"])
+    require(not backend & ssh, "SSH blocked by admin_tcp")
+    ip.ip_address(data["bridge_gateway"])
+    for addr in data["protected"]:
+        ip.ip_network(addr)
+    return data
+
+
+def nft_set(name, kind, values=(), flags=""):
+    elems = ", ".join(map(str, values))
+    return (
+        f"    set {name} {{ type {kind}; {flags}"
+        + (f"elements = {{ {elems} }}; " if elems else "")
+        + "}"
+    )
+
+
+def firewall(c):
+    sets = [
+        nft_set("policy_revision", "mark"),
+        nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
+        nft_set("ssh_ports", "inet_service", port_list(c["ssh_tcp"])),
+        nft_set("admin_tcp", "inet_service", port_list(c["admin_tcp"])),
+    ]
+    exemptions, bans = [], []
+    for proto in ("tcp", "udp"):
+        ports = {p for row in c["web"] for p in row[proto]}
+        if proto == "tcp":
+            ports.add(80)
+        sets.append(nft_set("ban_web_" + proto, "inet_service", sorted(ports)))
+    for v in FAMILIES:
+        typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
+        for prefix in ["drop", "source_exempt_web"]:
+            sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
+        for jail in ["guard", "scan", "ssh"]:
+            name = f"f2b_{jail}_v{v}"
+            sets.append(nft_set(name, typ, flags="flags timeout; "))
+            for proto in ["tcp"] if jail == "ssh" else ["tcp", "udp"]:
+                ports = "ssh_ports" if jail == "ssh" else f"ban_web_{proto}"
+                bans.append(
+                    f"        fib daddr type local {proto} dport @{ports} {addr} saddr @{name} counter drop"
+                )
+        for proto in ("tcp", "udp"):
+            endpoints = sorted(
+                {
+                    f'"{r["wan"]}" . {r["address"]} . {port}'
+                    for r in c["web"]
+                    if ip.ip_address(r["address"]).version == v
+                    for port in r[proto]
+                }
+            )
+            name = f"intel_exempt_web_{proto}_v{v}"
+            sets.append(nft_set(name, "ifname . " + typ + " . inet_service", endpoints))
+            exemptions.append(
+                f"        ct state new fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
+            )
+    return (
+        (TPL / "nft/vpskit-edge.nft")
+        .read_text()
+        .replace("__SETS__", "\n".join(sets))
+        .replace("__EXEMPT__", "\n".join(exemptions))
+        .replace("__BANS__", "\n".join(bans))
+    )
+
+
+def lines(raw):
+    for number, line in enumerate(raw.split("\n"), 1):
+        require(
+            not any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in line),
+            f"control character on line {number}",
+        )
+        value = line.partition("#")[0].strip()
+        if value:
+            yield number, value
+
+
+def countries(raw):
+    codes = {value for _, value in lines(raw)}
+    require(codes <= ISO, "invalid ISO country")
+    return sorted(codes)
+
+
+def whitelist(raw):
+    result = []
+    for n, line in lines(raw):
+        source, *fields = line.split()
+        opts = {}
+        for field in fields:
+            key, sep, value = field.partition("=")
+            require(
+                sep and key in ("scope", "target", "expires") and key not in opts,
+                f"bad field on line {n}",
+            )
+            opts[key] = value
+        scope = opts.get("scope", "geo")
+        require(
+            scope in ("geo", "source-exempt") and opts.get("target", "public-web") == "public-web",
+            f"scope/target line {n}",
+        )
+        expiry = None
+        if "expires" in opts:
+            require(
+                re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", opts["expires"]), f"expires line {n}"
+            )
+            expiry = datetime.fromisoformat(opts["expires"]).timestamp()
+        try:
+            net = ip.ip_network(source)
+        except ValueError:
+            require(
+                DNS_NAME.fullmatch(source),
+                f"bad source line {n}",
+            )
+            source = source.lower()
+        else:
+            require(
+                net.prefixlen
+                and "%" not in source
+                and ("/" not in source or source.rsplit("/", 1)[1] == str(net.prefixlen)),
+                f"invalid network line {n}",
+            )
+            source = str(net)
+        result.append(dict(source=source, scope=scope, expiry=expiry))
+    return result
+
+
+def resolve(name):
+    answers = []
+    for rr in ["A", "AAAA"]:
+        try:
+            out = subprocess.run(
+                ["dig", "+time=3", "+tries=1", "+noall", "+comments", "+answer", name + ".", rr],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            return "temporary", []
+        if "status: NXDOMAIN," in out.stdout:
+            return "absent", []
+        if out.returncode or "status: NOERROR," not in out.stdout:
+            return "temporary", []
+        for line in out.stdout.splitlines():
+            fields = line.split()
+            if len(fields) == 5 and fields[2:4] == ["IN", rr]:
+                answers.append(str(ip.ip_network(fields[-1])))
+    return "ok", answers
+
+
+def memberships(records, cache, now, gateway, lookup=resolve):
+    geo, exempt, fresh = set(), set(), {}
+    for r in records:
+        if r["expiry"] is not None and r["expiry"] <= now:
+            continue
+        source = r["source"]
+        if "/" in source:
+            answers = [source]
+        else:
+            if source not in fresh:
+                status, answers = lookup(source)
+                if status == "temporary":
+                    cached = cache.get(source, {})
+                    if now - cached.get("time", 0) < 86400:
+                        fresh[source] = cached
+                elif status == "ok":
+                    fresh[source] = dict(time=now, answers=answers)
+                fresh.setdefault(source, {})
+            answers = fresh[source].get("answers", [])
+        for answer in answers:
+            net = ip.ip_network(answer)
+            require(
+                ip.ip_address(gateway) not in net, "白名单包含 Docker 桥网关；暂停接入并核验 IPv6 对端"
+            )
+            geo.add(str(net))
+            if r["scope"] == "source-exempt":
+                exempt.add(str(net))
+    return sorted(geo), sorted(exempt), fresh
+
+
+def validate_feed(raw, v, protected, previous=None, floor=None):
+    rows = [json.loads(line) for line in raw.decode().splitlines()]
+    require(len(rows) >= 2 and all(isinstance(r, dict) for r in rows), "empty or invalid DROP")
+    meta = rows.pop()
+    require(
+        meta.get("type") == "metadata" and all(meta.get(k) for k in ("timestamp", "copyright", "terms")),
+        "missing terminal metadata",
+    )
+    require(type(meta["timestamp"]) is int and meta["timestamp"] > 0, "bad timestamp")
+    require(
+        type(meta.get("records")) is int and meta["records"] == len(rows), "metadata.records mismatch"
+    )
+    require(len(rows) >= (MIN_RECORDS[v] if floor is None else floor), "below minimum records")
+    digest = sha(raw)
+    if previous:
+        require(5 * len(rows) >= 4 * previous["source_records"], "shrink exceeds 20%")
+        require(
+            meta["timestamp"] > previous["timestamp"]
+            or (meta["timestamp"] == previous["timestamp"] and digest == previous["sha256"]),
+            "older or conflicting DROP",
+        )
+    networks, warnings = set(), set()
+    limits = (8, 24, 12) if v == 4 else (19, 48, 29)
+    forbidden = (*PROTECTED, *protected)
+    for row in rows:
+        require("type" not in row and {"sblid", "rir", "cidr"} <= row.keys(), "bad DROP record")
+        net = ip.ip_network(row["cidr"])
+        require(
+            net.version == v and limits[0] <= net.prefixlen <= limits[1], "DROP family/prefix boundary"
+        )
+        require(
+            not any(x.version == v and x.overlaps(net) for x in forbidden), "protected address in DROP"
+        )
+        require(
+            net.network_address.is_global and net.broadcast_address.is_global and not net.is_multicast,
+            "non-public DROP",
+        )
+        if net.prefixlen < limits[2]:
+            warnings.add(str(net))
+        networks.add(net)
+    for net in sorted(warnings):
+        print(f"WARN broad DROP prefix {net}", file=sys.stderr)
+    return dict(
+        timestamp=meta["timestamp"],
+        copyright=meta["copyright"],
+        terms=meta["terms"],
+        source_records=len(rows),
+        distinct_cidrs=len(networks),
+        sha256=digest,
+        networks=list(map(str, ip.collapse_addresses(networks))),
+    )
+
+
+def parse_bans(raw, jail):
+    records = []
+    stamp = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        m = re.fullmatch(rf"\s*(\S+)\s+({stamp})\s+\+\s+(\d+)\s+=\s+({stamp})\s*", line)
+        require(m, f"{jail}: unrecognized/permanent ticket; keep old action")
+        addr, start, duration, end = m.groups()
+        # Fail2ban formats in the daemon's local timezone. Resolve DST folds
+        # against the reported duration; reject an ambiguous wall clock.
+        a, b = map(datetime.fromisoformat, (start, end))
+        ends = {
+            b.replace(fold=j).timestamp()
+            for i in (0, 1)
+            for j in (0, 1)
+            if b.replace(fold=j).timestamp() - a.replace(fold=i).timestamp() == int(duration)
+        }
+        require(len(ends) == 1, "ambiguous ban expiry; check fail2ban TZ")
+        records.append(
+            dict(jail=jail, ip=str(ip.ip_address(addr)), start=start, end=end, expiry=int(ends.pop()))
+        )
+    return records

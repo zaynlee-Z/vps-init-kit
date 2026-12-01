@@ -1,0 +1,17 @@
+{
+  "domain": "example.com",
+  "admin_sites": ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"],
+  "fallback_names": ["_", "localhost"],
+  "wan": ["ens7"],
+  "web": [
+    {"wan": "ens7", "address": "192.0.2.10", "tcp": [443], "udp": [443]},
+    {"wan": "ens7", "address": "2001:db8::10", "tcp": [443], "udp": [443]}
+  ],
+  "ssh_tcp": [22222],
+  "admin_tcp": [58081, 58317, 58080, 55001, 52095, 58082],
+  "bridge_gateway": "172.22.0.1",
+  "protected": [],
+  "allow_probe": ["1.1.1.1", "AU"],
+  "deny_probe": ["8.8.8.8", "US"],
+  "unknown_probe": "192.0.2.1"
+}

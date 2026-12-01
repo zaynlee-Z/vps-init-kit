@@ -1,0 +1,8 @@
+[Unit]
+Description=VPSKit whitelist sync
+Requires=vpskit-edge-nft.service
+After=vpskit-edge-nft.service docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vpskit --sync-whitelist

@@ -1,0 +1,5 @@
+{
+  "checked_utc": "2026-12-01T08:28:30Z",
+  "4": {"timestamp":1796097404,"source_records":1727,"distinct_cidrs":1726,"sha256":"d46ae9f8fe71f0fb2033ca645f575132e0c23976e086254f3e5471a540ea53bf","sample":{"cidr":"1.10.16.0/20","sblid":"SBL256894","rir":"apnic"}},
+  "6": {"timestamp":1795685204,"source_records":90,"distinct_cidrs":90,"sha256":"05113c05a14c4ac282dab2812d7f750c167a91832161c2aacfba4ffffb8d6980","sample":{"cidr":"2001:678:254::/48","sblid":"SBL697648","rir":"ripencc"}}
+}

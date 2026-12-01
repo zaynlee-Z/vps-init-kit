@@ -1,6 +1,7 @@
 services:
   npmplus:
-    image: docker.io/zoeyvid/npmplus:latest
+    image: local/vpskit-npmplus:2026-11-18-r1-edge1
+    build: /srv/ops/edge-runtime/npmplus-build
     container_name: npmplus
     restart: unless-stopped
     security_opt:
@@ -24,10 +25,12 @@ services:
       - ACME_KEY_TYPE=rsa
       - ACME_KEY_SIZE=2048
       - DISABLE_HTTP=true
-      - LOGROTATE=true
+      - LOGROTATE=true  # 固定镜像保留落盘开关，轮转循环在构建时移除
       - NGINX_LOAD_GEOIP2_MODULE=true
       - GOA=false
     volumes:
+      - /srv/ops/edge-runtime/nginx:/etc/vpskit-edge:ro
+      - /srv/data/vpskit-geoip:/etc/vpskit-geoip:ro
       - /srv/data/npmplus:/data
       - /srv/logs/npmplus:/data/nginx/logs
     networks:

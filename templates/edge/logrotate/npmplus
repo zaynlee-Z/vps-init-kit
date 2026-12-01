@@ -1,0 +1,16 @@
+/srv/logs/npmplus/*.log {
+    daily
+    maxsize 25M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create
+    sharedscripts
+    postrotate
+        if /usr/bin/docker inspect -f '{{.State.Running}}' npmplus 2>/dev/null | grep -qx true; then
+            /usr/bin/docker exec npmplus sh -ceu 'if [ "${PUID:-0}" != "0" ]; then exec su-exec "$PUID:${PGID:-$PUID}" nginx -e /dev/null -s reopen; fi; exec nginx -e /dev/null -s reopen'
+        fi
+    endscript
+}
