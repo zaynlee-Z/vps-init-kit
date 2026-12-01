@@ -162,9 +162,15 @@ def switch_link(link, target):
     os.replace(new, link)
 
 
-def base_http(domain, admins, fallbacks):
-    sites = {f"{n}.{domain}": n for n in ("api", "sub", "status")}
-    sites.update({f"{n}.{domain}": "admin" for n in admins})
+def base_http(domain, admins, fallbacks, business=None):
+    role_map = business or {}
+    sites = {}
+    for role in ("api", "sub", "status"):
+        for name in role_map.get(role, [role]):
+            host = name if "." in name else f"{name}.{domain}"
+            sites[host] = role
+    for name in admins:
+        sites[name if "." in name else f"{name}.{domain}"] = "admin"
     sites.update({n: "fallback" for n in fallbacks if n != "_"})
     return (
         (TPL / "nginx/http-base.conf")
@@ -214,7 +220,16 @@ class Edge:
             require(DNS_NAME.fullmatch(domain), "invalid site domain")
         with lock(self.state / "publish.lock"):
             site = (
-                base_http(c["domain"], c["admin_sites"], c["fallback_names"])
+                base_http(
+                    c["domain"],
+                    c["admin_sites"],
+                    c["fallback_names"],
+                    {
+                        role: c[f"{role}_sites"]
+                        for role in ("api", "sub", "status")
+                        if f"{role}_sites" in c
+                    },
+                )
                 if c
                 else base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
             )

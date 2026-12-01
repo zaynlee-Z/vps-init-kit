@@ -88,7 +88,9 @@ def port_list(values):
 
 def config(data):
     require(DNS_NAME.fullmatch(data["domain"]), "invalid domain")
-    for key in ["admin_sites", "fallback_names"]:
+    for key in ["admin_sites", "fallback_names", "api_sites", "sub_sites", "status_sites"]:
+        if key not in data and key in ("api_sites", "sub_sites", "status_sites"):
+            continue
         require(
             isinstance(data[key], list) and all(re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in data[key]),
             key,

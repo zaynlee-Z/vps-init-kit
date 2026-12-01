@@ -173,6 +173,17 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("ordinary.conf", s)
             self.assertIn("$vpskit_peer", s)
         self.assertEqual(len(list((REPO / "templates/srv/stacks").glob("*/compose.yaml"))), 9)
+        custom = dict(self.c, status_sites=["kom"], api_sites=["api", "api2.example.org"])
+        p.config(custom)
+        custom_http = rt.base_http(
+            custom["domain"],
+            custom["admin_sites"],
+            custom["fallback_names"],
+            {"api": custom["api_sites"], "status": custom["status_sites"]},
+        )
+        self.assertIn('"kom.example.com" status;', custom_http)
+        self.assertIn('"api2.example.org" api;', custom_http)
+        self.assertIn('"sub.example.com" sub;', custom_http)
 
     def test_t06_t12_dynamic_deadlines_and_disjoint_jails(self):
         with patch.object(rt, "nft") as nft, patch.object(time, "time", return_value=150):
