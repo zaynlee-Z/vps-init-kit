@@ -113,7 +113,7 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(any("-s" in a and "stop" in a for a in seen))
         self.assertTrue(any("rm" in a and "/tmp/vpskit-edge-candidate.sock" in a for a in seen))
         with self.assertRaises(ValueError):
-            self.edge.version(self.c, ["AU"], [], b"db")
+            self.edge.version(self.c, ["CN"], [], b"db")
 
     def test_t03_lists_empty_expiry_and_gateway(self):
         self.assertEqual(p.whitelist((self.edge.ops / "source-whitelist.conf").read_text()), [])
@@ -195,8 +195,9 @@ class PolicyTests(unittest.TestCase):
         for f in SNIPS.glob("admin-*-guard.conf"):
             s = f.read_text()
             self.assertLess(
-                s.index("if ($ssl_server_name != $host)"), s.index("set $admin_rescue_allowed 0;")
+                s.index('if ($http_host = "")'), s.index("set $admin_rescue_allowed 0;")
             )
+            self.assertNotIn("$ssl_server_name", s)
             self.assertNotIn("$remote_addr", s)
             self.assertNotIn("$http_x_forwarded_for", s)
             self.assertNotIn("ordinary.conf", s)
@@ -695,6 +696,24 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mode != 0600"):
                 self.edge.audit_isolation()
             (self.edge.ops / "source-whitelist.conf").chmod(0o600)
+
+    def test_t15_cli_help_and_edge_toolbox_helpers(self):
+        for cc in ("SG", "HK", "TW", "KR", "JP"):
+            eff = self.edge.with_probes(self.c, [cc])
+            self.assertEqual(eff["deny_probe"][1], cc)
+        help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
+        for token in ("--wl <list|add|del>", "--geo <list|allow-only|deny|allow|reset>", "| edge |"):
+            self.assertIn(token, help_out)
+        ttl_out = subprocess.check_output(
+            [
+                "bash",
+                "-c",
+                f'VPSKIT_ROOT="{REPO}"; source "{REPO}/lib/common.sh"; source "{REPO}/modules/08-edge.sh"; '
+                'printf "%s|%s|%s" "$(_edge_format_ttl 41157)" "$(_edge_format_ttl -1)" "$(_edge_format_ttl 45)"',
+            ],
+            text=True,
+        )
+        self.assertEqual(ttl_out, "11h25m (41157s)|永久|45s")
 
 
 if __name__ == "__main__":

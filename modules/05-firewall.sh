@@ -346,7 +346,10 @@ _is_valid_ip_literal() {
 
 # 全景展示当前所有被封锁 IP、触发网站与原因分析
 firewall_show_bans() {
-    if edge_managed; then edge_cli --edge-bans; return; fi
+    if edge_managed; then
+        edge_show_bans_pretty || true
+        return 0
+    fi
     require_root
     log_step "Fail2ban & UFW 封禁雷达（被封 IP / 触发站点 / 原因溯源）"
 
@@ -448,7 +451,14 @@ firewall_unban_ip() {
         log_info "已自动识别你当前的本机公网 IP: ${target}"
     fi
 
-    if edge_managed; then edge_cli --edge-unban "$target"; return; fi
+    if edge_managed; then
+        if edge_cli --edge-unban "$target"; then
+            log_ok "已完成边缘集合与 Fail2ban 解封: ${target}"
+            return 0
+        fi
+        log_warn "边缘解封未成功: ${target}"
+        return 1
+    fi
 
     local jails_raw jails=()
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then

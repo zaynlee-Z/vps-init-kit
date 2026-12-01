@@ -1,9 +1,11 @@
 """Independent VPSKit edge commands. Only render accepts an alternate root."""
 
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import sys
+import time
 
 from edge_policy import require
 from edge_runtime import Edge, lock, run
@@ -148,4 +150,12 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
-        sys.exit(f"vpskit edge: {error}")
+        msg = f"vpskit edge: {error}"
+        if os.geteuid() == 0:
+            log_path = Path(os.environ.get("VPSKIT_LOG_FILE", "/var/log/vps-init-kit.log"))
+            with contextlib.suppress(OSError):
+                ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                cmd = sys.argv[1] if len(sys.argv) > 1 else "edge"
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"[{ts}] [ERROR] [{cmd}] {msg}\n")
+        sys.exit(msg)

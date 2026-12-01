@@ -1,6 +1,9 @@
 {
   "domain": "example.com",
   "admin_sites": ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"],
+  "api_sites": ["api"],
+  "sub_sites": ["sub"],
+  "status_sites": ["status"],
   "fallback_names": ["_", "localhost"],
   "wan": ["ens7"],
   "web": [
@@ -11,7 +14,7 @@
   "admin_tcp": [58081, 58317, 58080, 55001, 52095, 58082],
   "bridge_gateway": "172.22.0.1",
   "protected": [],
-  "allow_probe": ["1.1.1.1", "AU"],
+  "allow_probe": ["223.5.5.5", "CN"],
   "deny_probe": ["8.8.8.8", "US"],
   "unknown_probe": "192.0.2.1"
 }

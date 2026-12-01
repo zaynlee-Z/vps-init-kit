@@ -31,6 +31,11 @@
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
    - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将全套 11 款官方插件（`client-guard` / `cpa-reductant` / `cpa-key-policy` / `codex-switch-guard` / `quota-pacer` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `live-routes` / `cpa-session-archive` 及预装休眠的 `cpa-prometheus`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`），并预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
+7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
+   - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_ssh`（SSH 爆破）三组独立 TTL 动态封禁集，Web 封禁绝不连坐 SSH。
+   - **一键地区策略与高优先级白名单**：支持一键设为「仅开放中国大陆 `CN` + 白名单」（`--geo allow-only CN`）或按国家码灵活拉黑/解封（`--geo deny/allow`），受限及未知地区统一返回无缓存 `451`；手工来源白名单（`--wl add/del/list`，支持单 IP、规范 CIDR、DDNS 与 `--days` 自动到期撤权）**优先级高于地区限制**，可选 `--exempt` 额外豁免公网 Web 新连接的 DROP 情报。
+   - **容器内三点探针熔断与隐私脱敏日志**：每次地区/白名单或 `Country.mmdb` 变更均先在容器内临时 Unix Socket 实测 `allow + deny + unknown` 三点探针（内置非 Anycast 探针池自动适配），探针通过才热切换生效；HTTP `alog` 仅落盘脱敏五元组（彻底剥离 URL 路径、Query、订阅后缀与凭证头），`451/429/499` 零误封。
+   - **全集成交互式控制台**：直接运行 `sudo vpskit` 输入 `[e]`（或 `sudo vpskit -m edge`）即可通过可视化菜单完成地区开关、白名单增删、DROP 同步、封禁雷达解封、边缘审计及 C1–C3 迁移回滚，无需死记复杂命令。
 
 ---
 
@@ -39,25 +44,35 @@
 ```text
 vps-init-kit/
 ├── bootstrap.sh              # 远程一键拉取与全局命令注册脚本
-├── vpskit.sh                 # 主入口（支持交互式菜单 + CLI 命令行模式）
+├── vpskit.sh                 # 主入口（支持交互式 TUI 菜单 + CLI 命令行模式）
 ├── config/
 │   ├── defaults.conf         # 全局默认参数配置模板
 │   └── local.conf            # (可选, 已加入 .gitignore) 本地私有敏感配置覆盖
 ├── lib/
 │   ├── common.sh             # 日志、交互输入、APT 锁等待与幂等文件写入库
 │   ├── detect.sh             # 系统版本、CPU架构、KVM/LXC虚拟化、网络与 SSH 状态探测
-│   └── backup.sh             # 时间戳快照备份与原子回滚引擎 (/var/backups/vps-init-kit/)
-└── modules/
-    ├── 01-clean.sh           # 保守安全清理与 journald 限额
-    ├── 02-base.sh            # 必备软件、NTP 时间同步、BBR 与智能 Swap
-    ├── 03-docker.sh          # 官方 deb822 源 Docker CE + daemon.json 配置
-    ├── 04-security.sh        # SSH 密钥校验、端口迁移、cloud-init 兼容与零失联门禁
-    ├── 05-firewall.sh        # UFW 防火墙、DOCKER-USER 防绕过与 Fail2ban
-    ├── 06-komari.sh          # Komari Zig Agent 探针接入与主控端 Docker 部署
-    ├── 07-srv-stacks.sh      # /srv 企业级容器编排目录树、随机高位端口与独立 Stack 生成器
-    └── 99-status.sh          # 全景体检与安全状态看板
-└── templates/
-    └── srv/                  # 独立容器编排模板 (Dockge/NPMplus/s-ui/CPA/Komari/Vaultwarden/FileBrowser/DERPer/WARP) + Fail2ban/Nginx/s-ui 防护与分流片段
+│   ├── backup.sh             # 时间戳快照备份与原子回滚引擎 (/var/backups/vps-init-kit/)
+│   ├── edge_cli.py           # 08-edge 命令行解析、文件锁与错误审计日志入口
+│   ├── edge_policy.py        # nftables 规则生成、名单/DDNS/ISO 国家码校验与 DROP 区间合并引擎
+│   └── edge_runtime.py       # 容器内三点探针、原子版本切换、Fail2ban 票据交接与运行态审计
+├── modules/
+│   ├── 01-clean.sh           # 保守安全清理与 journald 限额
+│   ├── 02-base.sh            # 必备软件、NTP 时间同步、BBR 与智能 Swap
+│   ├── 03-docker.sh          # 官方 deb822 源 Docker CE + daemon.json 配置
+│   ├── 04-security.sh        # SSH 密钥校验、端口迁移、cloud-init 兼容与零失联门禁
+│   ├── 05-firewall.sh        # UFW 防火墙、DOCKER-USER 防绕过与封禁雷达
+│   ├── 06-komari.sh          # Komari Zig Agent 探针接入与主控端 Docker 部署
+│   ├── 07-srv-stacks.sh      # /srv 企业级容器编排目录树、随机高位端口与独立 Stack 生成器
+│   ├── 08-edge.sh            # 公网边缘安全交互式控制台（地区策略/白名单/DROP/探针/迁移回滚）
+│   └── 99-status.sh          # 全景体检面板与深度架构安全合规审计 (--audit)
+├── templates/
+│   ├── edge/                 # 08-edge 配置样例 (edge.example.json)、NPMplus 镜像适配层与 systemd 定时单元
+│   └── srv/                  # 9 大容器编排模板 + Fail2ban 过滤器/动作 + Nginx 444/鉴权片段 + s-ui 分流模板
+├── docs/
+│   ├── edge-manual-migration.md   # 存量 VPS C1–C3 边缘防护平滑接入、避坑指南与回滚手册
+│   └── edge-offline-validation.md # 离线沙盒验证记录与复现方法
+└── tests/
+    └── edge/                 # 零宿主机副作用的离线单元测试与 nft 命名空间校验套件
 ```
 
 ---
@@ -131,20 +146,35 @@ sudo vpskit --init-srv --sync-srv-templates \
 sudo vpskit --cpa-plugins
 ```
 
-### 3. 封禁溯源雷达、一键解封自己与全盘安全合规审计
+### 3. 公网边缘防护：地区放行/封禁、手工白名单与封禁雷达 (`08-edge`)
+
+日常推荐直接输入 `sudo vpskit` 选择 **`[e]` 公网边缘防护与黑白名单**（或运行 `sudo vpskit -m edge`）通过菜单交互操作；也支持直接执行命令行：
+
 ```bash
-# 查看当前被封禁的 IP、具体触发了哪个网站域名、什么原因被封
-sudo vpskit --bans
+# 1. 地区策略管理（手工白名单优先级始终高于地区黑名单，修改后自动跑三点探针热切换）
+sudo vpskit --geo allow-only CN         # 一键设为：仅开放中国大陆 CN + 手工白名单（其余返回 451）
+sudo vpskit --geo deny JP SG            # 拉黑指定国家/地区（支持同时传多个 2 位 ISO 国家码）
+sudo vpskit --geo allow JP              # 解封/追加放行指定国家/地区
+sudo vpskit --geo reset                 # 重置为空黑名单（开放所有已知国家，仅拦截未知地区）
+sudo vpskit --geo list                  # 查看当前地区模式
 
-# 调试误封时一键自动识别并解封当前 SSH 登录的本机 IP（也可传指定 IP 或 all）
-sudo vpskit --unban self
+# 2. 手工来源白名单（支持单 IP、规范 CIDR 或 DDNS 域名）
+sudo vpskit --wl add 203.0.113.8 --note "常用出口"
+sudo vpskit --wl add home.example.com --exempt --days 30 --note "家里DDNS(同时豁免Web DROP)"
+sudo vpskit --wl list                   # 查看白名单列表
+sudo vpskit --wl del 203.0.113.8        # 撤除白名单条目
 
-# 免装 sqlite3 自动查出 NPMplus 管理员邮箱并无痕重置密码
+# 3. 封禁雷达、一键解封与全盘安全合规审计
+sudo vpskit --bans                      # 可读化查看当前封禁集合 (guard/scan/ssh) 与剩余 TTL
+sudo vpskit --unban self                # 一键解封当前 SSH 登录的本机 IP（或传指定 IP / all）
+sudo vpskit --edge-audit                # 单独执行边缘运行态审计（内核表/挂载隔离/探针/网关洗白）
+sudo vpskit --audit                     # 执行整机深度安全与 /srv + 08-edge 联合合规审计
+
+# 4. 免装 sqlite3 自动查出 NPMplus 管理员邮箱并无痕重置密码
 sudo vpskit --npm-reset-pw
-
-# 运行深度安全与 /srv 架构合规审计（野生监听端口、双栈防绕过、0600 权限与内网固定 IP 校验）
-sudo vpskit --audit
 ```
+
+> **💡 双救援通道本地代理避坑提示**：若你的本地电脑开启了系统全局代理（连接本机 `s-ui` 节点），直接访问 Tailscale 私网地址（`100.64.0.0/10`）会被发往远端 `s-ui` 并触发 `ip_is_private -> reject`。请在本地代理客户端的分流规则中将 `100.64.0.0/10` 设为 `DIRECT` 直连。
 
 ### 4. 管理 Docker 容器端口公网暴露
 开启 `DOCKER-USER` 防护后：
@@ -185,6 +215,8 @@ sudo vpskit --list-backups
 sudo vpskit --rollback
 ```
 
-## 存量 VPS 边缘防护
+## 存量 VPS 边缘防护平滑迁移 (C1–C3)
 
-`vpskit --edge-render --root <预览目录> --config <配置.json>` 可独立渲染 NPMplus 与 nftables 配置。现网按 C1 盘点、C2 日志与管理路径验证、C3 分层切换，保留现有手工 Compose 和 UFW 静态规则。命令、交接记录、应急卸表与验收表见[存量服务器接入与回滚手册](docs/edge-manual-migration.md)。
+- `vpskit --edge-render --root <预览目录> --config <配置.json>` 支持在任意隔离目录无副作用预览 NPMplus、logrotate 与 nftables 派生配置。
+- 存量服务器无需重跑 `--all` 或 `--init-srv`，按 **C1 盘点与快照备份 -> C2 容器适配、脱敏日志与双救援管理路径核验 -> C3 内核表加载、Spamhaus DROP 与 Fail2ban 无缝票据交接** 三阶段渐进切流；切换完成后日常即可通过 `sudo vpskit` -> `[e]` 面板管理。
+- 完整操作步骤、实测避坑清单、交接核验与受控/应急回滚流程见 [存量服务器接入与回滚手册](docs/edge-manual-migration.md) 与 [离线验证记录](docs/edge-offline-validation.md)。

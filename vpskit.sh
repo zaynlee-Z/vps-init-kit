@@ -20,7 +20,7 @@ _resolve_root_dir() {
 }
 
 readonly VPSKIT_ROOT="$(_resolve_root_dir)"
-readonly VPSKIT_VERSION="1.4.0"
+readonly VPSKIT_VERSION="1.5.0"
 
 # 优先加载本地私有覆盖配置（被 .gitignore 忽略，可安全存放 Token 等敏感参数）
 if [[ -f "${VPSKIT_ROOT}/config/local.conf" ]]; then
@@ -119,7 +119,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
   -m, --module <name>                       单独运行指定模块:
-                                              clean | base | docker | security | firewall | komari | srv | status | audit
+                                              clean | base | docker | security | firewall | komari | srv | edge | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
   --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
@@ -210,7 +210,7 @@ parse_args() {
             -m|--module)
                 ACTION_MODE="module"
                 TARGET_MODULE="${2:-}"
-                [[ -z "$TARGET_MODULE" ]] && die "--module 需要指定模块名称 (clean|base|docker|security|firewall|komari|srv|status)"
+                [[ -z "$TARGET_MODULE" ]] && die "--module 需要指定模块名称 (clean|base|docker|security|firewall|komari|srv|edge|status|audit)"
                 shift 2
                 ;;
             --allow-docker-port)
@@ -384,6 +384,7 @@ run_interactive_menu() {
         printf '  %b[6]%b UFW 防火墙与 Fail2ban  %b(05-firewall: DOCKER-USER 防绕过 + systemd 封禁)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[7]%b Komari + Zig Agent 探针 %b(06-komari: 约 1.2MB 内存探针接入 / 主控部署)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 初始化 /srv 容器编排栈  %b(07-srv: 00~08 独立目录 + 双救援白名单 + WARP 隔离)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[e]%b 公网边缘防护与黑白名单  %b(08-edge: 地区 451 / 白名单放行 / DROP 情报 / 边缘审计)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo "  ------------------------------------------------------------------"
         printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[a]%b 深度安全与架构合规审计  %b(--audit: 野生端口/双栈防绕过/0600 权限巡检)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -409,6 +410,7 @@ run_interactive_menu() {
             6) run_module_firewall ;;
             7) run_module_komari ;;
             8|s|S) run_module_srv_stacks ;;
+            e|E|08) run_module_edge_menu ;;
             b|B) firewall_bans_interactive_menu ;;
             a|A) run_module_security_audit ;;
             n|N) srv_npmplus_reset_password ;;
@@ -461,9 +463,10 @@ main() {
                 firewall|05) run_module_firewall ;;
                 komari|06)   run_module_komari ;;
                 srv|07)      run_module_srv_stacks ;;
+                edge|08)     run_module_edge_menu ;;
                 status|99)   run_module_status ;;
                 audit)       run_module_security_audit ;;
-                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|status|audit)" ;;
+                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
             esac
             ;;
         bans)

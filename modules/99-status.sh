@@ -62,6 +62,9 @@ run_module_status() {
         fi
     fi
 
+    local edge_status
+    edge_status="$(edge_status_summary_line)"
+
     local komari_status="${C_YELLOW}未安装${C_RESET}"
     if systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
         if systemctl is-active --quiet komari-agent 2>/dev/null; then
@@ -92,6 +95,7 @@ run_module_status() {
     printf '  %-18s : 端口=%b%s%b | 密码登录=%s | Root策略=%s\n' "SSH 安全策略" "$C_BOLD" "$CURRENT_SSH_PORT" "$C_RESET" "$ssh_pw_auth" "$ssh_root_login"
     printf '  %-18s : %b\n' "UFW 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
+    printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
     printf '  %-18s : %b\n' "Docker 引擎" "$docker_status"
     printf '  %-18s : %b\n' "Komari 探针" "$komari_status"
     echo ""

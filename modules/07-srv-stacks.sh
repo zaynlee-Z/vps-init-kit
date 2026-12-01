@@ -919,11 +919,12 @@ _generate_srv_runbook() {
 
 1. **四大管理后台（双救援通道：Tailscale 私网 ⇄ s-ui 唯一管理员账号域名，对等互备）**
    - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**。
-   - **公网陌生人**：高位端口由 UFW 丢弃；管理域名由 NPMplus 返回 \`444\` 静默断连并触发 Fail2ban 转发链封禁。
+   - **公网陌生人**：高位端口由 \`inet vpskit_edge\` WAN 原始目的规则与 UFW 丢弃；管理域名基于真实对端 \`\$vpskit_peer\` 白名单校验，陌生人一律返回 \`444\` 静默断连并进入独立 \`f2b_guard\` 集合封禁（绝不连坐 SSH）。
    - **非管理员节点用户**：在 \`s-ui\` 路由层直接 \`reject\` 拦截，无法触达管理域与内网 IP。
-2. **公开/共享业务服务（经 NPMplus 443 公网 HTTPS 暴露，外网可正常访问）**
-   - **02-s-ui 订阅服务** (\`http://s-ui:2096\`)：配 \`sui-sub-guard.conf\` 仅放行订阅路径前缀。
-   - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\` 仅放行带合法凭证头（Bearer / x-api-key / x-goog-api-key）的 \`/v1/*\` 与 \`/v1beta/*\`。
+   - *(💡 本地代理提示：若本地电脑开启了系统代理连 \`s-ui\`，请在本地代理规则中将 Tailscale 网段 \`100.64.0.0/10\` 设为 \`DIRECT\` 直连，否则访问 TS 地址会被远端 \`ip_is_private\` 规则拒绝。)*
+2. **公开/共享业务服务（经 NPMplus 443 公网 HTTPS 暴露，受 08-edge 地区策略与 DROP 情报保护）**
+   - **02-s-ui 订阅服务** (\`http://s-ui:2096\`)：配 \`sui-sub-guard.conf\`（含 \`ordinary.conf\` 地区策略入口）仅放行订阅路径前缀。
+   - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\`（含 \`ordinary.conf\` 地区策略入口）仅放行带合法凭证头（Bearer / x-api-key / x-goog-api-key）的 \`/v1/*\` 与 \`/v1beta/*\`。
    - **04-komari / 05-vaultwarden / 06-filebrowser 共享网盘** (\`http://filebrowser:8080\`)：通过 NPMplus 反代普通三级域名（如 \`pan.<你的域名>\`，**不贴**管理白名单），外网可直接访问与使用分享链接。
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
@@ -988,17 +989,25 @@ _generate_srv_runbook() {
 ## 四、 日常安全巡检与高频运维命令
 
 \`\`\`bash
-# 1. 封禁雷达：查看当前被封 IP、触发的具体域名与原因分析
-sudo vpskit --bans
+# 0. 打开可视化交互工具箱（按 [e] 进入公网边缘安全控制台，免记命令管理地区/白名单/DROP/封禁）
+sudo vpskit
 
-# 2. 一键解封当前 SSH 登录的本机 IP（调试误封秒救）或指定 IP
+# 1. 地区策略与手工白名单快捷命令（手工白名单优先级高于地区封禁，修改自动跑三点探针生效）
+sudo vpskit --geo allow-only CN         # 一键仅开放中国大陆 CN + 白名单（其余地区返回 451）
+sudo vpskit --geo deny JP SG            # 拉黑指定国家/地区（解封用 --geo allow JP）
+sudo vpskit --wl add <IP/CIDR/DDNS>     # 添加白名单放行（加 --exempt 同时豁免 Web DROP，加 --days 7 限时）
+sudo vpskit --wl list                   # 查看当前白名单
+
+# 2. 封禁雷达与一键解封当前 SSH 本机 IP
+sudo vpskit --bans
 sudo vpskit --unban self
 sudo vpskit --unban <IP>
 
 # 3. 自动查出 NPMplus 管理员邮箱并无痕重置密码
 sudo vpskit --npm-reset-pw
 
-# 4. 深度安全与架构合规审计
+# 4. 深度安全与架构合规审计（含 08-edge 边缘运行态联合审计）
+sudo vpskit --edge-audit
 sudo vpskit --audit
 
 # 5. 一键从官方源拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件
