@@ -505,6 +505,7 @@ firewall_bans_interactive_menu() {
         printf '  [2] 输入指定 IP 进行解封\n'
         printf '  [3] 清空解封所有被封 IP (all)\n'
         printf '  [4] 刷新封禁列表\n'
+        printf '  [5] 排查 451 地区限制 / 444 断连 / DROP 超时原因 (--diagnose)\n'
         printf '  [0] 返回主菜单\n'
 
         local b_choice="" target_ip=""
@@ -528,6 +529,9 @@ firewall_bans_interactive_menu() {
                 ;;
             4)
                 continue
+                ;;
+            5)
+                edge_menu_troubleshoot
                 ;;
             *)
                 return 0

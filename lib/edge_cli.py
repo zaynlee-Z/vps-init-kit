@@ -31,6 +31,8 @@ def main(argv):
         parser.add_argument("start", type=float, nargs="?")
     elif action == "edge-unban":
         parser.add_argument("address", nargs="?", default="self")
+    elif action == "edge-diagnose":
+        parser.add_argument("address", nargs="?")
     elif action == "wl":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -130,6 +132,8 @@ def main(argv):
             edge.check_logs()
         elif action == "edge-audit":
             edge.audit()
+        elif action == "edge-diagnose":
+            edge.diagnose(args.address)
         elif action == "wl":
             edge.wl(
                 args.op,

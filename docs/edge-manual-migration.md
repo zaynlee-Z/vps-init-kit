@@ -141,6 +141,10 @@ vpskit --wl add 203.0.113.8 --note "常用出口"
 vpskit --wl add home.example.com --exempt --days 30 --note "家里宽带"
 vpskit --wl list
 vpskit --wl del 203.0.113.8
+
+# 遇到 451 / 444 / 连接超时（且 --bans 无封禁记录）时一键排障与五层 IP 诊断
+vpskit --diagnose
+vpskit --diagnose <IP>
 ```
 
 ## 回滚与应急卸表

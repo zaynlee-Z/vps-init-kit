@@ -121,6 +121,7 @@ edge_show_bans_pretty() {
     echo ""
     if [[ -z "$raw" ]]; then
         log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / ssh) 中。"
+        log_info "提示：HTTP 451 属于地区限制（非封禁，不在此列表）；排查 451 / 444 / 连不上请用 [5] 或 vpskit --diagnose"
         return 0
     fi
 
@@ -149,7 +150,7 @@ edge_show_bans_pretty() {
     if [[ "$caller_banned" == "true" ]]; then
         log_warn "检测到你当前的 IP (${caller_ip}) 处于封禁集合中！可按 [1] 或运行 sudo vpskit --unban self 一键解封。"
     else
-        log_info "共 ${total} 条活动封禁记录（各集合 TTL 互相独立，Web 封禁绝不连坐 SSH）。"
+        log_info "共 ${total} 条活动封禁记录（HTTP 451 属地区策略而非封禁，排查异常请运行 vpskit --diagnose）。"
     fi
 }
 
@@ -354,6 +355,7 @@ _edge_menu_bans() {
         echo "  [2] 输入指定 IPv4 / IPv6 进行解封"
         echo "  [3] 清空全部边缘动态封禁记录 (all)"
         echo "  [4] 刷新列表"
+        echo "  [5] 排查 451 地区拦截 / 444 断连 / DROP 超时原因 (--diagnose)"
         echo "  [0] 返回上一级"
         echo ""
         local b_choice="" ip_in=""
@@ -374,11 +376,42 @@ _edge_menu_bans() {
             4)
                 continue
                 ;;
+            5)
+                edge_menu_troubleshoot
+                ;;
             *)
                 return 0
                 ;;
         esac
     done
+}
+
+# 独立可复用的异常请求排障与全链路 IP 诊断面板
+edge_menu_troubleshoot() {
+    require_root
+    log_step "异常请求排障与五层 IP 拦截诊断 (451 / 444 / 401 / DROP 超时)"
+    local caller_ip=""
+    if declare -F firewall_detect_caller_ip >/dev/null 2>&1; then
+        caller_ip="$(firewall_detect_caller_ip)"
+    fi
+    echo "  [1] 一键扫描近期异常日志 + 诊断我当前 SSH IP (${caller_ip:-未检测到SSH来源})"
+    echo "  [2] 输入指定 IP 进行五层拦截深度诊断 (Fail2ban + DROP + 白名单 + GeoIP 451 + 日志)"
+    echo "  [0] 返回上一级"
+    echo ""
+    local t_choice="" target_ip=""
+    prompt_input "请选择排障方式" "1" t_choice
+    case "$t_choice" in
+        1)
+            _edge_run_ui --edge-diagnose || true
+            ;;
+        2)
+            prompt_input "请输入要诊断的 IPv4 或 IPv6 地址" "${caller_ip}" target_ip
+            [[ -n "$target_ip" ]] && { _edge_run_ui --edge-diagnose "$target_ip" || true; }
+            ;;
+        *)
+            return 0
+            ;;
+    esac
 }
 
 # 子面板 [7]: 边缘审计、探针与端口/日志核验
@@ -481,8 +514,9 @@ run_module_edge_menu() {
         printf '  %b[4]%b 删除手工来源白名单         %b(支持按列表序号或 IP/域名撤权)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[5]%b 立即同步白名单与 DROP 情报 %b(--sync-whitelist & --sync-drop)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[6]%b 边缘封禁雷达与一键解封     %b(查 guard/scan/ssh 集合 TTL + 解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[7]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[8]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 返回工具箱主菜单\n' "$C_RED" "$C_RESET"
         echo ""
 
@@ -500,8 +534,9 @@ run_module_edge_menu() {
             4) _edge_menu_wl_del ;;
             5) _edge_menu_sync ;;
             6) _edge_menu_bans ;;
-            7) _edge_menu_diagnostics ;;
-            8) _edge_menu_lifecycle ;;
+            7) edge_menu_troubleshoot ;;
+            8) _edge_menu_diagnostics ;;
+            9) _edge_menu_lifecycle ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
         esac

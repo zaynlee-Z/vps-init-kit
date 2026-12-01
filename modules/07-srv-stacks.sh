@@ -998,7 +998,8 @@ sudo vpskit --geo deny JP SG            # 拉黑指定国家/地区（解封用 
 sudo vpskit --wl add <IP/CIDR/DDNS>     # 添加白名单放行（加 --exempt 同时豁免 Web DROP，加 --days 7 限时）
 sudo vpskit --wl list                   # 查看当前白名单
 
-# 2. 封禁雷达与一键解封当前 SSH 本机 IP
+# 2. 异常拦截排障（查 451 地区限制 / 444 断连 / DROP 超时）、封禁雷达与一键解封
+sudo vpskit --diagnose                  # 扫描近期异常日志并智能诊断（也可传具体 IP: --diagnose <IP>）
 sudo vpskit --bans
 sudo vpskit --unban self
 sudo vpskit --unban <IP>

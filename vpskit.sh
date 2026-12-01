@@ -115,6 +115,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
                                               独立运行态审计、按集合查封禁与解封
+  --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
+                                              一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
@@ -387,6 +389,7 @@ run_interactive_menu() {
         printf '  %b[e]%b 公网边缘防护与黑白名单  %b(08-edge: 地区 451 / 白名单放行 / DROP 情报 / 边缘审计)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo "  ------------------------------------------------------------------"
         printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[d]%b 异常请求排障与 IP 诊断  %b(--diagnose: 查 451 地区限制 / 444 断连 / DROP 超时)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[a]%b 深度安全与架构合规审计  %b(--audit: 野生端口/双栈防绕过/0600 权限巡检)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[n]%b NPMplus 密码无损重置    %b(--npm-reset-pw: 自动查库邮箱并重置密码)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[c]%b CPA 只读插件同步与校验  %b(--cpa-plugins: SHA256 强校验拉取并锁死 root:20030)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -412,6 +415,7 @@ run_interactive_menu() {
             8|s|S) run_module_srv_stacks ;;
             e|E|08) run_module_edge_menu ;;
             b|B) firewall_bans_interactive_menu ;;
+            d|D) edge_menu_troubleshoot ;;
             a|A) run_module_security_audit ;;
             n|N) srv_npmplus_reset_password ;;
             c|C) srv_cpa_sync_plugins ;;
@@ -437,7 +441,13 @@ run_interactive_menu() {
 
 main() {
     case "${1:-}" in
-        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--sync-whitelist|--sync-drop|--wl|--geo)
+        --diagnose)
+            trap - ERR
+            shift
+            edge_cli --edge-diagnose "$@"
+            return
+            ;;
+        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--sync-whitelist|--sync-drop|--wl|--geo)
             trap - ERR
             edge_cli "$@"
             return

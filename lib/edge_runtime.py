@@ -1331,6 +1331,284 @@ http {
         for jail in JAILS:
             print(jail, "effective ignoreip:", run("fail2ban-client", "get", jail, "ignoreip").strip())
 
+    def _probe_ip_geo(self, addr):
+        cur = self.ng / "current"
+        if not cur.exists():
+            return None
+        ver = cur.resolve().name
+        if ver == BOOT:
+            return dict(mode="observation", country="", wl="0", country_denied="0", gw="0", deny="0")
+        pol = self.ng / ver / "policy.conf"
+        if not pol.is_file():
+            return None
+        maps_cfg = pol.read_text().partition("\nserver {\n")[0]
+        tag = f"diag-{os.getpid()}"
+        conf_host = self.ng / f"{tag}.conf"
+        conf_in = f"{MOUNT}/{tag}.conf"
+        sock = f"/tmp/vpskit-edge-{tag}.sock"
+        pidf = f"/tmp/vpskit-edge-{tag}.pid"
+        doc = f"""load_module modules/ngx_http_geoip2_module.so;
+pid {pidf};
+error_log /dev/null crit;
+events {{}}
+http {{
+    access_log off;
+    client_body_temp_path /tmp/vpskit-edge-{tag}-body;
+    proxy_temp_path /tmp/vpskit-edge-{tag}-proxy;
+    fastcgi_temp_path /tmp/vpskit-edge-{tag}-fcgi;
+    uwsgi_temp_path /tmp/vpskit-edge-{tag}-uwsgi;
+    scgi_temp_path /tmp/vpskit-edge-{tag}-scgi;
+    map $realip_remote_addr $vpskit_peer {{ default $realip_remote_addr; "" $remote_addr; }}
+{maps_cfg}
+    server {{
+        listen unix:{sock};
+        server_name localhost;
+        location = /diag {{
+            set $vpskit_peer "{addr}";
+            return 200 "$vpskit_country|$vpskit_geo|$vpskit_country_denied|$vpskit_gateway|$vpskit_region_deny";
+        }}
+    }}
+}}
+"""
+        atomic(conf_host, doc, 0o644)
+        try:
+            run("docker", "exec", "npmplus", "rm", "-f", sock, pidf)
+            npm_nginx("-c", conf_in)
+            out = ""
+            for i in range(15):
+                try:
+                    out = run(
+                        "docker",
+                        "exec",
+                        "npmplus",
+                        "curl",
+                        "-sS",
+                        "--max-time",
+                        "2",
+                        "--unix-socket",
+                        sock,
+                        "http://localhost/diag",
+                    )
+                    break
+                except RuntimeError:
+                    if i == 14:
+                        raise
+                    time.sleep(0.15)
+            cc, wl_hit, c_deny, gw_hit, r_deny = out.strip().split("|")
+            return dict(
+                mode="active",
+                country=cc,
+                wl=wl_hit,
+                country_denied=c_deny,
+                gw=gw_hit,
+                deny=r_deny,
+            )
+        except (RuntimeError, ValueError, OSError):
+            return None
+        finally:
+            with contextlib.suppress(OSError, RuntimeError):
+                npm_nginx("-c", conf_in, "-s", "stop")
+            with contextlib.suppress(OSError, RuntimeError):
+                run(
+                    "docker",
+                    "exec",
+                    "npmplus",
+                    "rm",
+                    "-rf",
+                    sock,
+                    pidf,
+                    f"/tmp/vpskit-edge-{tag}-body",
+                    f"/tmp/vpskit-edge-{tag}-proxy",
+                    f"/tmp/vpskit-edge-{tag}-fcgi",
+                    f"/tmp/vpskit-edge-{tag}-uwsgi",
+                    f"/tmp/vpskit-edge-{tag}-scgi",
+                )
+            with contextlib.suppress(OSError):
+                conf_host.unlink()
+
+    def diagnose(self, target=None):
+        log_pat = re.compile(
+            r"^(\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\]) peer=(\S+) site=(api|sub|status|admin|fallback|other) method=([A-Z]+) reason=(none|guard|auth) status=(\d{3})$"
+        )
+        c = read_json(self.ops / "edge.json", {})
+        gateway = c.get("bridge_gateway", "172.22.0.1")
+        web_addrs = {str(ip.ip_address(w["address"])) for w in c.get("web", []) if "address" in w}
+        parsed_logs = []
+        for name in ("access", "fallback_access"):
+            lp = self.root / f"srv/logs/npmplus/{name}.log"
+            if not lp.is_file():
+                continue
+            try:
+                lines = run("tail", "-n", "1000", str(lp)).splitlines()
+            except RuntimeError:
+                lines = lp.read_text(errors="replace").splitlines()[-1000:]
+            for line in lines:
+                m = log_pat.fullmatch(line)
+                if m:
+                    parsed_logs.append(
+                        dict(
+                            ts=m[1],
+                            peer=m[2],
+                            site=m[3],
+                            method=m[4],
+                            reason=m[5],
+                            status=int(m[6]),
+                        )
+                    )
+
+        if target is None:
+            print("=== 近期异常请求汇总 (扫描最近安全日志 status >= 400) ===")
+            anomalies = [r for r in parsed_logs if r["status"] >= 400]
+            if not anomalies:
+                print("  [正常] 近期安全日志中未发现 4xx/5xx 异常或拦截记录。")
+            else:
+                counts = {}
+                for r in anomalies:
+                    key = (r["status"], r["site"], r["reason"], r["peer"])
+                    counts[key] = counts.get(key, 0) + 1
+                print("  [高频异常 TOP 10]")
+                for (st, site, rsn, peer), cnt in sorted(
+                    counts.items(), key=lambda x: (-x[1], x[0][0])
+                )[:10]:
+                    print(f"    {cnt:4d} 次 | status={st} site={site:<8} peer={peer:<24} -> {explain_log_event(site, rsn, st)}")
+                print("\n  [最近 10 条异常明细]")
+                for r in anomalies[-10:]:
+                    print(
+                        f"    {r['ts']} peer={r['peer']} site={r['site']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
+                    )
+                peers_451 = {r["peer"] for r in anomalies if r["status"] == 451}
+                if peers_451:
+                    print("\n  [HTTP 451 智能根因提示]")
+                    for p_str in sorted(peers_451):
+                        try:
+                            p_obj = ip.ip_address(p_str)
+                        except ValueError:
+                            continue
+                        if p_str == gateway:
+                            print(
+                                f"    * peer={p_str} (网桥网关)：在宿主机本机执行 curl 自测所致；请改从外部设备测试，可用 logrotate -f 清理旧日志。"
+                            )
+                        elif p_obj.is_private:
+                            print(
+                                f"    * peer={p_str} (容器/私网地址)：多为客户端挂着本机 s-ui 代理访问公开站，内网 IP 无国家码故触发 451。\n"
+                                f"      -> 建议本地代理将本机域名设 DIRECT 直连；若需允许经 s-ui 访问公开站: vpskit --wl add {p_str} --note s-ui内网转发"
+                            )
+                        elif p_str in web_addrs:
+                            print(
+                                f"    * peer={p_str} (VPS 自身公网 IP)：流量经本机出口回环访问，命中机房所在国限制。\n"
+                                f"      -> 建议本地设 DIRECT 直连，或执行: vpskit --wl add {p_str} --note 本机公网回环"
+                            )
+                        else:
+                            print(
+                                f"    * peer={p_str} (外部公网 IP)：所在国家受限或库内无归属。若为你本人出口，放行可执行: vpskit --wl add {p_str} --note 我的出口"
+                            )
+            ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+            if not ssh:
+                return
+            try:
+                target = str(ip.ip_address(ssh[0].removeprefix("::ffff:")))
+            except ValueError:
+                return
+            print("")
+
+        if target == "self":
+            ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+            require(ssh, "cannot determine caller IP from SSH_CONNECTION; pass an explicit IP")
+            target = ssh[0].removeprefix("::ffff:")
+        addr_obj = ip.ip_address(target)
+        addr = str(addr_obj)
+        ver_fam = addr_obj.version
+        print(f"=== IP 全链路五层拦截诊断: {addr} ===")
+
+        # 1. Fail2ban dynamic sets
+        try:
+            active_bans = [r for r in self.bans() if r["ip"] == addr]
+            if active_bans:
+                for b in active_bans:
+                    rem = "永久" if b["expiry"] == -1 else f"剩余 {max(0, round(b['expiry'] - time.time()))}s"
+                    print(f"  1. 动态行为封禁 (Fail2ban) : [拦截!] 命中集合 f2b_{b['kind']}_v{ver_fam} ({rem}) -> 解封: vpskit --unban {addr}")
+            else:
+                print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / ssh 封禁集合中")
+        except (RuntimeError, ValueError):
+            print("  1. 动态行为封禁 (Fail2ban) : [跳过] inet vpskit_edge 表尚未加载")
+
+        # 2. Spamhaus DROP kernel set
+        try:
+            run("nft", "list", "table", "inet", "vpskit_edge")
+            try:
+                drop_out = run("nft", "get", "element", "inet", "vpskit_edge", f"drop_v{ver_fam}", f"{{ {addr} }}")
+                m_el = re.search(r"elements\s*=\s*\{\s*([^}\s]+)", drop_out)
+                matched_net = m_el[1] if m_el else "drop_v" + str(ver_fam)
+                print(
+                    f"  2. 恶意网段情报 (DROP)     : [拦截!] 命中 Spamhaus DROP 网段 ({matched_net})，连接会在内核层静默丢弃\n"
+                    f"                               -> 若确认误伤需豁免公网 Web 访问: vpskit --wl add {addr} --exempt"
+                )
+            except RuntimeError:
+                print(f"  2. 恶意网段情报 (DROP)     : [正常] 未命中 drop_v{ver_fam} 情报黑名单")
+        except RuntimeError:
+            print("  2. 恶意网段情报 (DROP)     : [跳过] inet vpskit_edge 表尚未加载")
+
+        # 3. Manual whitelist
+        wl_path = self.ops / "source-whitelist.conf"
+        wl_raw = wl_path.read_text() if wl_path.exists() else ""
+        try:
+            records = whitelist(wl_raw)
+            now = time.time()
+            geo_nets, exempt_nets, _ = memberships(
+                records, read_json(self.state / "ddns.json", {}), now, gateway
+            )
+            in_exempt = any(addr_obj in ip.ip_network(n) for n in exempt_nets if ip.ip_network(n).version == ver_fam)
+            in_geo = any(addr_obj in ip.ip_network(n) for n in geo_nets if ip.ip_network(n).version == ver_fam)
+            expired_hit = any(
+                r["expiry"] is not None
+                and r["expiry"] <= now
+                and not r["ddns"]
+                and ip.ip_network(r["source"]).version == ver_fam
+                and addr_obj in ip.ip_network(r["source"])
+                for r in records
+            )
+            if in_exempt:
+                print("  3. 手工来源白名单          : [已豁免] 命中 scope=source-exempt (豁免普通站地区 451 + 公网 Web 新连接 DROP)")
+            elif in_geo:
+                print("  3. 手工来源白名单          : [已豁免] 命中 scope=geo (豁免普通站地区 451)")
+            elif expired_hit:
+                print(f"  3. 手工来源白名单          : [已过期!] 白名单中存在匹配项但已到期失效 -> 续期: vpskit --wl add {addr}")
+            else:
+                print("  3. 手工来源白名单          : [未配置] 不在手工白名单中")
+        except ValueError as e:
+            print(f"  3. 手工来源白名单          : [异常] 名单解析失败 ({e})")
+
+        # 4. GeoIP & HTTP 451 decision
+        geo_res = self._probe_ip_geo(addr)
+        if geo_res is None:
+            print("  4. 地区准入裁决 (HTTP 451) : [离线] 容器探针未运行，请通过 vpskit --geo list 查看静态地区策略")
+        elif geo_res["mode"] == "observation":
+            print("  4. 地区准入裁决 (HTTP 451) : [观察模式] 当前为 observation，不拦截任何地区")
+        else:
+            cc_disp = geo_res["country"] or "(空/内网/未知地区)"
+            if geo_res["gw"] == "1":
+                print(f"  4. 地区准入裁决 (HTTP 451) : [拦截 -> 451] 国家码={cc_disp} | 命中网桥网关防洗白熔断")
+            elif geo_res["deny"] == "1":
+                print(
+                    f"  4. 地区准入裁决 (HTTP 451) : [拦截 -> 451] Country.mmdb 归属={cc_disp}，当前地区策略拒绝访问普通公开站\n"
+                    f"                               -> 放行单 IP: vpskit --wl add {addr} | 或开放该国: vpskit --geo allow {geo_res['country'] or '<国家码>'}"
+                )
+            elif geo_res["wl"] == "1":
+                print(f"  4. 地区准入裁决 (HTTP 451) : [放行] Country.mmdb 归属={cc_disp} (由手工白名单优先放行)")
+            else:
+                print(f"  4. 地区准入裁决 (HTTP 451) : [放行] Country.mmdb 归属={cc_disp} (符合当前开放地区策略)")
+
+        # 5. Recent logs for this IP
+        ip_logs = [r for r in parsed_logs if r["peer"] == addr]
+        if not ip_logs:
+            print("  5. 近期访问安全日志        : (最近 1000 条日志中无该 IP 访问记录；若完全连不上请重点看第 1、2 层或本地代理分流)")
+        else:
+            print(f"  5. 近期访问安全日志 (共匹配 {len(ip_logs)} 条，展示最近 5 条):")
+            for r in ip_logs[-5:]:
+                print(
+                    f"     - {r['ts']} site={r['site']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
+                )
+
 
 def rule_specs(kind, addr):
     if kind == "ssh":
@@ -1354,6 +1632,28 @@ def owned_rules(status, records):
             if re.search(pattern, status, re.MULTILINE):
                 rules.append(rule)
     return rules
+
+
+def explain_log_event(site, reason, status):
+    if status == 451:
+        return "HTTP 451 地区策略拒绝（来源国家受限或属内网/未知地区，且未在白名单；非 Fail2ban 封禁）"
+    if status == 444:
+        if site == "admin":
+            return "444 后台白名单拦截（非 Tailscale 且非 s-ui 唯一管理员通道；多次触发将入 f2b_guard）"
+        if site == "api":
+            return "444 API 预检拦截（非 /v1|/v1beta、缺长度≥6 凭证头或 URL 暴露 key=；计入 f2b_guard）"
+        if site == "sub":
+            return "444 订阅前缀不匹配拦截（路径与 sui-sub-guard 不符；计入 f2b_guard）"
+        if site == "fallback":
+            return "444 未知域名或公网 IP 直连兜底拦截（计入 f2b_guard）"
+        return "444 边界静默断连拦截"
+    if status in (401, 403) and reason == "auth":
+        return f"HTTP {status} 业务凭证/订阅口令无效（高频失败将入 f2b_scan）"
+    if status in (429, 499):
+        return f"HTTP {status} 正常限流或客户端主动断连（已豁免，不计入封禁）"
+    if status >= 500:
+        return f"HTTP {status} 后端容器未就绪或连接失败（请检查对应服务容器是否运行）"
+    return f"HTTP {status} ({site}/{reason})"
 
 
 def duration_seconds(text):

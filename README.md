@@ -164,7 +164,9 @@ sudo vpskit --wl add home.example.com --exempt --days 30 --note "家里DDNS(同�
 sudo vpskit --wl list                   # 查看白名单列表
 sudo vpskit --wl del 203.0.113.8        # 撤除白名单条目
 
-# 3. 封禁雷达、一键解封与全盘安全合规审计
+# 3. 异常拦截排障、封禁雷达、一键解封与全盘安全合规审计
+sudo vpskit --diagnose                  # 一键扫描近期 451/444/401 异常日志并自动给出根因与放行命令
+sudo vpskit --diagnose <IP>             # 对指定 IP 执行五层全链路诊断 (Fail2ban/DROP/白名单/GeoIP 451/日志)
 sudo vpskit --bans                      # 可读化查看当前封禁集合 (guard/scan/ssh) 与剩余 TTL
 sudo vpskit --unban self                # 一键解封当前 SSH 登录的本机 IP（或传指定 IP / all）
 sudo vpskit --edge-audit                # 单独执行边缘运行态审计（内核表/挂载隔离/探针/网关洗白）

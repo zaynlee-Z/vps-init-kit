@@ -702,7 +702,12 @@ class PolicyTests(unittest.TestCase):
             eff = self.edge.with_probes(self.c, [cc])
             self.assertEqual(eff["deny_probe"][1], cc)
         help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
-        for token in ("--wl <list|add|del>", "--geo <list|allow-only|deny|allow|reset>", "| edge |"):
+        for token in (
+            "--wl <list|add|del>",
+            "--geo <list|allow-only|deny|allow|reset>",
+            "--diagnose [self|<IP>]",
+            "| edge |",
+        ):
             self.assertIn(token, help_out)
         ttl_out = subprocess.check_output(
             [
@@ -714,6 +719,52 @@ class PolicyTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(ttl_out, "11h25m (41157s)|永久|45s")
+
+    def test_t16_diagnose_anomalies_and_five_layers(self):
+        logs = self.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "access.log").write_text(
+            "[2026-12-01T18:00:01-05:00] peer=172.22.0.20 site=status method=GET reason=none status=451\n"
+            "[2026-12-01T18:00:02-05:00] peer=198.51.100.9 site=api method=POST reason=none status=451\n"
+            "[2026-12-01T18:00:03-05:00] peer=198.51.100.9 site=admin method=GET reason=guard status=444\n"
+        )
+        buf = io.StringIO()
+        with (
+            patch.dict("os.environ", {"SSH_CONNECTION": ""}),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.edge.diagnose()
+        summary = buf.getvalue()
+        self.assertIn("s-ui内网转发", summary)
+        self.assertIn("HTTP 451 地区策略拒绝", summary)
+        self.assertIn("444 后台白名单拦截", summary)
+
+        def fake_run(*args, **kw):
+            if args[:3] == ("nft", "list", "table"):
+                return "table inet vpskit_edge {}"
+            if args[:3] == ("nft", "get", "element"):
+                return "elements = { 198.51.100.0/24 }"
+            if args[0] == "tail":
+                return (logs / "access.log").read_text()
+            raise RuntimeError("unexpected")
+
+        buf2 = io.StringIO()
+        with (
+            patch.object(rt, "run", side_effect=fake_run),
+            patch.object(self.edge, "bans", return_value=[dict(kind="guard", ip="198.51.100.9", expiry=-1)]),
+            patch.object(
+                self.edge,
+                "_probe_ip_geo",
+                return_value=dict(mode="active", country="JP", wl="0", country_denied="1", gw="0", deny="1"),
+            ),
+            contextlib.redirect_stdout(buf2),
+        ):
+            self.edge.diagnose("198.51.100.9")
+        detail = buf2.getvalue()
+        self.assertIn("命中集合 f2b_guard_v4", detail)
+        self.assertIn("198.51.100.0/24", detail)
+        self.assertIn("Country.mmdb 归属=JP", detail)
+        self.assertIn("vpskit --wl add 198.51.100.9", detail)
 
 
 if __name__ == "__main__":
