@@ -29,6 +29,28 @@ def main(argv):
         parser.add_argument("start", type=float, nargs="?")
     elif action == "edge-unban":
         parser.add_argument("address", nargs="?", default="self")
+    elif action == "wl":
+        sub = parser.add_subparsers(dest="op", required=True)
+        sub.add_parser("list")
+        add_p = sub.add_parser("add")
+        add_p.add_argument("source")
+        add_p.add_argument("--exempt", action="store_true")
+        add_p.add_argument("--days", type=int)
+        add_p.add_argument("--expires")
+        add_p.add_argument("--note", default="")
+        add_p.add_argument("--no-sync", action="store_true")
+        del_p = sub.add_parser("del")
+        del_p.add_argument("source")
+        del_p.add_argument("--no-sync", action="store_true")
+    elif action == "geo":
+        sub = parser.add_subparsers(dest="op", required=True)
+        sub.add_parser("list")
+        for gop in ("allow-only", "deny", "allow"):
+            gp = sub.add_parser(gop)
+            gp.add_argument("countries", nargs="+")
+            gp.add_argument("--no-sync", action="store_true")
+        rp = sub.add_parser("reset")
+        rp.add_argument("--no-sync", action="store_true")
     args = parser.parse_args(argv[1:])
     root = getattr(args, "root", Path("/")).resolve()
     require(root != Path("/") or os.geteuid() == 0, "root required")
@@ -106,6 +128,18 @@ def main(argv):
             edge.check_logs()
         elif action == "edge-audit":
             edge.audit()
+        elif action == "wl":
+            edge.wl(
+                args.op,
+                getattr(args, "source", None),
+                getattr(args, "exempt", False),
+                getattr(args, "days", None),
+                getattr(args, "expires", None),
+                getattr(args, "note", ""),
+                not getattr(args, "no_sync", False),
+            )
+        elif action == "geo":
+            edge.geo(args.op, getattr(args, "countries", ()), not getattr(args, "no_sync", False))
         else:
             parser.error("unknown operation")
 

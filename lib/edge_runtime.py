@@ -1,6 +1,7 @@
 """Apply validated policy to the single VPSKit table and the pinned NPMplus image."""
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -675,6 +676,115 @@ http {
                 child.unlink()
         if invalid:
             raise ValueError("applied expiry reconciliation to last valid inputs: " + invalid)
+
+    def _write_ops(self, name, content):
+        path = self.ops / name
+        require(not path.is_symlink(), f"{name}: expected a regular file")
+        atomic(path, content, 0o600)
+        if self.root == Path("/"):
+            os.chown(path, 0, 0)
+
+    def _sync_if_enabled(self, sync):
+        if sync and (self.state / "enabled").exists():
+            require(not (self.state / "rollback.json").exists(), "edge rolling back")
+            self.policy()
+
+    def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True):
+        path = self.ops / "source-whitelist.conf"
+        raw = path.read_text() if path.exists() else (TPL / "source-whitelist.conf").read_text()
+        records = whitelist(raw)
+        if op == "list":
+            if not records:
+                print("(empty whitelist)")
+                return
+            for r in records:
+                exp = (
+                    datetime.fromtimestamp(r["expiry"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if r["expiry"] is not None
+                    else "-"
+                )
+                print(f"{r['source']} scope={r['scope']} expires={exp}")
+            return
+        require(source, "source required")
+        target = whitelist(source)[0]["source"]
+        kept = []
+        for line in raw.splitlines():
+            body = line.partition("#")[0].strip()
+            if body and whitelist(body)[0]["source"] == target:
+                continue
+            kept.append(line)
+        if op == "add":
+            parts = [target]
+            if exempt:
+                parts.append("scope=source-exempt")
+            if days is not None:
+                require(days > 0, "days must be > 0")
+                exp_str = datetime.fromtimestamp(time.time() + days * 86400, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                parts.append(f"expires={exp_str}")
+            elif expires:
+                parts.append(f"expires={expires}")
+            if note:
+                clean_note = " ".join(note.splitlines()).strip()
+                if clean_note:
+                    parts.append("# " + clean_note)
+            entry = " ".join(parts)
+            whitelist(entry)
+            kept.append(entry)
+            print("whitelist added:", entry)
+        elif op == "del":
+            require(any(r["source"] == target for r in records), f"{target}: not in whitelist")
+            print("whitelist removed:", target)
+        else:
+            raise ValueError("unknown whitelist operation")
+        self._write_ops("source-whitelist.conf", "\n".join(kept).rstrip() + "\n")
+        self._sync_if_enabled(sync)
+
+    def geo(self, op, targets=(), sync=True):
+        path = self.ops / "geo-deny-countries.conf"
+        raw = path.read_text() if path.exists() else (TPL / "geo-deny-countries.conf").read_text()
+        items = [line.partition("#")[0].strip() for line in raw.splitlines() if line.partition("#")[0].strip()]
+        allow_only = any(x.startswith("!") for x in items)
+        if op == "list":
+            if allow_only:
+                allowed = sorted(x[1:] for x in items)
+                print("mode: allow-only (+ unknown=451) | allowed:", " ".join(allowed))
+            elif items:
+                print("mode: blacklist (+ unknown=451) | denied:", " ".join(sorted(set(items))))
+            else:
+                print("mode: unknown-only (empty blacklist; unknown=451)")
+            return
+        if op == "reset":
+            content = (TPL / "geo-deny-countries.conf").read_text()
+            self._write_ops("geo-deny-countries.conf", content)
+            print("geo policy reset to unknown-only")
+            self._sync_if_enabled(sync)
+            return
+        norm = [c.strip().upper() for c in targets if c.strip()]
+        require(norm and all(c in ISO for c in norm), "invalid ISO country code")
+        if op == "allow-only":
+            lines_out = [f"!{c}" for c in sorted(set(norm))]
+        elif op == "deny":
+            if allow_only:
+                allowed = {x[1:] for x in items} - set(norm)
+                require(allowed, "cannot deny all allowed countries; use --geo reset or blacklist")
+                lines_out = [f"!{c}" for c in sorted(allowed)]
+            else:
+                lines_out = sorted(set(items) | set(norm))
+        elif op == "allow":
+            if allow_only:
+                allowed = {x[1:] for x in items} | set(norm)
+                lines_out = [f"!{c}" for c in sorted(allowed)]
+            else:
+                lines_out = sorted(set(items) - set(norm))
+        else:
+            raise ValueError("unknown geo operation")
+        content = "\n".join(lines_out) + ("\n" if lines_out else "")
+        countries(content)
+        self._write_ops("geo-deny-countries.conf", content or (TPL / "geo-deny-countries.conf").read_text())
+        print("geo updated:", ", ".join(lines_out) if lines_out else "(empty blacklist)")
+        self._sync_if_enabled(sync)
 
     def ticket(self, op, kind, addr, seconds=0, start=None):
         require(kind in JAILS.values() and op in ("ban", "unban"), "invalid action")

@@ -111,6 +111,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
   --edge-probe | --edge-check-ports | --edge-check-logs
                                               C2 候选探针、容器端口与脱敏日志覆盖核验
+  --wl <list|add|del> ...                     管理手工白名单并自动校验同步生效
+  --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
                                               独立运行态审计、按集合查封禁与解封
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
@@ -433,7 +435,7 @@ run_interactive_menu() {
 
 main() {
     case "${1:-}" in
-        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--sync-whitelist|--sync-drop)
+        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--sync-whitelist|--sync-drop|--wl|--geo)
             trap - ERR
             edge_cli "$@"
             return

@@ -125,6 +125,31 @@ class PolicyTests(unittest.TestCase):
         eff_cn = self.edge.with_probes(self.c, p.countries("!CN\n"))
         self.assertEqual(eff_cn["allow_probe"][1], "CN")
         self.assertIn(eff_cn["deny_probe"][1], p.countries("!CN\n"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.edge.wl("add", "1.2.3.4", exempt=True, days=7, note="friend", sync=False)
+            self.edge.wl("add", "home.example.org", sync=False)
+            rows_wl = p.whitelist((self.edge.ops / "source-whitelist.conf").read_text())
+            self.assertEqual([r["source"] for r in rows_wl], ["1.2.3.4/32", "home.example.org"])
+            self.assertEqual(rows_wl[0]["scope"], "source-exempt")
+            self.assertIsNotNone(rows_wl[0]["expiry"])
+            self.edge.wl("del", "1.2.3.4", sync=False)
+            rows_wl = p.whitelist((self.edge.ops / "source-whitelist.conf").read_text())
+            self.assertEqual([r["source"] for r in rows_wl], ["home.example.org"])
+            self.edge.geo("allow-only", ["cn"], sync=False)
+            self.assertEqual(p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()), sorted(p.ISO - {"CN"}))
+            self.edge.geo("allow", ["jp"], sync=False)
+            self.assertEqual(
+                p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()),
+                sorted(p.ISO - {"CN", "JP"}),
+            )
+            self.edge.geo("deny", ["jp"], sync=False)
+            self.assertEqual(p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()), sorted(p.ISO - {"CN"}))
+            self.edge.geo("reset", sync=False)
+            self.assertEqual(p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()), [])
+            self.edge.geo("deny", ["kp", "ir"], sync=False)
+            self.assertEqual(p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()), ["IR", "KP"])
+            self.edge.geo("allow", ["kp"], sync=False)
+            self.assertEqual(p.countries((self.edge.ops / "geo-deny-countries.conf").read_text()), ["IR"])
         for bad in [
             "0.0.0.0/0",
             "::/0",
