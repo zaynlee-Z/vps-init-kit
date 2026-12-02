@@ -95,6 +95,10 @@ CLI_SRV_DOMAIN=""
 CLI_SUI_ADMIN=""
 CLI_SUI_SUB_PATH=""
 CLI_N100_TS_IP=""
+CLI_BACKUP_SRV_PATH=""
+CLI_RESTORE_SRV_PATH=""
+CLI_EXCLUDE_CPA_ARCHIVE="false"
+CLI_BACKUP_ENCRYPT="false"
 
 show_help() {
     cat <<EOF
@@ -119,6 +123,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
+  --backup-srv [output.tar.gz]              脱敏打包 /srv/{stacks,data,ops} 供跨机迁移（强制 0600，支持 --encrypt / --exclude-cpa-archive）
+  --restore-srv <archive>                   从跨机备份恢复 /srv，自动保留 UID/GID、锁定 0600 权限并更新 DERP_HOST 与防火墙规则
+  --edge-init-from-srv                      向导：自动探测主机公网网卡/IP 与 /srv/ops/ports.env 生成 edge.json 并安装 systemd 单元
   --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | edge | status | audit
@@ -150,6 +157,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --sui-admin <username>                    预渲染 s-ui 管理域单账号放行规则所用的唯一管理员用户名
   --sui-sub-path </sub/>                    预渲染订阅防扫片段所用的订阅路径前缀 (默认: /sub/)
   --n100-ts-ip <100.x.y.z>                  预渲染 N100 Prometheus 跨节点采集只读白名单的 Tailscale IP
+  --exclude-cpa-archive                     配合 --backup-srv 使用：排除大体积 03-cpa 会话归档库 (archive.sqlite*)
+  --encrypt                                 配合 --backup-srv 使用：使用 GPG AES-256 对称密码加密归档包
   -y, --yes, --non-interactive              非交互模式运行（使用默认值/CLI参数）
   --skip-ssh-confirm                        跳过改 SSH 端口后的人工新窗口确认门禁（仅限确信安全组已放行时使用）
   --force-os                                在非 Debian 13 (trixie) 系统上强制放行运行
@@ -181,6 +190,29 @@ parse_args() {
                 ;;
             --sync-srv-templates)
                 SYNC_SRV_TEMPLATES="true"
+                shift
+                ;;
+            --backup-srv)
+                ACTION_MODE="backup-srv"
+                if [[ $# -gt 1 && "${2:-}" != --* ]]; then
+                    CLI_BACKUP_SRV_PATH="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --restore-srv)
+                ACTION_MODE="restore-srv"
+                CLI_RESTORE_SRV_PATH="${2:-}"
+                [[ -z "$CLI_RESTORE_SRV_PATH" ]] && die "--restore-srv 需要指定备份归档路径"
+                shift 2
+                ;;
+            --exclude-cpa-archive)
+                CLI_EXCLUDE_CPA_ARCHIVE="true"
+                shift
+                ;;
+            --encrypt)
+                CLI_BACKUP_ENCRYPT="true"
                 shift
                 ;;
             --bans)
@@ -386,6 +418,7 @@ run_interactive_menu() {
         printf '  %b[6]%b UFW 防火墙与 Fail2ban  %b(05-firewall: DOCKER-USER 防绕过 + systemd 封禁)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[7]%b Komari + Zig Agent 探针 %b(06-komari: 约 1.2MB 内存探针接入 / 主控部署)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 初始化 /srv 容器编排栈  %b(07-srv: 00~08 独立目录 + 双救援白名单 + WARP 隔离)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[m]%b /srv 跨机打包迁移与恢复 %b(--backup-srv / --restore-srv: 0600脱敏打包 + GPG加密)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[e]%b 公网边缘防护与黑白名单  %b(08-edge: 地区 451 / 白名单放行 / DROP 情报 / 边缘审计)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo "  ------------------------------------------------------------------"
         printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -413,6 +446,19 @@ run_interactive_menu() {
             6) run_module_firewall ;;
             7) run_module_komari ;;
             8|s|S) run_module_srv_stacks ;;
+            m|M)
+                echo ""
+                echo "  [1] 打包备份本机 /srv 数据与配置 (--backup-srv)"
+                echo "  [2] 从跨机备份归档恢复 /srv     (--restore-srv)"
+                echo "  [0] 返回主菜单"
+                local m_choice=""
+                prompt_input "请选择 /srv 迁移操作" "0" m_choice
+                case "$m_choice" in
+                    1) srv_backup_archive ;;
+                    2) srv_restore_archive ;;
+                    *) ;;
+                esac
+                ;;
             e|E|08) run_module_edge_menu ;;
             b|B) firewall_bans_interactive_menu ;;
             d|D) edge_menu_troubleshoot ;;
@@ -445,6 +491,11 @@ main() {
             trap - ERR
             shift
             edge_cli --edge-diagnose "$@"
+            return
+            ;;
+        --edge-init-from-srv)
+            shift
+            edge_init_from_srv_wizard "$@"
             return
             ;;
         --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--sync-whitelist|--sync-drop|--wl|--geo)
@@ -494,6 +545,14 @@ main() {
         cpa-plugins)
             require_root
             srv_cpa_sync_plugins
+            ;;
+        backup-srv)
+            require_root
+            srv_backup_archive
+            ;;
+        restore-srv)
+            require_root
+            srv_restore_archive "$CLI_RESTORE_SRV_PATH"
             ;;
         audit)
             require_root

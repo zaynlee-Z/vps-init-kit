@@ -144,13 +144,26 @@ sudo vpskit --init-srv --sync-srv-templates \
 
 # 宿主机一键拉取、SHA-256 强校验并只读锁权安装 03-cpa 全套原生插件与归档器
 sudo vpskit --cpa-plugins
+
+# 跨机迁移打包（自动暂停容器保 SQLite 一致性、排除日志与宿主运行态、强制 0600，支持 GPG 加密）
+sudo vpskit --backup-srv --encrypt --exclude-cpa-archive
+
+# 新机器先跑完基础开荒 (--all) 后，一键无损恢复 /srv 数据/密钥并适配新机 IP、UID 与 UFW
+sudo vpskit --restore-srv /root/vpskit-srv-backup-YYYYMMDD-HHMMSS.tar.gz.gpg
 ```
+
+> **💡 换新机 vs 老机重配 `08-edge` 提示**：
+> - **换新机器**：新机无旧内核表，跑完 `--restore-srv` 后直接执行 `sudo vpskit --edge-init-from-srv` 即可自动探测新网卡与新公网 IP 并重建配置。
+> - **已激活 `08-edge` 的老机器**：若要修改网卡、公网 IP、后台高位端口或原地执行 `--restore-srv` 回档，须先执行 `sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish` 卸表，再重新运行 `--edge-init-from-srv` 或恢复操作（交互模式下工具箱也会自动检测并提示引导卸表）。
 
 ### 3. 公网边缘防护：地区放行/封禁、手工白名单与封禁雷达 (`08-edge`)
 
 日常推荐直接输入 `sudo vpskit` 选择 **`[e]` 公网边缘防护与黑白名单**（或运行 `sudo vpskit -m edge`）通过菜单交互操作；也支持直接执行命令行：
 
 ```bash
+# 0. 新机或迁移后一键向导：自动探测本机公网网卡/IP、SSH 端口与 /srv/ops/ports.env 生成 edge.json 并安装 systemd 单元
+sudo vpskit --edge-init-from-srv
+
 # 1. 地区策略管理（手工白名单优先级始终高于地区黑名单，修改后自动跑三点探针热切换）
 sudo vpskit --geo allow-only CN         # 一键设为：仅开放中国大陆 CN + 手工白名单（其余返回 451）
 sudo vpskit --geo deny JP SG            # 拉黑指定国家/地区（支持同时传多个 2 位 ISO 国家码）

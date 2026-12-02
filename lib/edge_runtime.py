@@ -18,12 +18,15 @@ from edge_policy import (
     ISO,
     FAMILIES,
     atomic,
+    build_edge_config,
     config,
     countries,
     firewall,
     ip,
     memberships,
     parse_bans,
+    parse_ip_addr_json,
+    parse_ports_env,
     read_json,
     require,
     sha,
@@ -272,6 +275,144 @@ class Edge:
 
     def conf(self):
         return config(read_json(self.ops / "edge.json"))
+
+    def discover_srv_defaults(
+        self,
+        wan_override=None,
+        domain_override=None,
+        web_override=None,
+    ):
+        ports_path = self.ops / "ports.env"
+        ports = parse_ports_env(ports_path.read_text()) if ports_path.exists() else {}
+        inherited = read_json(self.ops / "edge.json")
+        if inherited is None:
+            inherited = read_json(self.ops / "edge.json.migrated-backup")
+
+        domain = domain_override or ports.get("SRV_DOMAIN") or (inherited or {}).get("domain") or "example.com"
+
+        if web_override:
+            wan_entries = list(web_override)
+        else:
+            r4 = run("ip", "-j", "-4", "route", "show", "default")
+            r6 = run("ip", "-j", "-6", "route", "show", "default")
+            addr_raw = run("ip", "-j", "addr", "show")
+            _, wan_entries = parse_ip_addr_json(r4, r6, addr_raw, want_wans=wan_override)
+
+        ssh_ports = []
+        try:
+            sshd_out = run("sshd", "-T")
+            for line in sshd_out.splitlines():
+                if line.startswith("port "):
+                    ssh_ports.append(int(line.split()[1]))
+        except (RuntimeError, OSError, ValueError):
+            pass
+        if not ssh_ports:
+            try:
+                ss_out = run("ss", "-tlnp")
+                for line in ss_out.splitlines():
+                    if "sshd" in line:
+                        m = re.search(r":(\d+)\b", line.split()[3])
+                        if m:
+                            ssh_ports.append(int(m.group(1)))
+            except (RuntimeError, OSError, ValueError):
+                pass
+        if not ssh_ports:
+            ssh_ports = [22]
+
+        bridge_gw = "172.22.0.1"
+        try:
+            topo = json.loads(run("docker", "network", "inspect", "net_core"))[0]
+            for cfg in topo.get("IPAM", {}).get("Config", []):
+                if cfg.get("Gateway"):
+                    bridge_gw = cfg["Gateway"]
+                    break
+        except (RuntimeError, OSError, ValueError, IndexError, KeyError):
+            pass
+
+        admin_ports = []
+        for k in ("DOCKGE_PORT", "NPM_ADMIN_PORT", "SUI_PANEL_PORT", "CPA_ADMIN_PORT", "CPA_KEEPER_PORT", "FB_PORT"):
+            val = ports.get(k, "")
+            if val.isdigit():
+                admin_ports.append(int(val))
+        try:
+            containers = run("docker", "ps", "--format", "{{.Names}}").splitlines()
+            for name in containers:
+                binds = json.loads(run("docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", name)) or {}
+                for target, bindings in binds.items():
+                    if not target.endswith("/tcp"):
+                        continue
+                    internal = name in (
+                        "cpa",
+                        "cpa-keeper",
+                        "dockge",
+                        "filebrowser",
+                        "komari",
+                        "warp",
+                    ) or (name, target) in [("npmplus", "81/tcp"), ("s-ui", "2095/tcp"), ("s-ui", "2096/tcp")]
+                    if not internal:
+                        continue
+                    for b in bindings or []:
+                        addr = ip.ip_address(b["HostIp"])
+                        if not (addr.is_loopback or addr in ip.ip_network("100.64.0.0/10")):
+                            admin_ports.append(int(b["HostPort"]))
+        except (RuntimeError, OSError, ValueError, KeyError):
+            pass
+
+        public_tcp = {80, 443}
+        for k in ("SUI_REALITY_PORT", "SUI_ANYTLS_PORT", "DERP_PORT"):
+            val = ports.get(k, "")
+            if val.isdigit():
+                public_tcp.add(int(val))
+        admin_ports = [p for p in admin_ports if p not in public_tcp]
+
+        return build_edge_config(
+            domain=domain,
+            wan_entries=wan_entries,
+            ssh_tcp=ssh_ports,
+            admin_tcp=admin_ports,
+            bridge_gateway=bridge_gw,
+            inherited=inherited,
+        )
+
+    def init_from_srv(
+        self,
+        wan_override=None,
+        domain_override=None,
+        web_override=None,
+        install_units=True,
+    ):
+        require(
+            not (self.state / "enabled").exists(),
+            "edge already active; run --edge-rollback before regenerating host topology",
+        )
+        cfg = self.discover_srv_defaults(
+            wan_override=wan_override,
+            domain_override=domain_override,
+            web_override=web_override,
+        )
+        self.ops.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cfg_path = self.ops / "edge.json"
+        atomic(cfg_path, cfg, 0o600)
+        if self.root == Path("/"):
+            os.chown(cfg_path, 0, 0)
+        self.render(cfg_path)
+        if install_units:
+            unit_dst = self.etc / "systemd/system"
+            unit_dst.mkdir(parents=True, exist_ok=True)
+            for name in (
+                "vpskit-edge-nft.service",
+                "vpskit-npmplus-logrotate.service",
+                "vpskit-npmplus-logrotate.timer",
+                "vpskit-whitelist-sync.service",
+                "vpskit-whitelist-sync.timer",
+                "vpskit-drop-sync.service",
+                "vpskit-drop-sync.timer",
+            ):
+                atomic(unit_dst / name, (TPL / "systemd" / name).read_bytes(), 0o644)
+            if self.root == Path("/"):
+                with contextlib.suppress(RuntimeError, OSError):
+                    run("systemctl", "daemon-reload")
+        return cfg
 
     def restore(self):
         c = self.conf()

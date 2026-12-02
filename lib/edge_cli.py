@@ -18,6 +18,12 @@ def main(argv):
         parser.add_argument("--root", type=Path, default=Path("/"))
         parser.add_argument("--config", type=Path)
         parser.add_argument("--domain", default="example.com")
+    elif action == "edge-init-from-srv":
+        parser.add_argument("--root", type=Path, default=Path("/"))
+        parser.add_argument("--domain")
+        parser.add_argument("--wan", action="append", default=[])
+        parser.add_argument("--web", action="append", default=[])
+        parser.add_argument("--no-units", action="store_true")
     elif action == "edge-migrate":
         parser.add_argument("--commit", action="store_true")
     elif action == "edge-rollback":
@@ -62,6 +68,33 @@ def main(argv):
     if action == "edge-render":
         edge.render(args.config, args.domain)
         print(edge.base)
+        return
+    if action == "edge-init-from-srv":
+        import json
+
+        web_override = []
+        for item in args.web:
+            require("=" in item, "--web expects IFACE=IP")
+            iface, addr = item.split("=", 1)
+            web_override.append((iface, addr))
+        cfg = edge.init_from_srv(
+            wan_override=args.wan or None,
+            domain_override=args.domain,
+            web_override=web_override or None,
+            install_units=not args.no_units,
+        )
+        print(
+            json.dumps(
+                {
+                    "edge_json": str(edge.ops / "edge.json"),
+                    "wan": cfg["wan"],
+                    "web_count": len(cfg["web"]),
+                    "ssh_tcp": cfg["ssh_tcp"],
+                    "admin_tcp": cfg["admin_tcp"],
+                },
+                ensure_ascii=False,
+            )
+        )
         return
     if action == "edge-ticket":
         edge.ticket(

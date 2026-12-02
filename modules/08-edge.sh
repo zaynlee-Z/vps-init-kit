@@ -444,11 +444,164 @@ _edge_menu_diagnostics() {
     esac
 }
 
+# 新机向导：自动探测 /srv 与主机网卡/IP，生成 edge.json、渲染配置并安装 systemd 单元
+edge_init_from_srv_wizard() {
+    local pass_args=()
+    local has_root_arg="false"
+    local arg
+    for arg in "$@"; do
+        [[ "$arg" == "--root" ]] && has_root_arg="true"
+        pass_args+=("$arg")
+    done
+
+    # 若传了 --root 离线预览参数，直接透传给 Python CLI（允许非 root 离线预览）
+    if [[ "$has_root_arg" == "true" ]]; then
+        edge_cli --edge-init-from-srv "${pass_args[@]}"
+        return $?
+    fi
+
+    require_root
+
+    log_step "08-edge 新机初始化向导：自动探测 /srv、公网网卡与 IP 生成 edge.json"
+
+    if edge_managed || (command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1); then
+        log_warn "检测到 08-edge 当前已处于激活状态 (/srv/ops/edge-runtime/state/enabled 或 inet vpskit_edge 在线)。"
+        log_warn "修改网卡、公网 IP 或后台高位端口等拓扑前，须先执行 --edge-rollback --finish 卸表，再重生成并重新激活。"
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]] && prompt_confirm "是否立即执行受控回滚卸表 (--edge-rollback && --edge-rollback --finish) 并继续重配？" "n"; then
+            if edge_cli --edge-rollback && edge_cli --edge-rollback --finish; then
+                log_ok "已完成受控卸表，继续探测当前主机拓扑..."
+            else
+                log_warn "受控卸表未完成（可能仍有活动封禁需旧侧接管，或请按需核查）。已中止重配。"
+                return 1
+            fi
+        else
+            log_info "请先依次执行: sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish"
+            log_info "卸表完成后再运行: sudo vpskit --edge-init-from-srv"
+            return 1
+        fi
+    fi
+
+    local preview_json=""
+    if ! preview_json="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" python3 - <<'PY'
+import json
+from pathlib import Path
+from edge_runtime import Edge
+
+e = Edge(Path("/"))
+cfg = e.discover_srv_defaults()
+print(json.dumps(cfg, ensure_ascii=False))
+PY
+    )"; then
+        log_warn "自动探测主机公网网卡/IP 或读取 /srv 失败，请先确认主机具备公网 IP 且已运行 --init-srv / --restore-srv。"
+        return 1
+    fi
+
+    local det_domain det_wan det_web det_ssh det_admin det_gw
+    det_domain="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["domain"])' "$preview_json")"
+    det_wan="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(d["wan"]))' "$preview_json")"
+    det_web="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(" | ".join(f"{r[\"wan\"]}={r[\"address\"]}" for r in d["web"]))' "$preview_json")"
+    det_ssh="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(map(str,d["ssh_tcp"])))' "$preview_json")"
+    det_admin="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(map(str,d["admin_tcp"])))' "$preview_json")"
+    det_gw="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["bridge_gateway"])' "$preview_json")"
+
+    echo ""
+    printf '  %-18s : %s\n' "主域名 (domain)" "$det_domain"
+    printf '  %-18s : %s\n' "公网网卡 (wan)" "$det_wan"
+    printf '  %-18s : %s\n' "Web 监听地址" "$det_web"
+    printf '  %-18s : %s\n' "SSH 放行端口" "$det_ssh"
+    printf '  %-18s : %s\n' "后台高位拦截端口" "${det_admin:-无}"
+    printf '  %-18s : %s\n' "Docker 网桥网关" "$det_gw"
+    echo ""
+
+    if [[ "${NON_INTERACTIVE:-false}" != "true" && "${#pass_args[@]}" -eq 0 ]]; then
+        local in_domain="" in_wan=""
+        prompt_input "请确认主域名 (直接回车保持探测值)" "$det_domain" in_domain
+        [[ -n "$in_domain" ]] && pass_args+=(--domain "$in_domain")
+
+        prompt_input "请确认公网网卡名 (多个逗号分隔，直接回车保持探测值)" "$det_wan" in_wan
+        if [[ -n "$in_wan" && "$in_wan" != "$det_wan" ]]; then
+            local w_item
+            IFS=',' read -r -a _w_arr <<< "$in_wan"
+            for w_item in "${_w_arr[@]}"; do
+                w_item="${w_item// /}"
+                [[ -n "$w_item" ]] && pass_args+=(--wan "$w_item")
+            done
+        fi
+
+        if ! prompt_confirm "确认写入 /srv/ops/edge.json (0600)、渲染边缘配置并安装 systemd 单元吗？" "y"; then
+            log_info "已取消边缘初始化。"
+            return 0
+        fi
+    fi
+
+    edge_cli --edge-init-from-srv "${pass_args[@]}" >/dev/null
+    log_ok "已生成 /srv/ops/edge.json (0600)，渲染 /srv/ops/edge-runtime，并安装 systemd 单元。"
+
+    if command -v nft >/dev/null 2>&1; then
+        if nft -c -f /srv/ops/edge-runtime/nft/edge.nft >/dev/null 2>&1; then
+            log_ok "nftables 规则语法预检通过 (nft -c -f edge.nft)。"
+        else
+            log_warn "nftables 规则预检未通过，请运行 nft -c -f /srv/ops/edge-runtime/nft/edge.nft 检查。"
+        fi
+    fi
+
+    # 检查 Country.mmdb 是否存在
+    if [[ ! -f /srv/ops/Country.mmdb && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+        log_warn "尚未检测到 /srv/ops/Country.mmdb（GeoIP 451 与三点探针必需）。"
+        local mmdb_src=""
+        prompt_input "如本机已有 Country.mmdb 文件可输入路径自动安装 (否则直接回车稍后放置)" "" mmdb_src
+        if [[ -n "$mmdb_src" ]]; then
+            if [[ -f "$mmdb_src" ]]; then
+                install -m 0600 -o root -g root "$mmdb_src" /srv/ops/Country.mmdb
+                log_ok "已安装 /srv/ops/Country.mmdb (0600 root:root)。"
+            else
+                log_warn "未找到文件: ${mmdb_src}，请稍后手动安装至 /srv/ops/Country.mmdb (0600)。"
+            fi
+        fi
+    fi
+
+    # 若 npmplus 已启动、挂载就绪且具备 Country.mmdb，可选一键完成底座启用与 C3 切流
+    local npm_running="false"
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'npmplus'; then
+        npm_running="true"
+    fi
+
+    if [[ "$npm_running" == "true" && -f /srv/ops/Country.mmdb ]] && command -v nft >/dev/null 2>&1; then
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]] && prompt_confirm "检测到 npmplus 已运行且 Country.mmdb 就绪，是否立即跑三点探针并激活 08-edge 全套防护？" "n"; then
+            log_info "正在运行容器内三点探针 (--edge-probe)..."
+            if edge_cli --edge-probe; then
+                systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service
+                edge_cli --sync-drop
+                edge_cli --edge-migrate --commit
+                edge_cli --sync-whitelist
+                systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer
+                edge_cli --edge-audit
+                log_ok "08-edge 边缘防护已全部激活并通过审计！"
+                return 0
+            else
+                log_warn "三点探针未通过，请先按提示核查 NPMplus 镜像与挂载后再切流。"
+            fi
+        fi
+    fi
+
+    echo ""
+    log_info "底座已就绪。后续完成容器与 MMDB 准备后，按以下顺序即可激活 08-edge："
+    echo "    1) 确认 /srv/ops/Country.mmdb (0600) 已放置，且 01-npmplus 已构建并启动:"
+    echo "       cd /srv/stacks/01-npmplus && docker compose build npmplus && docker compose up -d"
+    echo "    2) 验证探针与端口矩阵:"
+    echo "       sudo vpskit --edge-probe && sudo vpskit --edge-check-ports"
+    echo "    3) 启用日志轮转、内核表、DROP 情报与切流:"
+    echo "       sudo systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service"
+    echo "       sudo vpskit --sync-drop && sudo vpskit --edge-migrate --commit && sudo vpskit --sync-whitelist"
+    echo "       sudo systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer"
+}
+
 # 子面板 [8]: C1-C3 存量迁移、渲染与受控回滚面板
 _edge_menu_lifecycle() {
     log_step "C1–C3 存量迁移、配置渲染与受控回滚面板"
     log_info "完整操作规范与避坑说明见: ${VPSKIT_ROOT}/docs/edge-manual-migration.md"
     echo ""
+    echo "  [a] 新机向导：自动探测 /srv 与网卡生成 edge.json 并初始化 (--edge-init-from-srv)"
     echo "  [1] 渲染边缘运行时配置 (--edge-render --config <edge.json>)"
     echo "  [2] C3 预交接：迁移旧票据至新表并保持双轨观察 (--edge-migrate)"
     echo "  [3] C3 正式提交：切换 Fail2ban 新动作并清理旧归属 UFW 规则 (--edge-migrate --commit)"
@@ -460,6 +613,9 @@ _edge_menu_lifecycle() {
     local m_choice="" cfg_path="" confirm_word=""
     prompt_input "请选择迁移/回滚操作" "0" m_choice
     case "$m_choice" in
+        a|A)
+            edge_init_from_srv_wizard || true
+            ;;
         1)
             prompt_input "请输入本机 edge.json 配置文件路径" "/srv/ops/edge.json" cfg_path
             if [[ ! -f "$cfg_path" ]]; then
@@ -517,6 +673,7 @@ run_module_edge_menu() {
         printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[i]%b 新机向导：自动生成 edge.json %b(--edge-init-from-srv: 探测网卡/IP/ports.env)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 返回工具箱主菜单\n' "$C_RED" "$C_RESET"
         echo ""
 
@@ -537,6 +694,7 @@ run_module_edge_menu() {
             7) edge_menu_troubleshoot ;;
             8) _edge_menu_diagnostics ;;
             9) _edge_menu_lifecycle ;;
+            i|I) edge_init_from_srv_wizard || true ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
         esac

@@ -766,6 +766,129 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("Country.mmdb 归属=JP", detail)
         self.assertIn("vpskit --wl add 198.51.100.9", detail)
 
+    def test_t17_edge_init_from_srv_and_migration_helpers(self):
+        env = p.parse_ports_env(
+            '# comment\nSRV_DOMAIN="example.org"\nDOCKGE_PORT=58081\n'
+            "NPM_ADMIN_PORT=58080\nSUI_REALITY_PORT=54433\nCPA_MGMT_SECRET=\"secret123\"\n"
+        )
+        self.assertEqual(env["SRV_DOMAIN"], "example.org")
+        self.assertEqual(env["DOCKGE_PORT"], "58081")
+        self.assertEqual(env["CPA_MGMT_SECRET"], "secret123")
+
+        r4 = json.dumps([{"dst": "default", "dev": "eth0"}])
+        r6 = json.dumps([{"dst": "default", "dev": "eth0"}])
+        addrs = json.dumps(
+            [
+                {"ifname": "lo", "addr_info": [{"scope": "host", "local": "127.0.0.1"}]},
+                {"ifname": "tailscale0", "addr_info": [{"scope": "global", "local": "100.64.0.9"}]},
+                {
+                    "ifname": "eth0",
+                    "addr_info": [
+                        {"scope": "global", "local": "198.51.100.20"},
+                        {"scope": "global", "local": "2001:db8::20"},
+                        {"scope": "global", "local": "2001:db8::99", "temporary": True},
+                        {"scope": "link", "local": "fe80::1"},
+                    ],
+                },
+            ]
+        )
+        wans, wan_entries = p.parse_ip_addr_json(r4, r6, addrs)
+        self.assertEqual(wans, ["eth0"])
+        self.assertEqual(wan_entries, [("eth0", "198.51.100.20"), ("eth0", "2001:db8::20")])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            e = rt.Edge(root)
+            e.ops.mkdir(parents=True, exist_ok=True)
+            (e.ops / "ports.env").write_text(
+                'SRV_DOMAIN="example.org"\n'
+                "DOCKGE_PORT=58081\n"
+                "NPM_ADMIN_PORT=58080\n"
+                "SUI_PANEL_PORT=55001\n"
+                "CPA_ADMIN_PORT=58317\n"
+                "CPA_KEEPER_PORT=58082\n"
+                "FB_PORT=52095\n"
+                "SUI_REALITY_PORT=54433\n"
+            )
+            (e.ops / "edge.json.migrated-backup").write_text(
+                json.dumps(
+                    {
+                        "domain": "old.example.com",
+                        "admin_sites": ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"],
+                        "status_sites": ["kom"],
+                        "fallback_names": ["_", "localhost"],
+                        "wan": ["ens3"],
+                        "web": [{"wan": "ens3", "address": "192.0.2.5", "tcp": [443], "udp": [443]}],
+                        "ssh_tcp": [22222],
+                        "admin_tcp": [58081],
+                        "bridge_gateway": "172.22.0.1",
+                        "protected": ["203.0.113.0/24"],
+                        "allow_probe": ["223.5.5.5", "CN"],
+                        "deny_probe": ["8.8.8.8", "US"],
+                        "unknown_probe": "192.0.2.1",
+                    }
+                )
+            )
+
+            def fake_host(*args, **kw):
+                if args[:2] == ("ip", "-j") and "-4" in args:
+                    return r4
+                if args[:2] == ("ip", "-j") and "-6" in args:
+                    return r6
+                if args[:3] == ("ip", "-j", "addr"):
+                    return addrs
+                if args == ("sshd", "-T"):
+                    return "port 22222\n"
+                if args[:3] == ("docker", "network", "inspect"):
+                    return json.dumps([{"IPAM": {"Config": [{"Gateway": "172.22.0.1"}]}}])
+                if args[:2] == ("docker", "ps"):
+                    return ""
+                raise RuntimeError(f"unexpected cmd: {args}")
+
+            with patch.object(rt, "run", side_effect=fake_host):
+                cfg = e.init_from_srv()
+            self.assertEqual(cfg["domain"], "example.org")
+            self.assertEqual(cfg["status_sites"], ["kom"])
+            self.assertEqual(cfg["protected"], ["203.0.113.0/24"])
+            self.assertEqual(cfg["wan"], ["eth0"])
+            self.assertEqual(cfg["ssh_tcp"], [22222])
+            self.assertNotIn(54433, cfg["admin_tcp"])
+            self.assertEqual(sorted(cfg["admin_tcp"]), [52095, 55001, 58080, 58081, 58082, 58317])
+            self.assertEqual((e.ops / "edge.json").stat().st_mode & 0o777, 0o600)
+            self.assertTrue((e.nftdir / "edge.nft").exists())
+            self.assertTrue((e.etc / "systemd/system/vpskit-edge-nft.service").exists())
+            self.assertTrue((e.etc / "systemd/system/vpskit-drop-sync.timer").exists())
+
+            # Active edge must refuse overwriting topology
+            (e.state / "enabled").write_text("1\n")
+            with patch.object(rt, "run", side_effect=fake_host):
+                with self.assertRaisesRegex(ValueError, "already active"):
+                    e.init_from_srv()
+
+        # Verify CLI help & offline CLI --edge-init-from-srv --root
+        help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
+        for token in ("--backup-srv", "--restore-srv", "--edge-init-from-srv"):
+            self.assertIn(token, help_out)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            cli_out = subprocess.check_output(
+                [
+                    "bash",
+                    str(REPO / "vpskit.sh"),
+                    "--edge-init-from-srv",
+                    "--root",
+                    tmp2,
+                    "--domain",
+                    "example.net",
+                    "--web",
+                    "ens7=192.0.2.10",
+                ],
+                text=True,
+            )
+            summary = json.loads(cli_out)
+            self.assertEqual(summary["wan"], ["ens7"])
+            self.assertTrue((Path(tmp2) / "srv/ops/edge.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

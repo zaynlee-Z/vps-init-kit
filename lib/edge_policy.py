@@ -365,3 +365,119 @@ def parse_bans(raw, jail):
             dict(jail=jail, ip=str(ip.ip_address(addr)), start=start, end=end, expiry=int(ends.pop()))
         )
     return records
+
+
+def parse_ports_env(raw):
+    """Parse KEY=VALUE / KEY="VALUE" pairs from /srv/ops/ports.env without shell execution."""
+    env = {}
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+            v = v[1:-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            env[k] = v
+    return env
+
+
+_IGNORED_IFACE_PREFIXES = ("lo", "tailscale", "docker", "br-", "veth", "tun", "tap", "wg", "virbr")
+
+
+def parse_ip_addr_json(route4_raw, route6_raw, addr_raw, want_wans=None):
+    """Extract WAN interfaces and global unicast IPv4/IPv6 addresses from `ip -j` outputs."""
+    default_devs = []
+    for raw in (route4_raw, route6_raw):
+        if not raw or not raw.strip():
+            continue
+        for row in json.loads(raw):
+            dev = row.get("dev")
+            if dev and dev not in default_devs and not dev.startswith(_IGNORED_IFACE_PREFIXES):
+                default_devs.append(dev)
+
+    addrs = json.loads(addr_raw) if addr_raw and addr_raw.strip() else []
+    by_iface = {}
+    for row in addrs:
+        ifname = row.get("ifname", "")
+        if not ifname or ifname.startswith(_IGNORED_IFACE_PREFIXES):
+            continue
+        found = []
+        for info in row.get("addr_info", []):
+            if info.get("scope") != "global":
+                continue
+            if info.get("deprecated") or info.get("temporary") or info.get("mngtmpaddr"):
+                continue
+            local = info.get("local")
+            if not local:
+                continue
+            addr_obj = ip.ip_address(local)
+            if addr_obj.is_link_local or addr_obj.is_loopback or addr_obj.is_multicast:
+                continue
+            found.append(str(addr_obj))
+        if found:
+            by_iface[ifname] = found
+
+    if want_wans:
+        wans = [w for w in want_wans if w in by_iface]
+        require(wans, f"no global addresses found on specified WAN(s): {', '.join(want_wans)}")
+    else:
+        wans = [d for d in default_devs if d in by_iface]
+        if not wans:
+            wans = sorted(by_iface.keys())
+        require(wans, "could not detect any WAN interface with global IPv4/IPv6 address")
+
+    entries = []
+    for wan in wans:
+        for addr in by_iface[wan]:
+            entries.append((wan, addr))
+    return wans, entries
+
+
+def build_edge_config(
+    domain,
+    wan_entries,
+    ssh_tcp,
+    admin_tcp,
+    bridge_gateway="172.22.0.1",
+    inherited=None,
+):
+    """Build and validate an edge.json dict from discovered /srv and host topology."""
+    base = inherited if isinstance(inherited, dict) else {}
+    wans = []
+    web = []
+    seen = set()
+    for wan, addr in wan_entries:
+        if wan not in wans:
+            wans.append(wan)
+        norm_addr = str(ip.ip_address(addr))
+        key = (wan, norm_addr)
+        if key in seen:
+            continue
+        seen.add(key)
+        web.append({"wan": wan, "address": norm_addr, "tcp": [443], "udp": [443]})
+
+    ssh_ports = port_list(list(ssh_tcp))
+    excluded = set(ssh_ports) | {80, 443}
+    admin_ports = sorted({int(p) for p in admin_tcp if 0 < int(p) <= 65535 and int(p) not in excluded})
+
+    data = {
+        "domain": domain,
+        "admin_sites": list(base.get("admin_sites") or ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"]),
+        "api_sites": list(base.get("api_sites") or ["api"]),
+        "sub_sites": list(base.get("sub_sites") or ["sub"]),
+        "status_sites": list(base.get("status_sites") or ["status"]),
+        "fallback_names": list(base.get("fallback_names") or ["_", "localhost"]),
+        "wan": wans,
+        "web": web,
+        "ssh_tcp": ssh_ports,
+        "admin_tcp": admin_ports,
+        "bridge_gateway": str(ip.ip_address(bridge_gateway)),
+        "protected": list(base.get("protected") or []),
+        "allow_probe": list(base.get("allow_probe") or ["223.5.5.5", "CN"]),
+        "deny_probe": list(base.get("deny_probe") or ["8.8.8.8", "US"]),
+        "unknown_probe": base.get("unknown_probe") or "192.0.2.1",
+    }
+    return config(data)

@@ -1379,3 +1379,456 @@ srv_cpa_sync_plugins() {
         fi
     fi
 }
+
+# ==============================================================================
+# /srv 业务栈跨机打包备份与无损恢复 (vpskit --backup-srv / --restore-srv)
+# 设计原则：
+#   1. 备份归档强制 umask 077 (0600 root:root)，可选 GPG AES-256 对称加密，绝不在日志中回显密钥或敏感配置。
+#   2. 备份前自动暂停运行中的 /srv 容器保证 SQLite 状态一致性，结束后（含异常退出）自动恢复原运行容器。
+#   3. 排除临时日志与宿主机强绑定运行态 (edge-runtime/state, nft, README)，避免跨机污染。
+#   4. 恢复时校验归档路径安全性（防路径穿越），保留数值 UID/GID，自动适配新机公网 IP、网桥与 UFW 规则。
+# ==============================================================================
+readonly -a _SRV_CONTAINER_STOP_ORDER=(
+    cpa-session-collector
+    cpa-keeper
+    cpa
+    npmplus
+    s-ui
+    dockge
+    komari
+    vaultwarden
+    filebrowser
+    derper
+    warp
+)
+
+# 停止当前正在运行的 /srv 容器并将名称记录到全局数组 _SRV_STOPPED_CONTAINERS
+_SRV_STOPPED_CONTAINERS=()
+_srv_stop_running_containers() {
+    _SRV_STOPPED_CONTAINERS=()
+    command -v docker >/dev/null 2>&1 || return 0
+
+    local running_list
+    running_list="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+    [[ -z "$running_list" ]] && return 0
+
+    local cname
+    for cname in "${_SRV_CONTAINER_STOP_ORDER[@]}"; do
+        if grep -qx "$cname" <<< "$running_list"; then
+            log_info "正在平滑停止容器以保证数据库一致性: ${cname}"
+            if docker stop -t 20 "$cname" >/dev/null 2>&1; then
+                _SRV_STOPPED_CONTAINERS+=("$cname")
+            else
+                log_warn "容器 ${cname} 停止返回非零状态，请稍后核查。"
+            fi
+        fi
+    done
+}
+
+# 按逆序恢复此前停止的容器（幂等安全）
+_srv_resume_stopped_containers() {
+    local count="${#_SRV_STOPPED_CONTAINERS[@]}"
+    (( count == 0 )) && return 0
+    command -v docker >/dev/null 2>&1 || return 0
+
+    local i cname
+    for (( i = count - 1; i >= 0; i-- )); do
+        cname="${_SRV_STOPPED_CONTAINERS[$i]}"
+        log_info "正在恢复启动容器: ${cname}"
+        docker start "$cname" >/dev/null 2>&1 || log_warn "容器 ${cname} 自动重启失败，请手动排查。"
+    done
+    _SRV_STOPPED_CONTAINERS=()
+}
+
+# 统一锁定 /srv 关键目录与机密文件最小权限边界
+_srv_enforce_permissions() {
+    _ensure_service_uid 20010 svc_npmplus
+    _ensure_service_uid 20030 svc_cpa
+    _ensure_service_uid 20040 svc_komari
+    _ensure_service_uid 20050 svc_vaultwarden
+    _ensure_service_uid 20060 svc_filebrowser
+
+    install -d -m 0755 -o root -g root "$SRV_ROOT"
+    install -d -m 0755 -o root -g root "${SRV_ROOT}/stacks" "${SRV_ROOT}/data" "${SRV_ROOT}/logs"
+    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops"
+    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops/nginx-snippets" "${SRV_ROOT}/ops/s-ui-snippets"
+
+    # 锁定 01-npmplus 日志与证书挂载目录，避免 root 抢占写权限
+    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus"
+    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls"
+    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls/certbot"
+    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/logs/npmplus"
+    local lf
+    for lf in access.log error.log fallback_access.log fallback_error.log; do
+        if [[ ! -f "${SRV_ROOT}/logs/npmplus/${lf}" ]]; then
+            install -m 0640 -o 20010 -g 20010 /dev/null "${SRV_ROOT}/logs/npmplus/${lf}"
+        else
+            chown 20010:20010 "${SRV_ROOT}/logs/npmplus/${lf}"
+            chmod 0640 "${SRV_ROOT}/logs/npmplus/${lf}"
+        fi
+    done
+
+    # 锁定各服务数据卷属主
+    [[ -d "${SRV_ROOT}/data/s-ui" ]] && chown -R root:root "${SRV_ROOT}/data/s-ui"
+    [[ -d "${SRV_ROOT}/data/komari" ]] && chown -R 20040:20040 "${SRV_ROOT}/data/komari"
+    [[ -d "${SRV_ROOT}/data/vaultwarden" ]] && chown -R 20050:20050 "${SRV_ROOT}/data/vaultwarden"
+    [[ -d "${SRV_ROOT}/data/filebrowser" ]] && chown -R 20060:20060 "${SRV_ROOT}/data/filebrowser"
+    [[ -d "${SRV_ROOT}/data/vpskit-geoip" ]] && {
+        chown -R root:root "${SRV_ROOT}/data/vpskit-geoip"
+        chmod 0755 "${SRV_ROOT}/data/vpskit-geoip"
+    }
+
+    # 03-cpa：业务状态 20030 可写 + 原生插件与 collector 二进制锁死 root:20030 只读
+    if [[ -d "${SRV_ROOT}/data/cpa" ]]; then
+        local sub
+        for sub in auths static plugin-data; do
+            if [[ -d "${SRV_ROOT}/data/cpa/${sub}" ]]; then
+                chown -R 20030:20030 "${SRV_ROOT}/data/cpa/${sub}"
+            fi
+        done
+        if [[ -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
+            chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
+            chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
+        fi
+        if [[ -f "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key" ]]; then
+            chown 20030:20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
+            chmod 0600 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
+        fi
+        if [[ -d "${SRV_ROOT}/data/cpa/plugins" ]]; then
+            chown -R root:20030 "${SRV_ROOT}/data/cpa/plugins"
+            find "${SRV_ROOT}/data/cpa/plugins" -type d -exec chmod 0750 {} +
+            find "${SRV_ROOT}/data/cpa/plugins" -type f -exec chmod 0640 {} +
+        fi
+        if [[ -d "${SRV_ROOT}/data/cpa/bin" ]]; then
+            chown -R root:20030 "${SRV_ROOT}/data/cpa/bin"
+            find "${SRV_ROOT}/data/cpa/bin" -type d -exec chmod 0750 {} +
+            find "${SRV_ROOT}/data/cpa/bin" -type f -exec chmod 0750 {} +
+        fi
+    fi
+
+    # 锁定所有机密文件 0600 root:root
+    local f
+    shopt -s nullglob
+    for f in \
+        "${SRV_ROOT}/ops/ports.env" \
+        "${SRV_ROOT}/ops/source-whitelist.conf" \
+        "${SRV_ROOT}/ops/geo-deny-countries.conf" \
+        "${SRV_ROOT}/ops/edge.json" \
+        "${SRV_ROOT}/ops/edge.json.migrated-backup" \
+        "${SRV_ROOT}/ops/Country.mmdb" \
+        "${SRV_ROOT}/ops/nginx-snippets/"*.conf \
+        "${SRV_ROOT}/ops/s-ui-snippets/"*.json \
+        "${SRV_ROOT}/stacks/"*/.env; do
+        [[ -e "$f" && ! -L "$f" ]] || continue
+        chown root:root "$f"
+        chmod 0600 "$f"
+    done
+    for f in "${SRV_ROOT}/stacks/"*/compose.yaml; do
+        [[ -e "$f" && ! -L "$f" ]] || continue
+        chown root:root "$f"
+        chmod 0640 "$f"
+    done
+    shopt -u nullglob
+}
+
+# 更新 .env 中单个键值（保留 0600 权限）
+_srv_upsert_env_file_kv() {
+    local env_path="$1"
+    local key="$2"
+    local val="$3"
+    [[ ! -f "$env_path" ]] && return 0
+    local tmp_f
+    tmp_f="$(mktemp)"
+    awk -v k="$key" -v v="$val" '
+        BEGIN { found=0 }
+        $0 ~ "^" k "=" { print k "=" v; found=1; next }
+        { print }
+        END { if (!found) print k "=" v }
+    ' "$env_path" > "$tmp_f"
+    (
+        umask 077
+        cat "$tmp_f" > "$env_path"
+    )
+    rm -f "$tmp_f"
+    chmod 0600 "$env_path"
+    chown root:root "$env_path"
+}
+
+# 跨机打包备份 /srv 业务数据与配置 (vpskit --backup-srv)
+srv_backup_archive() {
+    require_root
+    log_step "/srv 业务栈跨机脱敏打包备份"
+
+    if [[ ! -d "${SRV_ROOT}/ops" && ! -d "${SRV_ROOT}/stacks" && ! -d "${SRV_ROOT}/data" ]]; then
+        die "未检测到 /srv 业务目录，无需备份。"
+    fi
+
+    local out_path="${CLI_BACKUP_SRV_PATH:-}"
+    local exclude_archive="${CLI_EXCLUDE_CPA_ARCHIVE:-false}"
+    local use_encrypt="${CLI_BACKUP_ENCRYPT:-false}"
+
+    local ts
+    ts="$(date '+%Y%m%d-%H%M%S')"
+    local default_out="/root/vpskit-srv-backup-${ts}.tar.gz"
+    if [[ -z "$out_path" ]]; then
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+            prompt_input "请输入备份归档输出路径" "$default_out" out_path
+        else
+            out_path="$default_out"
+        fi
+    fi
+
+    if [[ "$exclude_archive" != "true" && -d "${SRV_ROOT}/data/cpa/plugin-data/archive" ]]; then
+        if compgen -G "${SRV_ROOT}/data/cpa/plugin-data/archive/archive.sqlite*" >/dev/null 2>&1; then
+            local arc_size
+            arc_size="$(du -sh "${SRV_ROOT}/data/cpa/plugin-data/archive" 2>/dev/null | awk '{print $1}' || echo "未知")"
+            if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+                if prompt_confirm "检测到 03-cpa 会话归档库 (占用约 ${arc_size})，是否排除以大幅减小备份体积？" "y"; then
+                    exclude_archive="true"
+                fi
+            fi
+        fi
+    fi
+
+    if [[ "$use_encrypt" != "true" && "${NON_INTERACTIVE:-false}" != "true" ]] && command -v gpg >/dev/null 2>&1; then
+        if prompt_confirm "备份包内含密钥与密码库，是否使用 GPG AES-256 对称密码加密归档？" "y"; then
+            use_encrypt="true"
+        fi
+    fi
+
+    if [[ "$use_encrypt" == "true" ]]; then
+        command -v gpg >/dev/null 2>&1 || die "未安装 gpg，无法执行对称加密（请先安装 gnupg 或不加 --encrypt）。"
+        [[ "$out_path" != *.gpg ]] && out_path="${out_path}.gpg"
+    fi
+
+    local out_dir
+    out_dir="$(dirname "$out_path")"
+    install -d -m 0700 -o root -g root "$out_dir"
+
+    local include_items=()
+    local sub
+    for sub in stacks data ops; do
+        [[ -e "${SRV_ROOT}/${sub}" ]] && include_items+=("srv/${sub}")
+    done
+    [[ "${#include_items[@]}" -eq 0 ]] && die "/srv 下无可备份的数据或配置目录。"
+
+    local tar_excludes=(
+        "--exclude=srv/logs"
+        "--exclude=srv/README.md"
+        "--exclude=srv/ops/edge-runtime/state"
+        "--exclude=srv/ops/edge-runtime/nft"
+        "--exclude=srv/ops/edge-runtime/npmplus-build"
+        "--exclude=srv/ops/edge-runtime/nginx/v-*"
+        "--exclude=srv/ops/edge-runtime/nginx/current"
+    )
+    if [[ -f "${SRV_ROOT}/ops/Country.mmdb" ]]; then
+        tar_excludes+=("--exclude=srv/data/vpskit-geoip/*.mmdb")
+    fi
+    if [[ "$exclude_archive" == "true" ]]; then
+        tar_excludes+=("--exclude=srv/data/cpa/plugin-data/archive/archive.sqlite*")
+    fi
+
+    local resume_needed="false"
+    if command -v docker >/dev/null 2>&1 && [[ -n "$(docker ps -q 2>/dev/null || true)" ]]; then
+        if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "是否临时平滑停止运行中的 /srv 容器以确保 SQLite 数据库无损一致（打包后自动恢复）？" "y"; then
+            _srv_stop_running_containers
+            resume_needed="true"
+        else
+            log_warn "已选择热备，如正在写入 SQLite（NPMplus / s-ui / Keeper）可能产生锁或半写状态。"
+        fi
+    fi
+
+    # 确保任何异常路径也会自动拉起之前停掉的容器
+    local tmp_tar=""
+    _cleanup_backup_srv() {
+        [[ -n "$tmp_tar" && -f "$tmp_tar" ]] && rm -f "$tmp_tar"
+        if [[ "$resume_needed" == "true" ]]; then
+            _srv_resume_stopped_containers
+            resume_needed="false"
+        fi
+    }
+    trap '_cleanup_backup_srv' RETURN
+
+    if [[ "$use_encrypt" == "true" ]]; then
+        tmp_tar="$(mktemp "${out_dir}/.vpskit-srv-tmp.XXXXXXXX.tar.gz")"
+        chmod 0600 "$tmp_tar"
+        log_info "正在生成一致快照归档..."
+        (
+            umask 077
+            tar -C / --numeric-owner "${tar_excludes[@]}" -czpf "$tmp_tar" "${include_items[@]}"
+        )
+        log_info "正在执行 GPG AES-256 对称加密（请在提示处设置强口令）..."
+        (
+            umask 077
+            gpg --symmetric --cipher-algo AES256 --batch --yes -o "$out_path" "$tmp_tar"
+        )
+        rm -f "$tmp_tar"
+        tmp_tar=""
+    else
+        log_info "正在生成一致快照归档..."
+        (
+            umask 077
+            tar -C / --numeric-owner "${tar_excludes[@]}" -czpf "$out_path" "${include_items[@]}"
+        )
+    fi
+
+    chmod 0600 "$out_path"
+    chown root:root "$out_path"
+
+    if [[ "$resume_needed" == "true" ]]; then
+        _srv_resume_stopped_containers
+        resume_needed="false"
+    fi
+
+    local arc_bytes arc_sha stacks_summary="无"
+    arc_bytes="$(du -h "$out_path" 2>/dev/null | awk '{print $1}' || echo "未知")"
+    arc_sha="$(sha256sum "$out_path" 2>/dev/null | awk '{print $1}' || echo "未知")"
+    if [[ -d "${SRV_ROOT}/stacks" ]]; then
+        stacks_summary="$(find "${SRV_ROOT}/stacks" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null | xargs || echo "无")"
+    fi
+
+    echo ""
+    log_ok "/srv 跨机备份归档生成完成（已自动脱敏，日志未打印任何密钥/域名/IP 明文）！"
+    printf '  %-18s : %s (权限 0600)\n' "归档文件路径" "$out_path"
+    printf '  %-18s : %s\n' "归档体积" "$arc_bytes"
+    printf '  %-18s : %s\n' "SHA-256 校验值" "$arc_sha"
+    printf '  %-18s : %s\n' "包含业务栈" "$stacks_summary"
+    printf '  %-18s : %s\n' "CPA 归档库状态" "$( [[ "$exclude_archive" == "true" ]] && echo "已排除 (减小体积)" || echo "已完整包含" )"
+    printf '  %-18s : %s\n' "加密方式" "$( [[ "$use_encrypt" == "true" ]] && echo "GPG AES-256 对称加密" || echo "未加密 tar.gz (请务必通过 scp/rsync 加密隧道传输并在传完后清理)" )"
+    echo ""
+    log_info "新机恢复示例: sudo vpskit --restore-srv <传输后的归档路径>"
+}
+
+# 跨机无损恢复 /srv 业务数据与配置 (vpskit --restore-srv <archive>)
+srv_restore_archive() {
+    require_root
+    detect_os
+    log_step "/srv 业务栈跨机恢复与新机环境适配"
+
+    local arc_path="${1:-${CLI_RESTORE_SRV_PATH:-}}"
+    if [[ -z "$arc_path" ]]; then
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+            prompt_input "请输入要恢复的备份归档路径 (.tar.gz 或 .tar.gz.gpg)" "" arc_path
+        fi
+    fi
+    [[ -z "$arc_path" ]] && die "请指定备份归档路径: sudo vpskit --restore-srv <归档路径>"
+    [[ ! -f "$arc_path" ]] && die "找不到备份归档文件: ${arc_path}"
+
+    local plain_tar="$arc_path"
+    local tmp_plain=""
+    _cleanup_restore_srv() {
+        [[ -n "$tmp_plain" && -f "$tmp_plain" ]] && rm -f "$tmp_plain"
+    }
+    trap '_cleanup_restore_srv' RETURN
+
+    if [[ "$arc_path" == *.gpg ]]; then
+        command -v gpg >/dev/null 2>&1 || die "归档已加密但系统缺少 gpg，请先安装 gnupg。"
+        tmp_plain="$(mktemp /tmp/.vpskit-restore.XXXXXXXX.tar.gz)"
+        chmod 0600 "$tmp_plain"
+        log_info "检测到 GPG 加密归档，请输入解密口令..."
+        gpg --decrypt -o "$tmp_plain" "$arc_path"
+        plain_tar="$tmp_plain"
+    fi
+
+    # 1. 安全校验归档内容，禁止绝对路径、父目录穿越与非 srv/ 越权路径
+    log_info "正在校验归档目录结构与路径安全性..."
+    local bad_entry
+    bad_entry="$(tar -tzf "$plain_tar" | awk '
+        $0 ~ "^/" || $0 ~ "(^|/)\\.\\.(/|$)" || ($0 != "srv" && $0 != "srv/" && $0 !~ "^srv/" && $0 !~ "^\\./srv(/|$)") {
+            print $0; exit
+        }
+    ')"
+    if [[ -n "$bad_entry" ]]; then
+        die "归档存在越权或不安全路径条目 (${bad_entry})，已拒绝恢复！"
+    fi
+
+    if [[ -f "${SRV_ROOT}/ops/ports.env" || -d "${SRV_ROOT}/data" ]]; then
+        log_warn "检测到本机已存在 /srv 数据或 ports.env，继续恢复将覆盖同路径文件。"
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+            if ! prompt_confirm "确认继续将归档恢复覆盖到 /srv 吗？" "n"; then
+                log_info "已取消恢复操作。"
+                return 0
+            fi
+        fi
+    fi
+
+    # 1.5 同机原地恢复防呆：若本机当前已启用 08-edge，必须先受控卸表再覆盖 /srv
+    local host_edge_active="false"
+    if edge_managed || (command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1); then
+        host_edge_active="true"
+    fi
+    if [[ "$host_edge_active" == "true" ]]; then
+        log_warn "检测到本机当前已激活 08-edge 防护 (inet vpskit_edge 在线)。"
+        log_warn "原地覆盖 /srv 会清理运行态标记，恢复前须先受控回滚并卸载自有内核表。"
+        if [[ "${NON_INTERACTIVE:-false}" != "true" ]] && prompt_confirm "是否立即执行受控回滚卸表 (--edge-rollback && --edge-rollback --finish) 后继续恢复？" "n"; then
+            if edge_cli --edge-rollback && edge_cli --edge-rollback --finish; then
+                log_ok "已完成 08-edge 受控回滚与卸表，继续执行 /srv 恢复..."
+            else
+                die "受控卸表未完成（可能仍有未交接的活动封禁）。请先按提示处理完回滚卸表后再执行 --restore-srv。"
+            fi
+        else
+            die "请先执行 'sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish' 卸表后再运行 --restore-srv。"
+        fi
+    fi
+
+    # 2. 若当前已有运行中容器先停止，确保写盘一致
+    _srv_stop_running_containers
+    if [[ "${#_SRV_STOPPED_CONTAINERS[@]}" -gt 0 ]]; then
+        log_info "已停止本机原有容器，恢复完成后请按提示重新核验再启动。"
+        _SRV_STOPPED_CONTAINERS=()
+    fi
+
+    # 3. 先确保 20010~20060 系统隔离用户就位，再用 --numeric-owner 原样还原权限
+    _ensure_service_uid 20010 svc_npmplus
+    _ensure_service_uid 20030 svc_cpa
+    _ensure_service_uid 20040 svc_komari
+    _ensure_service_uid 20050 svc_vaultwarden
+    _ensure_service_uid 20060 svc_filebrowser
+
+    log_info "正在保留数值 UID/GID 解压恢复 /srv 数据与编排栈..."
+    tar -C / --numeric-owner --preserve-permissions -xzpf "$plain_tar"
+    if [[ -n "$tmp_plain" && -f "$tmp_plain" ]]; then
+        rm -f "$tmp_plain"
+        tmp_plain=""
+    fi
+
+    # 4. 清理可能误带入的旧机状态标记并锁定全部权限
+    rm -rf "${SRV_ROOT}/ops/edge-runtime/state" "${SRV_ROOT}/ops/edge-runtime/nft"
+    _srv_enforce_permissions
+
+    # 5. 读取恢复出的 ports.env 并同步 Docker 网桥、Tailscale 与 UFW 放行规则
+    [[ ! -f "${SRV_ROOT}/ops/ports.env" ]] && die "恢复完成但缺失 /srv/ops/ports.env，归档不完整。"
+    _init_or_load_srv_ports
+    _ensure_docker_net_core
+    _setup_tailscale_ufw_and_fail2ban
+
+    # 6. 探测新机公网 IPv4 并自动更新 07-derper 的 DERP_HOST
+    detect_network
+    if [[ -n "${PUBLIC_IPV4:-}" && -f "${SRV_ROOT}/stacks/07-derper/.env" ]]; then
+        _srv_upsert_env_file_kv "${SRV_ROOT}/stacks/07-derper/.env" "DERP_HOST" "$PUBLIC_IPV4"
+        log_ok "已将 07-derper/.env 中的 DERP_HOST 更新为本机当前公网 IPv4。"
+    fi
+
+    # 7. 若归档带入了旧机 edge.json，备份为迁移参考并重新渲染基础 edge-runtime
+    if [[ -f "${SRV_ROOT}/ops/edge.json" ]]; then
+        mv -f "${SRV_ROOT}/ops/edge.json" "${SRV_ROOT}/ops/edge.json.migrated-backup"
+        chmod 0600 "${SRV_ROOT}/ops/edge.json.migrated-backup"
+        chown root:root "${SRV_ROOT}/ops/edge.json.migrated-backup"
+        log_info "已将旧机 edge.json 保存为 /srv/ops/edge.json.migrated-backup（保留站点/保护段/探针偏好，稍后将自动按本机网卡与 IP 重建）。"
+    fi
+    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" >/dev/null
+
+    # 8. 重新生成适配本机的 /srv/README.md (0600)
+    _generate_srv_runbook
+
+    echo ""
+    log_ok "/srv 数据、密钥与编排栈已恢复至本机！（所有敏感凭据已保持 0600 锁定，未输出到日志）"
+    echo "  --------------------------------------------------------------------"
+    printf '  %b下一步迁移收尾（按顺序执行）：%b\n' "$C_CYAN" "$C_RESET"
+    echo "    1) 登录 Tailscale 私网:           sudo tailscale up"
+    echo "    2) 更新域名 DNS (A/AAAA) 指向本机新公网 IP，并在 Tailscale ACL 更新 derpMap IP"
+    echo "    3) 一键按新机网卡/IP 重建边缘防护: sudo vpskit --edge-init-from-srv"
+    echo "    4) 若需更新 CPA 原生 .so 插件:     sudo vpskit --cpa-plugins"
+    echo "    5) 按需拉起各容器栈 (例如 01-npmplus / 02-s-ui / 03-cpa --profile archive)"
+    echo "  --------------------------------------------------------------------"
+}
