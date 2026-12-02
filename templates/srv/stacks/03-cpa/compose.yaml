@@ -31,7 +31,11 @@ services:
       - /srv/data/cpa/plugins:/CLIProxyAPI/plugins:ro
       - /srv/data/cpa/plugins:/CLIProxyAPI/work/plugins:ro
       - /srv/data/cpa/bin:/CLIProxyAPI/work/bin:ro
+      # 双路径同源挂载日志目录：
+      #   - /CLIProxyAPI/logs      供 main.log、Web UI「日志查看 / 错误请求日志」列表及内置容量清理使用
+      #   - /CLIProxyAPI/work/logs 供 FileRequestLogger（以 -config 目录解析相对路径 logs）写入 error-*.log 使用
       - /srv/logs/cpa:/CLIProxyAPI/logs
+      - /srv/logs/cpa:/CLIProxyAPI/work/logs
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8317"]
       interval: 30s
