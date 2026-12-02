@@ -429,10 +429,12 @@ plugins:
       state_path: "/CLIProxyAPI/plugin-data/secret-manager/state.json"
 
     # [2] 全渠道 (Claude/Codex/Antigravity) 配额预留底线调度器（支持设 10%+ 硬预留提前切号、空闲号分摊与缓存粘性）
+    # management_url 锁定容器内回环地址，防止插件回踩公网反代域名触发 admin-cpa-guard 444 拦截
     team-routing:
       enabled: true
       priority: 80
       state_dir: "/CLIProxyAPI/plugin-data/team-routing"
+      management_url: "http://127.0.0.1:8317"
 
     # [3] Codex 多号切路由安全保护（route_affinity 设为 false 不抢调度，切号时自动 strip 清理跨号加密状态防 400）
     codex-switch-guard:
