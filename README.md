@@ -29,7 +29,7 @@
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
-   - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 7 款官方插件（`cpa-secret-manager` / `team-routing` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
+   - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 7 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
 
 ---
@@ -171,7 +171,7 @@ sudo vpskit --audit
    - **启动与归档开关**：因默认开启了 `cpa-session-archive`（已收敛缓冲为 `32/4MB` 降低内存峰值），启动 `03-cpa` 请用 `cd /srv/stacks/03-cpa && sudo docker compose --profile archive up -d`（同时拉起 `cpa`、`cpa-keeper` 与私网隔离的 `cpa-session-collector`，并受每日 `15GiB` 红线 GC 守护）；后续如需停用归档，将 `/srv/data/cpa/config.yaml` 中 `cpa-session-archive.enabled` 改为 `false` 并执行 `sudo docker compose --profile archive stop cpa-session-collector && sudo docker restart cpa`。
    - **日常运维与插件配合**：
      - **API Key Manager (`cpa-secret-manager`) & Keeper**：侧栏点 `API Key Manager` 创建官方原生 `sk-...` 密钥，按用途/熟人设中文备注、过期时间、Token/金额预算及**单 Key 模型白名单**——**`Keeper` 100% 识别每把 Key**（使用 `/srv/ops/ports.env` 中的 `KEEPER_LOGIN_PASSWORD` 登录 `/keeper/` 查看账单与生成单 Key 分享页）。
-     - **Team Routing（10% 预留防干崩）与多号保护**：侧栏点 `Team Routing`（顶部切简体中文），在【策略】设置 **10%~20% 剩余额度硬预留**（账号打到预留线即提前切号，绝不干枯竭）并可按 Key 指定渠道/模型；`codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
+     - **Codex Fleet Manager（10% 保护防干崩）与多号保护**：侧栏点 `Codex Fleet Manager`，【Settings】5h/周保护阈值默认 10%，并在每个账号【Edit】勾选 **Protection mode**（到线即跳过该号；基于最近一次额度读数，非绝对硬底线；不拦截 Fast）；`codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
 
 ### 6. 配置快照查看与一键回滚
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：
