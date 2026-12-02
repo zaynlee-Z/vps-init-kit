@@ -363,6 +363,7 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
     install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
     install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/logs/cpa"
+    install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/logs"
     rm -f "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json"
     local write_cpa_cfg="false"
     if [[ ! -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
@@ -391,13 +392,15 @@ remote-management:
 api-keys:
   - "${CPA_API_KEY}"
 
-# 安全基线与统计开关
+# 安全基线与排障日志（开启主日志落盘 + 自动留存最近 20 份 4xx/5xx 完整错误请求快照，50MB 硬上限防爆盘；
+# request-log 保持 false 防正常 200 对话全量刷盘，同时确保 Web UI「错误请求日志」标签页正常展示 429/400/500 详情）
 ws-auth: true
 usage-statistics-enabled: true
 debug: false
-logging-to-file: false
-logs-max-total-size-mb: 30
-error-logs-max-files: 5
+logging-to-file: true
+logs-max-total-size-mb: 50
+error-logs-max-files: 20
+request-log: false
 pprof:
   enable: false
 
