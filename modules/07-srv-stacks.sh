@@ -353,7 +353,7 @@ _setup_srv_directories_and_permissions() {
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/static"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/secret-manager"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/team-routing"
+    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-fleet-manager"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-switch-guard"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/lamplighter"
     install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper"
@@ -404,14 +404,14 @@ request-log: false
 pprof:
   enable: false
 
-# 原生多号容灾自愈与长思考流式保活（关闭原生 session-affinity 交由 team-routing 统一接管配额预留与缓存粘性）
+# 原生多号容灾自愈与长思考流式保活（Codex 调度交由 codex-fleet-manager；其无可用号时回落原生 fill-first）
 request-retry: 3
 max-retry-interval: 30
 quota-exceeded:
   switch-project: true
   switch-preview-model: true
 routing:
-  strategy: "round-robin"
+  strategy: "fill-first"
   session-affinity: false
 streaming:
   keepalive-seconds: 15
@@ -431,13 +431,11 @@ plugins:
       priority: 100
       state_path: "/CLIProxyAPI/plugin-data/secret-manager/state.json"
 
-    # [2] 全渠道 (Claude/Codex/Antigravity) 配额预留底线调度器（支持设 10%+ 硬预留提前切号、空闲号分摊与缓存粘性）
-    # management_url 锁定容器内回环地址，防止插件回踩公网反代域名触发 admin-cpa-guard 444 拦截
-    team-routing:
+    # [2] Codex 多号集群调度器（按额度压力/重置时间排序、每号 Protection 保护预留 10%、账号健康监控；
+    #     不拦截 Fast/priority 请求，仅管 Codex；状态目录由 compose 环境变量 CODEX_FLEET_MANAGER_STATE_DIR 指向可写 plugin-data）
+    codex-fleet-manager:
       enabled: true
       priority: 80
-      state_dir: "/CLIProxyAPI/plugin-data/team-routing"
-      management_url: "http://127.0.0.1:8317"
 
     # [3] Codex 多号切路由安全保护（route_affinity 设为 false 不抢调度，切号时自动 strip 清理跨号加密状态防 400）
     codex-switch-guard:
@@ -459,7 +457,7 @@ plugins:
       refresh_interval_seconds: 1500
       early_refresh_seconds: 900
 
-    # [5] 多渠道 5h 窗口重置自动点火与 Bark/Telegram/Webhook 额度告警（轮询放宽至 900s 避免与 team-routing 重复刷接口）
+    # [5] 多渠道 5h 窗口重置自动点火与 Bark/Telegram/Webhook 额度告警（轮询放宽至 900s 避免与 codex-fleet-manager 重复刷接口）
     lamplighter:
       enabled: true
       priority: 15
@@ -922,7 +920,7 @@ _generate_srv_runbook() {
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **按用途/熟人分 Key（Keeper 100% 识别）**：点侧栏 \`API Key Manager\`（\`cpa-secret-manager\`），直接创建官方同构 \`sk-...\` 密钥，为每把 Key 设置中文备注、过期时间、Token/金额预算上限与**独立模型白名单**（客户端填 \`https://api.${SRV_DOMAIN}/v1\`）。
-   - **10% 预留调度、保护与告警协同**：点侧栏 \`Team Routing\`（顶部切简体中文），在【策略】里开启保护并把 5h/7d **剩余额度预留设为 10%~20%**（若 Claude 账号未返回计费关闭标记，在高级里关掉“要求停用提供商点数计费”即可）；\`codex-switch-guard\`（\`strip\`）自动清理 Codex 跨号加密状态；\`antigravity-proactive-refresh\` 提前续期防 \`401\`；\`Lamplighter\` 设置页可配 Bark/Telegram 告警与 5h 点火。
+   - **10% 预留调度、保护与告警协同**：点侧栏 \`Codex Fleet Manager\`，在【Settings】确认 5h/周保护阈值（默认 10%），再到每个 Codex 账号【Edit】里**勾选 Protection mode**（不勾不生效）；Fast/priority 请求不会被拦截；\`codex-switch-guard\`（\`strip\`）自动清理 Codex 跨号加密状态；\`antigravity-proactive-refresh\` 提前续期防 \`401\`；\`Lamplighter\` 设置页可配 Bark/Telegram 告警与 5h 点火。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
@@ -1184,7 +1182,7 @@ srv_cpa_sync_plugins() {
 
     local official_plugins=(
         "cpa-secret-manager|ygq-future/cpa-secret-manager"
-        "team-routing|Yousha-dev/team-routing"
+        "codex-fleet-manager|doer-ee/cpa-plugin-codex-fleet-manager"
         "codex-switch-guard|Rat0323/cpa-plugin-codex-switch-guard"
         "antigravity-proactive-refresh|Senn-s-Team/cpa-antigravity-proactive-refresh"
         "lamplighter|PosvdM/cpa-plugin-lamplighter"
@@ -1288,7 +1286,7 @@ srv_cpa_sync_plugins() {
 
     # 2. 清理已精简淘汰的旧插件动态库，确保只读插件目录干净零冗余
     local legacy_pid
-    for legacy_pid in cpa-manager-plus privacyfilter quota-auto-balance quota-pacer cpa-key-policy cpa-reductant client-guard live-routes cpa-prometheus; do
+    for legacy_pid in cpa-manager-plus privacyfilter quota-auto-balance quota-pacer cpa-key-policy cpa-reductant client-guard live-routes cpa-prometheus team-routing; do
         if compgen -G "${target_so_dir}/${legacy_pid}*.so" >/dev/null 2>&1 || \
            compgen -G "${plugin_root}/${legacy_pid}*.so" >/dev/null 2>&1; then
             rm -f "${target_so_dir}/${legacy_pid}"*.so "${plugin_root}/${legacy_pid}"*.so

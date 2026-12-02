@@ -23,6 +23,8 @@ services:
       - HOME=/CLIProxyAPI/auths
       - MANAGEMENT_STATIC_PATH=/CLIProxyAPI/work/static
       - MANAGEMENT_PASSWORD=${CPA_MGMT_SECRET:?必须设置强随机 CPA_MGMT_SECRET}
+      # codex-fleet-manager 默认把状态写到只读的 /CLIProxyAPI/plugins/data，必须改指向可写 plugin-data
+      - CODEX_FLEET_MANAGER_STATE_DIR=/CLIProxyAPI/plugin-data/codex-fleet-manager
     volumes:
       - /srv/data/cpa:/CLIProxyAPI/work
       - /srv/data/cpa/auths:/CLIProxyAPI/auths
