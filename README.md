@@ -29,7 +29,7 @@
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
-   - **`03-cpa` 只读插件防篡改与跨节点监控边界**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将全套 11 款官方插件（`client-guard` / `cpa-reductant` / `cpa-key-policy` / `codex-switch-guard` / `quota-pacer` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `live-routes` / `cpa-session-archive` 及预装休眠的 `cpa-prometheus`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`），并预埋 N100 Prometheus 跨节点只读 Token 代填通道与 `15GiB` 归档容量红线守护。
+   - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 7 款官方插件（`cpa-secret-manager` / `team-routing` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
 7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
    - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_ssh`（SSH 爆破）三组独立 TTL 动态封禁集，Web 封禁绝不连坐 SSH。
@@ -209,15 +209,14 @@ sudo vpskit --npm-reset-pw
 
 1. **NPMplus 站点与鉴权避坑（关键）**：
    - **切勿启用 NPMplus Access List (HTTP Basic Auth)**：两个站点的 `Access List` 均须保持 `Publicly Accessible`。开启 Basic Auth 会占用 `Authorization` 请求头，导致 CPA 管理后台 JS 无限弹 `401` 密码框、AI 客户端 Bearer/API-Key 鉴权全部失效！真实白名单与鉴权由 `[Advanced]` 代码块强制接管。
-   - **管理端 `ops-cpa.<主域名>` -> `http://cpa:8317`**：勾选 `WebSockets Support`、开启 `Disable Response Buffering`、绑定泛域名 SSL 证书，在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/admin-cpa-guard.conf`（仅 Tailscale 与本机 `s-ui` 唯一管理员账号可达，陌生人静默 `444`；内置同源 `/keeper/` 转发至 `cpa-keeper` 供 `keeper` 侧边栏内嵌，及 `/prom-metrics` 供家里 N100 只读 Token 置换采集）。
-   - **推理口 `api.<主域名>` -> `http://cpa:8317`**：**必开 `Disable Response Buffering`**（防 SSE 流式卡顿），**切勿勾选 `Block Common Exploits`**（防止熟人代码 Prompt 中的 SQL/Shell 触发误杀 `403`），在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/cpa-v1-guard.conf`（仅放行带合法凭证头的 `/v1/*` 与 `/v1beta/*`）。
-2. **后台绑号、11 插件协同与子密钥分发**：
+   - **管理端 `ops-cpa.<主域名>` -> `http://cpa:8317`**：勾选 `WebSockets Support`、开启 `Disable Response Buffering`、绑定泛域名 SSL 证书，在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/admin-cpa-guard.conf`（仅 Tailscale 与本机 `s-ui` 唯一管理员账号可达，陌生人静默 `444`；内置同源 `/keeper/` 转发至 `cpa-keeper` 供 `keeper` 侧边栏内嵌）。
+   - **推理口 `api.<主域名>` -> `http://cpa:8317`**：**同时开启 `Disable Crowdsec Appsec`、`Disable Request Buffering`、`Disable Response Buffering`**（防大上下文 `500` 与 SSE 流式卡顿），**切勿勾选 `Block Common Exploits`**（防止熟人代码 Prompt 中的 SQL/Shell 触发误杀 `403`），在 `[Advanced]` 完整粘贴 `/srv/ops/nginx-snippets/cpa-v1-guard.conf`（仅放行带合法凭证头的 `/v1/*` 与 `/v1beta/*`）。
+2. **后台绑号、7 插件精简协同与多用途 Key 分发**：
    - 使用 `/srv/ops/ports.env` 中的 `CPA_MGMT_SECRET` 登录 `https://ops-cpa.<主域名>/management.html`，在 `OAuth Providers` 中通过粘贴回调 URL 添加 Antigravity / Claude / Codex 账号。
-   - **启动与归档开关**：因默认开启了 `cpa-session-archive`，启动 `03-cpa` 请用 `cd /srv/stacks/03-cpa && sudo docker compose --profile archive up -d`（同时拉起 `cpa`、`cpa-keeper` 与私网隔离的 `cpa-session-collector`，并受每日 `15GiB` 红线 GC 守护）；后续如需停用归档，将 `/srv/data/cpa/config.yaml` 中 `cpa-session-archive.enabled` 改为 `false` 并执行 `sudo docker compose --profile archive stop cpa-session-collector && sudo docker restart cpa`。
+   - **启动与归档开关**：因默认开启了 `cpa-session-archive`（已收敛缓冲为 `32/4MB` 降低内存峰值），启动 `03-cpa` 请用 `cd /srv/stacks/03-cpa && sudo docker compose --profile archive up -d`（同时拉起 `cpa`、`cpa-keeper` 与私网隔离的 `cpa-session-collector`，并受每日 `15GiB` 红线 GC 守护）；后续如需停用归档，将 `/srv/data/cpa/config.yaml` 中 `cpa-session-archive.enabled` 改为 `false` 并执行 `sudo docker compose --profile archive stop cpa-session-collector && sudo docker restart cpa`。
    - **日常运维与插件配合**：
-     - **Keeper 用量面板**：侧栏点 `Keeper`（同源挂载于 `/keeper/`），使用 `/srv/ops/ports.env` 中的 `KEEPER_LOGIN_PASSWORD` 登录查看持久用量、配额与导出备份。
-     - **CPA Key Policy / Client Guard**：在 `CPA Key Policy` 为熟人签发独立 `cpa_...` 子密钥（限定 RPM、日/周预算与模型）；`Client Guard` 默认 `log-only` 观察记录各客户端，确认后再按需切 `enforce`。
-     - **可逆脱敏与多号保护**：`cpa-reductant`（已自动预生成 32 字节 `0600` `hmac.key`）在出站脱敏并在 JSON/SSE 回程还原；`codex-switch-guard` 采用 `strip` 策略保护多号切路由；`quota-pacer`（`auto_apply: true`）每 15m 自动均衡权重；`antigravity-proactive-refresh` 主动提前续期防 `401`；`lamplighter` 可在设置页配置 Bark/Telegram 告警与 5h 点火。
+     - **API Key Manager (`cpa-secret-manager`) & Keeper**：侧栏点 `API Key Manager` 创建官方原生 `sk-...` 密钥，按用途/熟人设中文备注、过期时间、Token/金额预算及**单 Key 模型白名单**——**`Keeper` 100% 识别每把 Key**（使用 `/srv/ops/ports.env` 中的 `KEEPER_LOGIN_PASSWORD` 登录 `/keeper/` 查看账单与生成单 Key 分享页）。
+     - **Team Routing（10% 预留防干崩）与多号保护**：侧栏点 `Team Routing`（顶部切简体中文），在【策略】设置 **10%~20% 剩余额度硬预留**（账号打到预留线即提前切号，绝不干枯竭）并可按 Key 指定渠道/模型；`codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
 
 ### 6. 配置快照查看与一键回滚
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：
