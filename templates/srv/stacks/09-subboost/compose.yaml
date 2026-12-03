@@ -1,0 +1,108 @@
+services:
+  subboost-db:
+    image: docker.io/library/postgres:16-alpine
+    container_name: subboost-db
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - POSTGRES_DB=${POSTGRES_DB:-subboost}
+      - POSTGRES_USER=${POSTGRES_USER:-subboost}
+      - POSTGRES_PASSWORD=${SUBBOOST_DB_PASSWORD:?必须设置 SUBBOOST_DB_PASSWORD}
+    volumes:
+      - /srv/data/subboost/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # 安全边界：数据库严格隔离在栈内无外网私有网桥 net_subboost_internal，不进 net_core，零端口暴露
+    networks:
+      - net_subboost
+    logging: &subboost_logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  subboost:
+    image: ${SUBBOOST_IMAGE:-ghcr.io/subboost/subboost:latest}
+    container_name: subboost
+    hostname: subboost
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 768m
+    depends_on:
+      subboost-db:
+        condition: service_healthy
+    ports:
+      # A级：仅绑定宿主机回环调试；公网通过 NPMplus 反代 http://subboost:3000 配合 subboost-guard.conf 暴露
+      - "127.0.0.1:${SUBBOOST_LOCAL_PORT:?必须设置 SUBBOOST_LOCAL_PORT}:3000/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-subboost}:${SUBBOOST_DB_PASSWORD}@subboost-db:5432/${POSTGRES_DB:-subboost}?schema=public
+      - ENCRYPTION_KEY=${SUBBOOST_ENCRYPTION_KEY:?必须设置 SUBBOOST_ENCRYPTION_KEY}
+      - JWT_SECRET=${SUBBOOST_JWT_SECRET:?必须设置 SUBBOOST_JWT_SECRET}
+      - CRON_SECRET=${SUBBOOST_CRON_SECRET:?必须设置 SUBBOOST_CRON_SECRET}
+      - LOCAL_SETUP_TOKEN=${SUBBOOST_SETUP_TOKEN:-}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-true}
+      - APP_URL=${APP_URL:-https://boost.example.com}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const s=require('net').connect(3000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks:
+      - net_core
+      - net_subboost
+    logging: *subboost_logging
+
+  subboost-cron:
+    image: docker.io/curlimages/curl:8.11.1
+    container_name: subboost-cron
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    pids_limit: 64
+    mem_limit: 128m
+    depends_on:
+      subboost:
+        condition: service_healthy
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - CRON_SECRET=${SUBBOOST_CRON_SECRET:?必须设置 SUBBOOST_CRON_SECRET}
+    command:
+      [
+        "sh",
+        "-c",
+        "i=0; while true; do failed=0; if [ $$i -le 0 ]; then echo \"[local-cron] $(date -Iseconds) POST /api/cron/update-rule-index\"; curl -fsS -X POST -H \"Authorization: Bearer $${CRON_SECRET}\" http://subboost:3000/api/cron/update-rule-index || failed=1; i=10; fi; echo \"[local-cron] $(date -Iseconds) POST /api/cron/update-subscriptions\"; curl -fsS -X POST -H \"Authorization: Bearer $${CRON_SECRET}\" http://subboost:3000/api/cron/update-subscriptions || failed=1; i=$$((i - 1)); if [ $$failed -ne 0 ]; then echo \"[local-cron] one or more endpoints failed; restarting after delay\" >&2; sleep 30; exit 1; fi; sleep 360; done",
+      ]
+    # 安全边界：定时刷新器仅需在私有网桥内调用 subboost:3000，无公网与 net_core 权限
+    networks:
+      - net_subboost
+    logging: *subboost_logging
+
+networks:
+  net_core:
+    external: true
+  net_subboost:
+    driver: bridge
+    name: net_subboost_internal
+    internal: true

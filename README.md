@@ -31,6 +31,7 @@
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
    - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 7 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
+   - **`09-subboost` 可视化订阅转换与私有模板库**：集成 [`SubBoost/subboost`](https://github.com/SubBoost/subboost) 官方镜像栈，将 PostgreSQL 数据库与定时刷新器锁死在无外网私有网桥 `net_subboost_internal`；对外通过 NPMplus + `subboost-guard.conf` 承载，兼顾**游客纯前端无状态转换**与**管理员加密多套模板库 + 托管订阅自动刷新**。
 
 ---
 
@@ -57,7 +58,7 @@ vps-init-kit/
     ├── 07-srv-stacks.sh      # /srv 企业级容器编排目录树、随机高位端口与独立 Stack 生成器
     └── 99-status.sh          # 全景体检与安全状态看板
 └── templates/
-    └── srv/                  # 独立容器编排模板 (Dockge/NPMplus/s-ui/CPA/Komari/Vaultwarden/FileBrowser/DERPer/WARP) + Fail2ban/Nginx/s-ui 防护与分流片段
+    └── srv/                  # 独立容器编排模板 (Dockge/NPMplus/s-ui/CPA/Komari/Vaultwarden/FileBrowser/DERPer/WARP/SubBoost) + Fail2ban/Nginx/s-ui 防护与分流片段
 ```
 
 ---

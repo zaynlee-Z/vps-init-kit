@@ -187,6 +187,29 @@ EOF
             fi
         fi
 
+        # 兼容平滑升级：增量补齐 09-subboost 本地回环端口与全套加密/初始化密钥
+        if [[ -z "${SUBBOOST_LOCAL_PORT:-}" || -z "${SUBBOOST_DB_PASSWORD:-}" || -z "${SUBBOOST_ENCRYPTION_KEY:-}" || -z "${SUBBOOST_JWT_SECRET:-}" || -z "${SUBBOOST_CRON_SECRET:-}" || -z "${SUBBOOST_SETUP_TOKEN:-}" ]]; then
+            detect_ssh_state
+            _USED_PORTS_SESSION=(
+                "${CURRENT_SSH_PORT:-22}"
+                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
+                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
+                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_KEEPER_PORT:-0}"
+                "${CPA_OAUTH_LOCAL_PORT:-0}" "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}"
+                "${FB_PORT:-0}" "${DERP_PORT:-0}" "${DERP_STUN_PORT:-0}" "${WARP_LOCAL_PORT:-0}"
+            )
+            if [[ -z "${SUBBOOST_LOCAL_PORT:-}" ]]; then
+                SUBBOOST_LOCAL_PORT="$(_pick_unused_high_port)"
+                _upsert_ports_env_var "SUBBOOST_LOCAL_PORT" "$SUBBOOST_LOCAL_PORT"
+            fi
+            [[ -z "${SUBBOOST_DB_PASSWORD:-}" ]]    && { SUBBOOST_DB_PASSWORD="$(_gen_secret_hex 24)";    _upsert_ports_env_var "SUBBOOST_DB_PASSWORD" "$SUBBOOST_DB_PASSWORD"; }
+            [[ -z "${SUBBOOST_ENCRYPTION_KEY:-}" ]] && { SUBBOOST_ENCRYPTION_KEY="$(_gen_secret_hex 32)"; _upsert_ports_env_var "SUBBOOST_ENCRYPTION_KEY" "$SUBBOOST_ENCRYPTION_KEY"; }
+            [[ -z "${SUBBOOST_JWT_SECRET:-}" ]]     && { SUBBOOST_JWT_SECRET="$(_gen_secret_hex 32)";     _upsert_ports_env_var "SUBBOOST_JWT_SECRET" "$SUBBOOST_JWT_SECRET"; }
+            [[ -z "${SUBBOOST_CRON_SECRET:-}" ]]    && { SUBBOOST_CRON_SECRET="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_CRON_SECRET" "$SUBBOOST_CRON_SECRET"; }
+            [[ -z "${SUBBOOST_SETUP_TOKEN:-}" ]]    && { SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_SETUP_TOKEN" "$SUBBOOST_SETUP_TOKEN"; }
+            log_ok "已为已有档案增量补充 09-subboost 本地回环端口 (127.0.0.1:${SUBBOOST_LOCAL_PORT}) 与全套高强度密钥"
+        fi
+
         # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀 / N100 TS IP 的持久化与 CLI 覆盖
         [[ -n "${CLI_SRV_DOMAIN:-}" ]] && SRV_DOMAIN="$CLI_SRV_DOMAIN"
         [[ -n "${CLI_SUI_ADMIN:-}" ]] && SUI_ADMIN_USER="$CLI_SUI_ADMIN"
@@ -227,6 +250,7 @@ EOF
     DERP_PORT="$(_pick_unused_high_port)"
     DERP_STUN_PORT="$(_pick_unused_high_port)"
     WARP_LOCAL_PORT="$(_pick_unused_high_port)"
+    SUBBOOST_LOCAL_PORT="$(_pick_unused_high_port)"
 
     NPM_NET_IP="${NET_CORE_PREFIX:-172.22.0}.10"
     SUI_NET_IP="${NET_CORE_PREFIX:-172.22.0}.20"
@@ -252,6 +276,11 @@ EOF
     KEEPER_LOGIN_PASSWORD="$(_gen_secret_hex 16)"
     PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
     VW_ADMIN_TOKEN="$(_gen_secret_hex 24)"
+    SUBBOOST_DB_PASSWORD="$(_gen_secret_hex 24)"
+    SUBBOOST_ENCRYPTION_KEY="$(_gen_secret_hex 32)"
+    SUBBOOST_JWT_SECRET="$(_gen_secret_hex 32)"
+    SUBBOOST_CRON_SECRET="$(_gen_secret_hex 32)"
+    SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)"
 
     (
         umask 077
@@ -282,6 +311,7 @@ CPA_OAUTH_LOCAL_PORT=${CPA_OAUTH_LOCAL_PORT}
 KOMARI_LOCAL_PORT=${KOMARI_LOCAL_PORT}
 VW_LOCAL_PORT=${VW_LOCAL_PORT}
 WARP_LOCAL_PORT=${WARP_LOCAL_PORT}
+SUBBOOST_LOCAL_PORT=${SUBBOOST_LOCAL_PORT}
 
 # [Docker net_core 固定内网 IP (双救援白名单与 WARP 内网解耦)]
 NPM_NET_IP=${NPM_NET_IP}
@@ -300,6 +330,11 @@ CPA_MGMT_SECRET="${CPA_MGMT_SECRET}"
 KEEPER_LOGIN_PASSWORD="${KEEPER_LOGIN_PASSWORD}"
 PROM_SCRAPE_TOKEN="${PROM_SCRAPE_TOKEN}"
 VW_ADMIN_TOKEN="${VW_ADMIN_TOKEN}"
+SUBBOOST_DB_PASSWORD="${SUBBOOST_DB_PASSWORD}"
+SUBBOOST_ENCRYPTION_KEY="${SUBBOOST_ENCRYPTION_KEY}"
+SUBBOOST_JWT_SECRET="${SUBBOOST_JWT_SECRET}"
+SUBBOOST_CRON_SECRET="${SUBBOOST_CRON_SECRET}"
+SUBBOOST_SETUP_TOKEN="${SUBBOOST_SETUP_TOKEN}"
 EOF
     )
     chmod 0600 "$SRV_PORTS_FILE"
@@ -540,6 +575,10 @@ EOF
     # 08-warp (Cloudflare WARP 独立容器持久化目录)
     install -d -m 0700 -o root -g root "${SRV_ROOT}/data/warp"
 
+    # 09-subboost (PostgreSQL 16 Alpine 默认 UID/GID 70 持久化目录，最高敏感级 0700)
+    install -d -m 0750 -o root -g root "${SRV_ROOT}/data/subboost"
+    install -d -m 0700 -o 70   -g 70   "${SRV_ROOT}/data/subboost/db"
+
     log_ok "/srv 目录树与服务级 UID 权限边界配置完成。"
 }
 
@@ -617,6 +656,7 @@ _render_stack_files() {
         "06-filebrowser"
         "07-derper"
         "08-warp"
+        "09-subboost"
     )
 
     local s dst_dir outdated_stacks=()
@@ -665,6 +705,7 @@ _render_stack_files() {
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-sui-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-sui-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-cpa-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-cpa-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/sui-sub-guard.conf"       "${SRV_ROOT}/ops/nginx-snippets/sui-sub-guard.conf"
+    _render_srv_snippet "${tpl_base}/nginx-snippets/subboost-guard.conf"      "${SRV_ROOT}/ops/nginx-snippets/subboost-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/geoip-region-example.conf" "${SRV_ROOT}/ops/nginx-snippets/geoip-region-example.conf"
     _render_srv_snippet "${tpl_base}/s-ui-snippets/routing-and-warp.json"     "${SRV_ROOT}/ops/s-ui-snippets/routing-and-warp.json"
 
@@ -747,6 +788,25 @@ WARP_NET_IP=${WARP_NET_IP}
 WARP_LICENSE_KEY=
 EOF
 
+    _write_env_once "${SRV_ROOT}/stacks/09-subboost/.env" <<EOF
+TZ=${SRV_TZ}
+SUBBOOST_IMAGE=ghcr.io/subboost/subboost:latest
+SUBBOOST_LOCAL_PORT=${SUBBOOST_LOCAL_PORT}
+POSTGRES_DB=subboost
+POSTGRES_USER=subboost
+SUBBOOST_DB_PASSWORD=${SUBBOOST_DB_PASSWORD}
+SUBBOOST_ENCRYPTION_KEY=${SUBBOOST_ENCRYPTION_KEY}
+SUBBOOST_JWT_SECRET=${SUBBOOST_JWT_SECRET}
+SUBBOOST_CRON_SECRET=${SUBBOOST_CRON_SECRET}
+SUBBOOST_SETUP_TOKEN=${SUBBOOST_SETUP_TOKEN}
+TRUST_PROXY_HEADERS=true
+APP_URL=https://boost.${SRV_DOMAIN}
+EOF
+    if [[ "${SRV_DOMAIN}" != "example.com" ]] && grep -qx 'APP_URL=https://boost\.example\.com' "${SRV_ROOT}/stacks/09-subboost/.env" 2>/dev/null; then
+        sed -i "s|^APP_URL=https://boost\\.example\\.com$|APP_URL=https://boost.${SRV_DOMAIN}|" "${SRV_ROOT}/stacks/09-subboost/.env"
+        chmod 0600 "${SRV_ROOT}/stacks/09-subboost/.env"
+    fi
+
     # 若旧机器已存在未绑定静态 IP 的 compose.yaml 且刚才未选择同步，给出明确提示
     if ! grep -q "ipv4_address:" "${SRV_ROOT}/stacks/01-npmplus/compose.yaml" 2>/dev/null || \
        ! grep -q "ipv4_address:" "${SRV_ROOT}/stacks/02-s-ui/compose.yaml" 2>/dev/null; then
@@ -754,7 +814,7 @@ EOF
         log_warn "可执行: sudo vpskit --init-srv --sync-srv-templates 自动备份旧文件并同步最新模板。"
     fi
 
-    log_ok "9 个独立服务编排文件夹 (/srv/stacks/00~08) 与 0600 .env 已就绪。"
+    log_ok "10 个独立服务编排文件夹 (/srv/stacks/00~09) 与 0600 .env 已就绪。"
 }
 
 _write_env_once() {
@@ -900,6 +960,7 @@ _generate_srv_runbook() {
    - **02-s-ui 订阅服务** (\`http://s-ui:2096\`)：配 \`sui-sub-guard.conf\` 仅放行订阅路径前缀。
    - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\` 仅放行带合法凭证头（Bearer / x-api-key / x-goog-api-key）的 \`/v1/*\` 与 \`/v1beta/*\`。
    - **04-komari / 05-vaultwarden / 06-filebrowser 共享网盘** (\`http://filebrowser:8080\`)：通过 NPMplus 反代普通三级域名（如 \`pan.<你的域名>\`，**不贴**管理白名单），外网可直接访问与使用分享链接。
+   - **09-subboost 订阅转换与私有模板库** (\`http://subboost:3000\`)：配 \`subboost-guard.conf\`（封死内部 \`/api/cron/*\` 并防伪造源 IP 头），支持游客纯前端无状态转换，管理员登录后独享加密模板库与自动刷新托管订阅。
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
    - **08-warp**：固定内网地址 \`${WARP_NET_IP}:1080\`，容器内自带 Cloudflare WARP IPv6/IPv4 双栈出口，专供 \`02-s-ui\` 防送中分流与 \`03-cpa\` 按需调用，绝不接管宿主机路由。
@@ -925,6 +986,7 @@ _generate_srv_runbook() {
    # cd /srv/stacks/05-vaultwarden && docker compose up -d
    # cd /srv/stacks/06-filebrowser && docker compose up -d
    # cd /srv/stacks/07-derper && docker compose up -d
+   # cd /srv/stacks/09-subboost && docker compose up -d
    \`\`\`
 
 ---
@@ -945,6 +1007,7 @@ _generate_srv_runbook() {
    - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | 开 WebSockets | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
    - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`，并同源挂载 \`/keeper/\` 用量面板)
    - \`sub.<你的主域名>\` -> \`http://s-ui:2096\` | Advanced 粘贴 \`sui-sub-guard.conf\` *(⚠️ 务必与 s-ui 订阅路径前缀一致)*
+   - \`boost.<你的主域名>\` -> \`http://subboost:3000\` | Advanced 粘贴 \`subboost-guard.conf\` *(首次初始化请用底部附录的 Setup 链接创建管理员；若拉取本机 \`http://s-ui:2096...\` 内网源请在 SubBoost 设置开启允许本地/内网订阅源)*
    - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`
    - \`pan.<你的主域名>\` -> \`http://filebrowser:8080\` | **不贴**管理白名单（公网正常访问与分享；开 Disable Request Buffering）
 3. **03-cpa 后台登录、Keeper 用量面板、上游绑号与熟人分发子 Key 流程**：
@@ -1007,12 +1070,14 @@ curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.c
 - **s-ui 预放行节点端口**: Reality=\`${SUI_REALITY_PORT}/tcp\` | Hy2=\`${SUI_HY2_PORT}/udp\` | AnyTLS=\`${SUI_ANYTLS_PORT}/tcp\` (net_core: \`${SUI_NET_IP}\`)
 - **07-derper 私有中转** : DERP=\`${DERP_PORT}/tcp\` | STUN=\`${DERP_STUN_PORT}/udp\`
 - **08-warp 内网代理**   : 容器间调用 \`${WARP_NET_IP}:1080\` | 宿主机回环调试 \`127.0.0.1:${WARP_LOCAL_PORT}\`
+- **09-subboost 转换器** : 容器间反代 \`http://subboost:3000\` | 宿主机回环调试 \`127.0.0.1:${SUBBOOST_LOCAL_PORT}\`
 
 ### 3. 本机初始高强度随机密钥
 - **CPA 初始客户端 API Key** : \`${CPA_API_KEY}\` *(日常多用途/熟人分权请在 API Key Manager 面板新建带备注与限额的独立 Key)*
 - **CPA 远程管理 Secret**   : \`${CPA_MGMT_SECRET}\`
 - **Keeper 登录密码**       : \`${KEEPER_LOGIN_PASSWORD}\`
 - **Vaultwarden Admin Token**: \`${VW_ADMIN_TOKEN}\`
+- **SubBoost 首次建号链接** : \`https://boost.${SRV_DOMAIN}/login#setup-token=${SUBBOOST_SETUP_TOKEN}\` *(仅首次创建管理员账号时使用一次)*
 
 ### 4. Tailscale 私有 DERP ACL 配置片段 (\`07-derper\`)
 \`\`\`json
@@ -1060,7 +1125,7 @@ run_module_srv_stacks() {
     printf '%b┌────────────────────────────────────────────────────────────────────┐%b\n' "$C_GREEN" "$C_RESET"
     printf '%b│       /srv 企业级编排脚手架初始化完成（所有容器保持未启动状态）    │%b\n' "$C_GREEN" "$C_RESET"
     printf '%b└────────────────────────────────────────────────────────────────────┘%b\n' "$C_GREEN" "$C_RESET"
-    printf '  %-24s : %s\n' "Stack 编排根目录" "/srv/stacks/ (00-dockge ~ 08-warp)"
+    printf '  %-24s : %s\n' "Stack 编排根目录" "/srv/stacks/ (00-dockge ~ 09-subboost)"
     printf '  %-24s : %s\n' "专属速查与密钥手册" "/srv/README.md (chmod 0600)"
     echo "  --------------------------------------------------------------------"
     printf '  %-24s : %s/tcp (双救援: TS私网 + s-ui管理员域)\n' "00-dockge 面板端口" "$DOCKGE_PORT"
@@ -1071,6 +1136,7 @@ run_module_srv_stacks() {
     printf '  %-24s : 公网经 NPMplus 443 反代共享 | TS直连=%s/tcp\n' "06-filebrowser 共享网盘" "$FB_PORT"
     printf '  %-24s : DERP=%s/tcp | STUN=%s/udp (防白嫖已开)\n' "07-derper 私有中转端口" "$DERP_PORT" "$DERP_STUN_PORT"
     printf '  %-24s : %s:1080 (内网) | 127.0.0.1:%s (调试)\n' "08-warp 独立出口代理" "$WARP_NET_IP" "$WARP_LOCAL_PORT"
+    printf '  %-24s : 公网经 NPMplus 443 反代 | 127.0.0.1:%s (回环)\n' "09-subboost 订阅转换" "$SUBBOOST_LOCAL_PORT"
     echo "  --------------------------------------------------------------------"
     printf '  下一步：1) 运行 %btailscale up%b 登录内网；\n' "$C_CYAN" "$C_RESET"
     printf '          2) 查看 %bcat /srv/README.md%b 获取初始密钥、双救援白名单与 WARP 分流指南；\n' "$C_CYAN" "$C_RESET"

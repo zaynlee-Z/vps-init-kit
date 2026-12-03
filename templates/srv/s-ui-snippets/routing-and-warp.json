@@ -61,6 +61,7 @@
     {
       "domain": [
         "sub.__SRV_DOMAIN__",
+        "boost.__SRV_DOMAIN__",
         "api.__SRV_DOMAIN__",
         "vw.__SRV_DOMAIN__",
         "status.__SRV_DOMAIN__",
@@ -73,6 +74,7 @@
     {
       "domain": [
         "sub.__SRV_DOMAIN__",
+        "boost.__SRV_DOMAIN__",
         "api.__SRV_DOMAIN__",
         "vw.__SRV_DOMAIN__",
         "status.__SRV_DOMAIN__",
