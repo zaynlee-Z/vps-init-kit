@@ -1216,6 +1216,95 @@ for db in sorted(glob.glob('/srv/data/npmplus/**/*.sqlite', recursive=True)):
 # 设计原则：cpa 容器进程永不拥有 /CLIProxyAPI/plugins 写权限 (:ro)；
 #           所有 .so 动态库与 collector 二进制仅在宿主机由 root 校验哈希后原子替换并锁死 root:20030 (0640/0750)。
 # ==============================================================================
+# 幂等补齐 request-viewer 所需的 CPA 配置（兼容 v8 嵌套 observability.logs 与旧扁平布局）：
+#   - request-log 仅在「缺失」时写入 true（用户显式写了 false 则尊重并提示）
+#   - 写入 request-log 时，同步把过小的 logs-max-total-size-mb 抬到 1024
+#   - plugins.configs.request-viewer 缺少 logs-dir / ws-listen 时补齐
+_srv_cpa_ensure_viewer_config() {
+    local cfg="${SRV_ROOT}/data/cpa/config.yaml"
+    [[ -f "$cfg" ]] || return 0
+    compgen -G "${SRV_ROOT}/data/cpa/plugins/linux/*/request-viewer*.so" >/dev/null 2>&1 || return 0
+    command -v python3 >/dev/null 2>&1 || { log_warn "未找到 python3，跳过 request-viewer 配置自动补齐。"; return 0; }
+    local bak="${cfg}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$cfg" "$bak"
+    local out
+    out="$(python3 - "$cfg" <<'PY'
+import re, sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().split("\n")
+notes = []
+
+def indent_of(l): return len(l) - len(l.lstrip(" "))
+
+# ---- request-log / logs-max-total-size-mb ----
+rl = [i for i, l in enumerate(lines) if re.match(r"^\s*request-log:", l)]
+if rl:
+    if re.search(r"request-log:\s*false", lines[rl[0]]):
+        notes.append("request-log 已被显式设为 false，保持不变（request-viewer 将只能看到错误日志）")
+else:
+    anchor = None
+    for i, l in enumerate(lines):
+        if re.match(r"^\s*logging-to-file:", l):
+            anchor = i
+            break
+    if anchor is None:
+        for i, l in enumerate(lines):
+            if re.match(r"^\s+logs:\s*$", l):
+                anchor = i
+                break
+    if anchor is not None:
+        ind = " " * (indent_of(lines[anchor]) if re.match(r"^\s*logging-to-file:", lines[anchor]) else indent_of(lines[anchor]) + 2)
+        lines.insert(anchor + 1, f"{ind}request-log: true")
+        notes.append("已写入 request-log: true")
+    else:
+        lines.append("request-log: true")
+        notes.append("已在文件末尾写入 request-log: true")
+    for i, l in enumerate(lines):
+        m = re.match(r"^(\s*)logs-max-total-size-mb:\s*(\d+)", l)
+        if m and int(m.group(2)) < 1024:
+            lines[i] = f"{m.group(1)}logs-max-total-size-mb: 1024"
+            notes.append("logs-max-total-size-mb 已抬到 1024")
+
+# ---- plugins.configs.request-viewer ----
+want = {"logs-dir": '"/CLIProxyAPI/logs"', "ws-listen": '"off"'}
+start = next((i for i, l in enumerate(lines) if re.match(r"^\s+request-viewer:\s*$", l)), None)
+if start is not None:
+    base = indent_of(lines[start])
+    end = start + 1
+    present = set()
+    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
+        m = re.match(r"^\s+([\w-]+):", lines[end])
+        if m: present.add(m.group(1))
+        end += 1
+    # 回退尾部空行，避免插到下一个块之后
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    add = [f"{' ' * (base + 2)}{k}: {v}" for k, v in want.items() if k not in present]
+    if add:
+        lines[end:end] = add
+        notes.append("已补齐 request-viewer 的 " + "/".join(k for k in want if k not in present))
+else:
+    cfgi = next((i for i, l in enumerate(lines) if re.match(r"^\s+configs:\s*$", l)), None)
+    if cfgi is not None:
+        ind = " " * (indent_of(lines[cfgi]) + 2)
+        block = [f"{ind}request-viewer:", f"{ind}  enabled: true"] + [f"{ind}  {k}: {v}" for k, v in want.items()]
+        lines[cfgi + 1:cfgi + 1] = block
+        notes.append("已新增 plugins.configs.request-viewer 块")
+    else:
+        notes.append("未找到 plugins.configs，请手动添加 request-viewer 配置")
+
+open(path, "w", encoding="utf-8").write("\n".join(lines))
+print("; ".join(notes))
+PY
+)"
+    if [[ -n "$out" ]]; then
+        log_ok "request-viewer 配置检查: ${out}（备份: ${bak}）"
+    else
+        rm -f "$bak"
+        log_info "request-viewer 配置已就绪，无需修改。"
+    fi
+}
+
 srv_cpa_sync_plugins() {
     require_root
     detect_os
@@ -1372,6 +1461,8 @@ srv_cpa_sync_plugins() {
     chown -R root:20030 "$plugin_root" "$target_bin_dir"
     find "$plugin_root" -type d -exec chmod 0750 {} +
     find "$plugin_root" -type f -exec chmod 0640 {} +
+
+    _srv_cpa_ensure_viewer_config
 
     echo ""
     log_info "CPA 插件同步汇总: 成功=${ok_cnt} | 失败/跳过=${fail_cnt} (目录锁死 root:20030 只读)"
