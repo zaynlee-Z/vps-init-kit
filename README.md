@@ -31,6 +31,7 @@
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
    - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 7 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
+   - **`09-subboost` 可视化订阅转换与私有模板库**：集成 [`SubBoost/subboost`](https://github.com/SubBoost/subboost) 官方镜像栈，将 PostgreSQL 数据库与定时刷新器锁死在无外网私有网桥 `net_subboost_internal`；对外通过 NPMplus + `subboost-guard.conf` 承载，兼顾**游客纯前端无状态转换**与**管理员加密多套模板库 + 托管订阅自动刷新**。
 7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
    - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_ssh`（SSH 爆破）三组独立 TTL 动态封禁集，Web 封禁绝不连坐 SSH。
    - **一键地区策略与高优先级白名单**：支持一键设为「仅开放中国大陆 `CN` + 白名单」（`--geo allow-only CN`）或按国家码灵活拉黑/解封（`--geo deny/allow`），受限及未知地区统一返回无缓存 `451`；手工来源白名单（`--wl add/del/list`，支持单 IP、规范 CIDR、DDNS 与 `--days` 自动到期撤权）**优先级高于地区限制**，可选 `--exempt` 额外豁免公网 Web 新连接的 DROP 情报。
@@ -67,7 +68,7 @@ vps-init-kit/
 │   └── 99-status.sh          # 全景体检面板与深度架构安全合规审计 (--audit)
 ├── templates/
 │   ├── edge/                 # 08-edge 配置样例 (edge.example.json)、NPMplus 镜像适配层与 systemd 定时单元
-│   └── srv/                  # 9 大容器编排模板 + Fail2ban 过滤器/动作 + Nginx 444/鉴权片段 + s-ui 分流模板
+│   └── srv/                  # 10 大容器编排模板 + Fail2ban 过滤器/动作 + Nginx 444/鉴权片段 + s-ui 分流模板
 ├── docs/
 │   ├── edge-manual-migration.md   # 存量 VPS C1–C3 边缘防护平滑接入、避坑指南与回滚手册
 │   └── edge-offline-validation.md # 离线沙盒验证记录与复现方法

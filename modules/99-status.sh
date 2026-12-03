@@ -206,6 +206,30 @@ run_module_security_audit() {
                 fi
             fi
 
+            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'subboost'; then
+                local sb_ports
+                sb_ports="$(docker port subboost 2>/dev/null || true)"
+                if grep -q '0\.0\.0\.0:\|:::' <<< "$sb_ports"; then
+                    _audit_fail "09-subboost 容器端口被直接暴露到了公网 (${sb_ports})！"
+                else
+                    _audit_pass "09-subboost 严格绑定本地回环与 net_core 内网，由 NPMplus 统一承载 HTTPS"
+                fi
+            fi
+
+            local sb_internal
+            for sb_internal in subboost-db subboost-cron; do
+                if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$sb_internal"; then
+                    local sbi_ports sbi_nets
+                    sbi_ports="$(docker port "$sb_internal" 2>/dev/null || true)"
+                    sbi_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$sb_internal" 2>/dev/null || true)"
+                    if [[ -n "$sbi_ports" ]] || grep -qw 'net_core' <<< "$sbi_nets"; then
+                        _audit_fail "${sb_internal} 突破了栈内私有网桥隔离 (ports=${sbi_ports:-none}, nets=${sbi_nets})"
+                    else
+                        _audit_pass "${sb_internal} 严格隔离于 net_subboost_internal 内部网桥且零端口暴露"
+                    fi
+                fi
+            done
+
             local cname expected_ip actual_ip
             for item in "npmplus:${NPM_NET_IP:-}" "s-ui:${SUI_NET_IP:-}" "warp:${WARP_NET_IP:-}"; do
                 cname="${item%%:*}"
