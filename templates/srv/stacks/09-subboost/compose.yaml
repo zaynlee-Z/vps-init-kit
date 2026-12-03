@@ -47,6 +47,9 @@ services:
       - "127.0.0.1:${SUBBOOST_LOCAL_PORT:?必须设置 SUBBOOST_LOCAL_PORT}:3000/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
+      # 关键：显式指定 HOSTNAME=0.0.0.0，防止 Next.js standalone 默认仅绑定首个网卡容器名 IP 导致 127.0.0.1 探针与双网桥不通
+      - HOSTNAME=0.0.0.0
+      - PORT=3000
       - DATABASE_URL=postgresql://${POSTGRES_USER:-subboost}:${SUBBOOST_DB_PASSWORD}@subboost-db:5432/${POSTGRES_DB:-subboost}?schema=public
       - ENCRYPTION_KEY=${SUBBOOST_ENCRYPTION_KEY:?必须设置 SUBBOOST_ENCRYPTION_KEY}
       - JWT_SECRET=${SUBBOOST_JWT_SECRET:?必须设置 SUBBOOST_JWT_SECRET}
@@ -62,10 +65,10 @@ services:
           "-e",
           "const s=require('net').connect(3000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))",
         ]
-      interval: 20s
+      interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 25s
+      retries: 6
+      start_period: 15s
     networks:
       - net_core
       - net_subboost
