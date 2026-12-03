@@ -407,13 +407,13 @@ _setup_srv_directories_and_permissions() {
          (grep -q '^# CLIProxyAPI (CPA) 初始安全配置' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null || [[ "${SYNC_SRV_TEMPLATES:-false}" == "true" ]]); then
         [[ -z "${CURRENT_BACKUP_DIR:-}" ]] && backup_init_session "cpa-config-upgrade"
         backup_register_target "${SRV_ROOT}/data/cpa/config.yaml"
-        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 7 插件精简安全版配置..."
+        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 8 插件精简安全版配置..."
         write_cpa_cfg="true"
     fi
 
     if [[ "$write_cpa_cfg" == "true" ]]; then
         cat > "${SRV_ROOT}/data/cpa/config.yaml" <<EOF
-# CLIProxyAPI (CPA) 生产安全与 7 插件精简协同配置 (0600, UID 20030)
+# CLIProxyAPI (CPA) 生产安全与 8 插件精简协同配置 (0600, UID 20030)
 host: ""
 port: 8317
 auth-dir: "/CLIProxyAPI/auths"
@@ -427,15 +427,15 @@ remote-management:
 api-keys:
   - "${CPA_API_KEY}"
 
-# 安全基线与排障日志（开启主日志落盘 + 自动留存最近 20 份 4xx/5xx 完整错误请求快照，50MB 硬上限防爆盘；
-# request-log 保持 false 防正常 200 对话全量刷盘，同时确保 Web UI「错误请求日志」标签页正常展示 429/400/500 详情）
+# 安全基线与排障日志（主日志落盘；request-log 开启供 request-viewer 浏览完整对话，1GiB 硬上限自动滚动删最旧，防爆盘；
+# 注意：request-log=true 时 CPA 自带「错误请求日志」标签页为空，4xx/5xx 记录请在 request-viewer 中查看；日志含明文对话，目录保持 0750）
 ws-auth: true
 usage-statistics-enabled: true
 debug: false
 logging-to-file: true
-logs-max-total-size-mb: 50
+logs-max-total-size-mb: 1024
 error-logs-max-files: 20
-request-log: false
+request-log: true
 pprof:
   enable: false
 
@@ -453,7 +453,7 @@ streaming:
   bootstrap-retries: 1
 nonstream-keepalive-interval: 15
 
-# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取 SHA256 校验安装 7 款官方 .so）
+# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取 SHA256 校验安装 8 款官方 .so）
 plugins:
   enabled: true
   dir: "/CLIProxyAPI/plugins"
@@ -508,15 +508,21 @@ plugins:
       priority: 10
       keeper_url: "https://ops-cpa.${SRV_DOMAIN}/keeper/"
 
-    # [7] 会话归档（默认开启并收敛缓冲为 32/4MB 降低 2C4G 内存毛刺；后续停用改 false 并 stop collector）
+    # [7] 会话归档（默认停用；需要时改 true 并启动 collector：docker compose --profile archive up -d cpa-session-collector）
     cpa-session-archive:
-      enabled: true
+      enabled: false
       priority: -90
       endpoint: "http://cpa-session-collector:8080"
       queue_size: 32
       max_body_bytes: 4194304
       timeout: "10s"
       store_upstream_request: false
+
+    # [8] 对话记录浏览器（只读 CPA 请求日志渲染聊天视图，无额外容器/数据库；依赖上方 request-log: true）
+    request-viewer:
+      enabled: true
+      logs-dir: "/CLIProxyAPI/logs"
+      ws-listen: "off"
 EOF
         chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
         chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
@@ -1276,6 +1282,7 @@ srv_cpa_sync_plugins() {
         "lamplighter|PosvdM/cpa-plugin-lamplighter"
         "keeper|Willxup/cpa-plugin-usage-keeper"
         "cpa-session-archive|linonetwo/cpa-session-archive"
+        "request-viewer|sfhsu/cpa_request_viewer"
     )
 
     local ok_cnt=0 fail_cnt=0 col_updated="false"
@@ -1285,7 +1292,7 @@ srv_cpa_sync_plugins() {
         gh_auth_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN}}")
     fi
 
-    # 1. 拉取并校验官方商店精简全套 7 款 GitHub Release 插件 (+ session-collector 独立二进制)
+    # 1. 拉取并校验官方商店精简全套 8 款 GitHub Release 插件 (+ session-collector 独立二进制)
     for entry in "${official_plugins[@]}"; do
         pid="${entry%%|*}"
         repo="${entry#*|}"
