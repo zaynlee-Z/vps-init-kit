@@ -660,6 +660,24 @@ _edge_menu_lifecycle() {
     esac
 }
 
+_edge_menu_sites() {
+    _edge_run_ui --site list || return
+    local op host role
+    prompt_input "域名防护操作 (add 添加 / del 移除 / 0 返回)" "0" op
+    case "$op" in
+        add|del) ;;
+        *) return 0 ;;
+    esac
+    prompt_input "NPMplus 站点的主域名或子域名前缀" "" host
+    [[ -n "$host" ]] || return 0
+    if [[ "$op" == "add" ]]; then
+        prompt_input "站点类型 (status 普通站 / api 接口 / sub 订阅)" "status" role
+        _edge_run_ui --site add "$host" --role "$role"
+    else
+        _edge_run_ui --site del "$host"
+    fi
+}
+
 # 模块 08 交互式总入口
 run_module_edge_menu() {
     require_root
@@ -674,6 +692,7 @@ run_module_edge_menu() {
         printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[d]%b 域名防护列表、添加与移除   %b(--site)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[i]%b 新机向导：自动生成 edge.json %b(--edge-init-from-srv: 探测网卡/IP/ports.env)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 返回工具箱主菜单\n' "$C_RED" "$C_RESET"
         echo ""
@@ -695,6 +714,7 @@ run_module_edge_menu() {
             7) edge_menu_troubleshoot ;;
             8) _edge_menu_diagnostics ;;
             9) _edge_menu_lifecycle ;;
+            d|D) _edge_menu_sites || true ;;
             i|I) edge_init_from_srv_wizard || true ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;

@@ -191,6 +191,22 @@ sudo vpskit --audit                     # 执行整机深度安全与 /srv + 08-
 sudo vpskit --npm-reset-pw
 ```
 
+**为 NPMplus 域名启用防护**。在边缘菜单选 `[d]`，或用以下命令登记 Proxy Host 的主域名。前缀按 `edge.json` 的主域名补全，同一 Nginx server 的别名共享日志分类。
+
+```bash
+sudo vpskit --site add pan --role status
+sudo vpskit --site add vw.example.org --role status
+sudo vpskit --site add feed --role sub
+sudo vpskit --site list
+sudo vpskit --site del feed
+```
+
+普通站点 `status` 的 444 计入扫描封禁，`api` 和 `sub` 的 401/403 还计入凭证失败封禁。启用地区限制时，在该 Proxy Host 的 Advanced 中加入 `include /etc/vpskit-edge/ordinary.conf;`。删除登记后，需在面板移除这个 include 才会撤销该站地区限制。
+
+**存量主机升级**。执行 `sudo vpskit --edge-upgrade` 热加载站点分类和受管 jail。旧默认订阅列表会补上 `boost`，自定义列表沿用原配置。NPMplus Default Site 选 444，`boost.<主域名>` 的上游为 `http://subboost:3000`，在 Advanced 中更新仓库的 `subboost-guard.conf`。首次管理员建号完成后，可将 `/srv/stacks/09-subboost/.env` 和 `/srv/ops/ports.env` 中的 `SUBBOOST_SETUP_TOKEN` 都设为空值，在栈目录执行 `sudo docker compose up -d --no-deps subboost`，并删除 `/srv/README.md` 里的旧建号链接。
+
+受管的四个 jail 对回环、Tailscale 双栈及 `172.16.0.0/12` 豁免封禁。用 `sudo fail2ban-client get sshd ignoreip` 核对实际列表。Docker 转发规则由 `sudo vpskit -m firewall` 更新，公网 UDP 服务须先按**容器内目标端口**配置 UFW route allow。默认栈已由 `--init-srv` 放行 HY2、443/udp 和容器内的 STUN 3478/udp。第三方 ufw-docker 规则块继续由其所有者管理。上线后执行 `sudo vpskit --edge-audit`、`sudo vpskit --diagnose` 和 `sudo vpskit --audit` 核对实际端口、日志和内核规则。
+
 **存量主机接入 s-ui 扫描封禁**。已完成边缘迁移的 VPS 可以直接升级。在修复版仓库目录运行 `sudo ./vpskit.sh --install-cli`，再运行 `sudo vpskit --edge-upgrade`。升级会补齐 IPv4、IPv6 封禁集合并加载 `sui-reality-scan` jail。若旧容器仍在写 `json-file`，需将 02-s-ui 模板中整个 `logging` 段合入现有 Compose，再执行以下命令应用日志驱动。重建 s-ui 时已有代理连接会短暂中断。
 
 ```bash

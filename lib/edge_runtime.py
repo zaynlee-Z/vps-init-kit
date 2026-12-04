@@ -18,6 +18,8 @@ from edge_policy import (
     TPL,
     ISO,
     FAMILIES,
+    DNS_NAME,
+    PUBLIC_ROLES,
     atomic,
     build_edge_config,
     config,
@@ -34,6 +36,9 @@ from edge_policy import (
     sha,
     validate_feed,
     whitelist,
+    with_site_defaults,
+    site_host,
+    role_sites,
 )
 
 TABLE = "inet vpskit_edge"
@@ -66,6 +71,7 @@ NPM_NGINX_SH = (
     'fi; exec nginx -e /dev/null "$@"'
 )
 FB = BASE / "templates/srv/fail2ban"
+RESCUE_DEFAULTS = "fail2ban/jail.d/00-vpskit-edge-rescue.conf"
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
     {
@@ -188,20 +194,29 @@ def switch_link(link, target):
     os.replace(new, link)
 
 
-def base_http(domain, admins, fallbacks, business=None):
+def base_http(domain, admins, fallbacks, business=None, *, status_guard=True):
     role_map = business or {}
     sites = {}
-    for role in ("api", "sub", "status"):
-        for name in role_map.get(role, [role]):
-            host = name if "." in name else f"{name}.{domain}"
+    for role in PUBLIC_ROLES:
+        for name in role_map.get(role, ["sub", "boost"] if role == "sub" else [role]):
+            host = site_host(name, domain)
             sites[host] = role
     for name in admins:
-        sites[name if "." in name else f"{name}.{domain}"] = "admin"
+        sites[site_host(name, domain)] = "admin"
     sites.update({n: "fallback" for n in fallbacks if n != "_"})
     return (
         (TPL / "nginx/http-base.conf")
         .read_text()
+        .replace("__GUARD_SITES__", "fallback|admin|api|sub|status" if status_guard else "fallback|admin|api|sub")
         .replace("__SITES__", "\n    ".join(f'"{k}" {v};' for k, v in sites.items()))
+    )
+
+
+def site_http(c):
+    return base_http(
+        c["domain"], c["admin_sites"], c["fallback_names"],
+        {role: role_sites(c, role) for role in PUBLIC_ROLES},
+        status_guard=c.get("site_defaults_version", 1) >= 2,
     )
 
 
@@ -237,37 +252,30 @@ class Edge:
             p.chmod(0o600)
             if self.root == Path("/"):
                 os.chown(p, 0, 0)
-        c = json.loads(supplied.read_text()) if supplied else read_json(self.ops / "edge.json")
-        if c is not None:
-            c = config(c)
-        else:
-            from edge_policy import DNS_NAME
-
-            require(DNS_NAME.fullmatch(domain), "invalid site domain")
         with lock(self.state / "publish.lock"):
-            site = (
-                base_http(
-                    c["domain"],
-                    c["admin_sites"],
-                    c["fallback_names"],
-                    {
-                        role: c[f"{role}_sites"]
-                        for role in ("api", "sub", "status")
-                        if f"{role}_sites" in c
-                    },
-                )
-                if c
-                else base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
-            )
+            c = json.loads(supplied.read_text()) if supplied else read_json(self.ops / "edge.json")
+            active = (self.state / "enabled").exists()
+            if c is not None:
+                c = config(c)
+                if not active:
+                    c = with_site_defaults(c)
+                elif supplied:
+                    installed = self.conf()
+                    if c == with_site_defaults(installed):
+                        c = installed
+                site = site_http(c)
+            else:
+                require(DNS_NAME.fullmatch(domain), "invalid site domain")
+                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
             rules = firewall(c) if c else None
-            if (self.state / "enabled").exists():
+            if active:
                 require(
                     c and self.ng.joinpath("http-base.conf").read_text() == site,
                     "active topology changed; coordinate C2/C3 reconfiguration",
                 )
                 snapshot = self.firewall_snapshot(c, rules)
-                if snapshot != rules:
-                    print("现有防火墙快照可升级。运行 sudo vpskit --edge-upgrade 接入 s-ui 扫描封禁。", file=sys.stderr)
+                if snapshot != rules or with_site_defaults(c) != c:
+                    print("运行 sudo vpskit --edge-upgrade 更新域名分类与封禁规则。", file=sys.stderr)
                 rules = snapshot
             atomic(self.ng / "http-base.conf", site, 0o644)
             # Before C3 a mounted ordinary guard is inert and requires no MMDB.
@@ -294,6 +302,60 @@ class Edge:
 
     def conf(self):
         return config(read_json(self.ops / "edge.json"))
+
+    def publish_sites(self, old, updated):
+        base = self.ng / "http-base.conf"
+        before, after = site_http(old), site_http(updated)
+        require(base.read_text() in (before, after), "http-base.conf differs from edge.json")
+        if before == after:
+            if old != updated:
+                atomic(self.ops / "edge.json", updated)
+            return
+        active = (self.state / "enabled").exists()
+        atomic(base, after, 0o644)
+        reload_attempted = False
+        try:
+            if active:
+                npm_nginx("-t")
+                reload_attempted = True
+                npm_nginx("-s", "reload")
+            atomic(self.ops / "edge.json", updated)
+        except Exception:
+            atomic(base, before, 0o644)
+            if reload_attempted:
+                npm_nginx("-t")
+                npm_nginx("-s", "reload")
+            raise
+
+    def sites(self, op, name=None, role=None):
+        c = self.conf()
+        updated = with_site_defaults(c) if op != "list" else c
+        roles = {r: role_sites(updated, r) for r in (*PUBLIC_ROLES, "admin")}
+        domain = c["domain"]
+        if op == "list":
+            for r, names in roles.items():
+                for n in names:
+                    print(r, site_host(n, domain))
+            return
+        require(not (self.state / "rollback.json").exists(), "rollback pending")
+        host = site_host(name, domain).lower()
+        require(DNS_NAME.fullmatch(host), "请输入 DNS 主机名或子域名前缀")
+        require(host not in {n.lower() for n in c["fallback_names"]}, "reserved fallback name")
+        owners = {r for r, names in roles.items() if any(site_host(n, domain).lower() == host for n in names)}
+        require("admin" not in owners, "admin sites use the dedicated rescue configuration")
+        if op == "add":
+            require(role in PUBLIC_ROLES and not owners - {role}, "domain already assigned to a different role")
+            if not owners:
+                updated = dict(updated, **{f"{role}_sites": [*roles[role], host]})
+        else:
+            require(len(owners) == 1, "domain missing or assigned to multiple roles")
+            role = owners.pop()
+            remaining = [n for n in roles[role] if site_host(n, domain).lower() != host]
+            updated = dict(updated, **{f"{role}_sites": remaining})
+        self.publish_sites(c, config(updated))
+        print(role, host, "已登记" if op == "add" else "已移除")
+        if op == "add":
+            print("地区策略须在该 NPMplus Proxy Host 的 Advanced 中包含 include /etc/vpskit-edge/ordinary.conf;")
 
     def discover_srv_defaults(
         self,
@@ -1083,6 +1145,8 @@ http {
         result[self.etc / "systemd/system/fail2ban.service.d/70-vpskit-edge.conf"] = (
             TPL / "systemd/fail2ban-edge.conf"
         ).read_bytes()
+        # Append new paths after the numbered legacy backup slots.
+        result[self.etc / RESCUE_DEFAULTS] = (FB / "edge-rescue-defaults.conf").read_bytes()
         return result
 
     @contextlib.contextmanager
@@ -1154,36 +1218,64 @@ http {
                 atomic(backup / str(i), p.read_bytes())
             else:
                 (backup / str(i)).unlink(missing_ok=True)
-        atomic(self.state / "migration.json", {"phase": "installing"})
+        atomic(self.state / "migration.json", {"phase": "installing", "rescue_backup": True})
+
+    def backup_rescue_default(self, migration):
+        path = self.etc / RESCUE_DEFAULTS
+        slot = len(self.overlay()) - 1 - int(bool(migration.get("pre_proxy_backup")))
+        backup = self.state / "legacy-overlay" / str(slot)
+        if path.exists():
+            backup.parent.mkdir(mode=0o700, exist_ok=True)
+            atomic(backup, path.read_bytes())
+        else:
+            backup.unlink(missing_ok=True)
+        migration["rescue_backup"] = True
+        atomic(self.state / "migration.json", migration)
 
     def _sync_fail2ban_overlay(self, *, upgrade=False):
         """Install managed configuration and verify the live jail bindings."""
+        overlay = self.overlay()
         if upgrade:
-            names = ("filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local")
-            overlay = {self.etc / "fail2ban" / name: FILES[name].read_bytes() for name in names}
-        else:
-            overlay = self.overlay()
-        for p, raw in overlay.items():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            atomic(p, raw, 0o644)
-        run("fail2ban-client", "-t")
-        if upgrade:
-            run("fail2ban-client", "reload", "--if-exists", "sui-reality-scan")
-        else:
-            run("systemctl", "daemon-reload")
-            run("systemctl", "restart", "fail2ban")
-        for i in range(25):
-            try:
-                for jail in JAILS:
-                    require(
-                        "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
-                        f"{jail} did not switch",
-                    )
-                break
-            except RuntimeError:
-                if i == 24:
-                    raise
-                time.sleep(0.4)
+            changed = {self.etc / RESCUE_DEFAULTS}
+            for name in ("filter.d/npmplus-guard.conf", "filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local"):
+                changed.add(self.etc / "fail2ban" / name)
+            overlay = {p: raw for p, raw in overlay.items() if p in changed}
+        previous = {}
+        reloading = False
+        try:
+            for p, raw in overlay.items():
+                if upgrade:
+                    previous[p] = p.read_bytes() if p.exists() else None
+                p.parent.mkdir(parents=True, exist_ok=True)
+                atomic(p, raw, 0o644)
+            run("fail2ban-client", "-t")
+            if upgrade:
+                reloading = True
+                run("fail2ban-client", "reload")
+            else:
+                run("systemctl", "daemon-reload")
+                run("systemctl", "restart", "fail2ban")
+            for i in range(25):
+                try:
+                    for jail in JAILS:
+                        require(
+                            "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
+                            f"{jail} did not switch",
+                        )
+                    return
+                except RuntimeError:
+                    if i == 24:
+                        raise
+                    time.sleep(0.4)
+        except Exception:
+            for p, raw in previous.items():
+                if raw is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    atomic(p, raw, 0o644)
+            if reloading:
+                run("fail2ban-client", "reload")
+            raise
 
     def upgrade_runtime(self):
         """Add the proxy ban sets and rules to the owned table in one nft transaction."""
@@ -1204,6 +1296,8 @@ http {
                 extra.unlink(missing_ok=True)
             migration["pre_proxy_backup"] = True
             atomic(phase, migration)
+        if migration.get("phase") == "active" and not migration.get("rescue_backup"):
+            self.backup_rescue_default(migration)
         # Terse output omits elements, including potentially large DROP lists.
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
         sets = {obj["set"]["name"] for obj in objects if "set" in obj}
@@ -1216,6 +1310,7 @@ http {
         if commands:
             nft("\n".join(commands))
         atomic(self.nftdir / "edge.nft", rules)
+        self.publish_sites(c, with_site_defaults(c))
         if migration.get("phase") == "active":
             self._sync_fail2ban_overlay(upgrade=True)
             print("sui-reality-scan 已启用，从 s-ui 容器的 journald 日志计数。")
@@ -1223,6 +1318,9 @@ http {
             print("已更新封禁集合。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入 s-ui。")
 
     def install_jails(self):
+        migration = read_json(self.state / "migration.json", {})
+        if not migration.get("rescue_backup"):
+            self.backup_rescue_default(migration)
         self._sync_fail2ban_overlay()
         self.replay_legacy()
         self.verify_handoff(read_json(self.state / "handoff.json", []))
@@ -1233,7 +1331,7 @@ http {
         for rule in candidates:
             if rule in still:
                 run("ufw", *rule)
-        atomic(self.state / "migration.json", {"phase": "active"})
+        atomic(self.state / "migration.json", dict(migration, phase="active"))
 
     def rollback(self, finish, force):
         path = self.state / "rollback.json"
@@ -1280,7 +1378,10 @@ http {
                 require(backup.is_dir(), "missing legacy overlay backup")
                 paths = list(self.overlay())
                 backups = {}
-                if read_json(phase).get("pre_proxy_backup"):
+                migration = read_json(phase)
+                if not migration.get("rescue_backup"):
+                    paths.remove(self.etc / RESCUE_DEFAULTS)
+                if migration.get("pre_proxy_backup"):
                     proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
                     paths.remove(proxy)
                     backups[proxy] = backup / "sui-reality-scan.conf"
@@ -1480,6 +1581,10 @@ http {
                     addr = ip.ip_address(bind["HostIp"])
                     port = int(bind["HostPort"])
                     print(name, target, addr, port)
+                    if name in ("subboost-db", "subboost-cron"):
+                        raise ValueError(f"{name} must not publish host ports")
+                    if name in ("subboost", "vaultwarden"):
+                        require(addr.is_loopback, f"{name} must publish only on loopback")
                     internal = name in (
                         "cpa",
                         "cpa-keeper",
@@ -1857,7 +1962,9 @@ def explain_log_event(site, reason, status):
         if site == "api":
             return "444 API 预检拦截（非 /v1|/v1beta、缺长度≥6 凭证头或 URL 暴露 key=；计入 f2b_guard）"
         if site == "sub":
-            return "444 订阅前缀不匹配拦截（路径与 sui-sub-guard 不符；计入 f2b_guard）"
+            return "444 订阅站防护拦截（如订阅前缀或 SubBoost 内部接口规则；计入 f2b_guard）"
+        if site == "status" and reason == "guard":
+            return "444 普通站点防护拦截（计入 f2b_guard）"
         if site == "fallback":
             return "444 未知域名或公网 IP 直连兜底拦截（计入 f2b_guard）"
         return "444 边界静默断连拦截"

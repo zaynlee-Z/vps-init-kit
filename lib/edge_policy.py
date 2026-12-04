@@ -88,6 +88,8 @@ def port_list(values):
 
 def config(data):
     require(DNS_NAME.fullmatch(data["domain"]), "invalid domain")
+    version = data.get("site_defaults_version", 1)
+    require(type(version) is int and version in (1, 2), "unsupported site defaults version")
     for key in ["admin_sites", "fallback_names", "api_sites", "sub_sites", "status_sites"]:
         if key not in data and key in ("api_sites", "sub_sites", "status_sites"):
             continue
@@ -450,6 +452,38 @@ def parse_ip_addr_json(route4_raw, route6_raw, addr_raw, want_wans=None):
     return wans, entries
 
 
+PUBLIC_ROLES = ("api", "sub", "status")
+
+
+def site_host(name, domain):
+    return name if "." in name else f"{name}.{domain}"
+
+
+def role_sites(c, role):
+    if role == "sub" and c.get("site_defaults_version", 1) >= 2:
+        return c.get("sub_sites", ["sub", "boost"])
+    return c.get(f"{role}_sites", [role])
+
+
+def with_site_defaults(c):
+    """Upgrade only the original subscription defaults, once per configuration."""
+    if c.get("site_defaults_version", 1) >= 2:
+        return c
+    updated = dict(c, site_defaults_version=2)
+    subs = role_sites(c, "sub")
+    updated["sub_sites"] = subs
+    if [site_host(n, c["domain"]).lower() for n in subs] == [f"sub.{c['domain']}".lower()]:
+        claimed = {
+            site_host(n, c["domain"]).lower()
+            for role in ("api", "status", "admin")
+            for n in role_sites(c, role)
+        }
+        claimed.update(n.lower() for n in c["fallback_names"])
+        if f"boost.{c['domain']}".lower() not in claimed:
+            updated["sub_sites"] = [*subs, "boost"]
+    return updated
+
+
 def build_edge_config(
     domain,
     wan_entries,
@@ -480,9 +514,10 @@ def build_edge_config(
     data = {
         "domain": domain,
         "admin_sites": list(base.get("admin_sites") or ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"]),
-        "api_sites": list(base.get("api_sites") or ["api"]),
-        "sub_sites": list(base.get("sub_sites") or ["sub"]),
-        "status_sites": list(base.get("status_sites") or ["status"]),
+        "api_sites": list(base.get("api_sites", ["api"])),
+        "sub_sites": list(role_sites(base, "sub")),
+        "site_defaults_version": base.get("site_defaults_version", 1),
+        "status_sites": list(base.get("status_sites", ["status"])),
         "fallback_names": list(base.get("fallback_names") or ["_", "localhost"]),
         "wan": wans,
         "web": web,
@@ -494,4 +529,4 @@ def build_edge_config(
         "deny_probe": list(base.get("deny_probe") or ["8.8.8.8", "US"]),
         "unknown_probe": base.get("unknown_probe") or "192.0.2.1",
     }
-    return config(data)
+    return config(with_site_defaults(data))

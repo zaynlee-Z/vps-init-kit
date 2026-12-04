@@ -106,18 +106,23 @@ _inject_ufw_docker_rules() {
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DOCKER-USER -j ufw-user-forward
 
--A DOCKER-USER -j RETURN -s 10.0.0.0/8
--A DOCKER-USER -j RETURN -s 172.16.0.0/12
--A DOCKER-USER -j RETURN -s 192.168.0.0/16
+-A DOCKER-USER -i docker0 -j RETURN
+-A DOCKER-USER -i br-+ -j RETURN
 
--A DOCKER-USER -p udp -m udp --sport 53 --dport 1024:65535 -j RETURN
-
+-A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -o docker0
+-A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -o br-+
 -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 192.168.0.0/16
 -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 10.0.0.0/8
 -A DOCKER-USER -j ufw-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d 172.16.0.0/12
--A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 192.168.0.0/16
--A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 10.0.0.0/8
--A DOCKER-USER -j ufw-docker-logging-deny -p udp -m udp --dport 0:32767 -d 172.16.0.0/12
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp -o docker0
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp -o br-+
+# Retain the existing low-port guard on routed private networks with custom bridge names.
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp --dport 0:32767 -d 192.168.0.0/16
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp --dport 0:32767 -d 10.0.0.0/8
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp --dport 0:32767 -d 172.16.0.0/12
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp -m conntrack --ctstate DNAT -d 192.168.0.0/16
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp -m conntrack --ctstate DNAT -d 10.0.0.0/8
+-A DOCKER-USER -j ufw-docker-logging-deny -p udp -m conntrack --ctstate DNAT -d 172.16.0.0/12
 
 -A DOCKER-USER -j RETURN
 
@@ -168,21 +173,19 @@ _inject_ufw_docker_ipv6_rules() {
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DOCKER-USER -j ufw6-user-forward
 
--A DOCKER-USER -s ::1/128 -j RETURN
--A DOCKER-USER -s fe80::/10 -j RETURN
--A DOCKER-USER -s fc00::/7 -j RETURN
 -A DOCKER-USER -i docker0 -j RETURN
 -A DOCKER-USER -i br-+ -j RETURN
 
--A DOCKER-USER -p udp -m udp --sport 53 --dport 1024:65535 -j RETURN
 -A DOCKER-USER -p ipv6-icmp -j RETURN
 
 -A DOCKER-USER -j ufw6-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -d fc00::/7
 -A DOCKER-USER -j ufw6-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -o docker0
 -A DOCKER-USER -j ufw6-docker-logging-deny -p tcp -m tcp --tcp-flags FIN,SYN,RST,ACK SYN -o br-+
--A DOCKER-USER -j ufw6-docker-logging-deny -p udp -m udp --dport 0:32767 -d fc00::/7
--A DOCKER-USER -j ufw6-docker-logging-deny -p udp -m udp --dport 0:32767 -o docker0
--A DOCKER-USER -j ufw6-docker-logging-deny -p udp -m udp --dport 0:32767 -o br-+
+# Retain the existing low-port guard on routed private networks with custom bridge names.
+-A DOCKER-USER -j ufw6-docker-logging-deny -p udp --dport 0:32767 -d fc00::/7
+-A DOCKER-USER -j ufw6-docker-logging-deny -p udp -m conntrack --ctstate DNAT -d fc00::/7
+-A DOCKER-USER -j ufw6-docker-logging-deny -p udp -o docker0
+-A DOCKER-USER -j ufw6-docker-logging-deny -p udp -o br-+
 
 -A DOCKER-USER -j RETURN
 

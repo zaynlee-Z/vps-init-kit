@@ -188,7 +188,7 @@ EOF
         fi
 
         # 兼容平滑升级：增量补齐 09-subboost 本地回环端口与全套加密/初始化密钥
-        if [[ -z "${SUBBOOST_LOCAL_PORT:-}" || -z "${SUBBOOST_DB_PASSWORD:-}" || -z "${SUBBOOST_ENCRYPTION_KEY:-}" || -z "${SUBBOOST_JWT_SECRET:-}" || -z "${SUBBOOST_CRON_SECRET:-}" || -z "${SUBBOOST_SETUP_TOKEN:-}" ]]; then
+        if [[ -z "${SUBBOOST_LOCAL_PORT:-}" || -z "${SUBBOOST_DB_PASSWORD:-}" || -z "${SUBBOOST_ENCRYPTION_KEY:-}" || -z "${SUBBOOST_JWT_SECRET:-}" || -z "${SUBBOOST_CRON_SECRET:-}" || ! -v SUBBOOST_SETUP_TOKEN ]]; then
             detect_ssh_state
             _USED_PORTS_SESSION=(
                 "${CURRENT_SSH_PORT:-22}"
@@ -206,7 +206,7 @@ EOF
             [[ -z "${SUBBOOST_ENCRYPTION_KEY:-}" ]] && { SUBBOOST_ENCRYPTION_KEY="$(_gen_secret_hex 32)"; _upsert_ports_env_var "SUBBOOST_ENCRYPTION_KEY" "$SUBBOOST_ENCRYPTION_KEY"; }
             [[ -z "${SUBBOOST_JWT_SECRET:-}" ]]     && { SUBBOOST_JWT_SECRET="$(_gen_secret_hex 32)";     _upsert_ports_env_var "SUBBOOST_JWT_SECRET" "$SUBBOOST_JWT_SECRET"; }
             [[ -z "${SUBBOOST_CRON_SECRET:-}" ]]    && { SUBBOOST_CRON_SECRET="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_CRON_SECRET" "$SUBBOOST_CRON_SECRET"; }
-            [[ -z "${SUBBOOST_SETUP_TOKEN:-}" ]]    && { SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_SETUP_TOKEN" "$SUBBOOST_SETUP_TOKEN"; }
+            [[ ! -v SUBBOOST_SETUP_TOKEN ]]          && { SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_SETUP_TOKEN" "$SUBBOOST_SETUP_TOKEN"; }
             log_ok "已为已有档案增量补充 09-subboost 本地回环端口 (127.0.0.1:${SUBBOOST_LOCAL_PORT}) 与全套高强度密钥"
         fi
 

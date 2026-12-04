@@ -270,6 +270,9 @@ class PolicyTests(unittest.TestCase):
                     ("api", "guard", 444, "guard"),
                     ("api", "auth", 401, "auth-scan"),
                     ("sub", "auth", 403, "auth-scan"),
+                    ("sub", "guard", 444, "guard"),
+                    ("status", "guard", 444, "guard"),
+                    ("status", "none", 401, ""),
                     ("api", "none", 429, ""),
                     ("api", "none", 451, ""),
                     ("sub", "none", 499, ""),
@@ -542,7 +545,7 @@ class PolicyTests(unittest.TestCase):
         for path, raw in e.overlay().items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
-        p.atomic(e.state / "migration.json", {"phase": "active"})
+        p.atomic(e.state / "migration.json", {"phase": "active", "rescue_backup": True})
         p.atomic(e.state / "enabled", "1")
         rows = [dict(ip="192.0.2.11", kind="scan", expiry=time.time() + 600)]
         with (
@@ -942,6 +945,91 @@ class PolicyTests(unittest.TestCase):
             )
             self.assertEqual(ips.splitlines(), [ip for _, ip in bad_lines])
 
+    def test_site_publish_and_default_migration(self):
+        e = self.edge
+        old = dict(self.c, sub_sites=["sub"])
+        old.pop("site_defaults_version")
+        base = e.ng / "http-base.conf"
+        p.atomic(e.ops / "edge.json", old)
+        base.write_text(rt.site_http(old))
+        (e.state / "enabled").touch()
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            e.render(CFG)
+            self.assertEqual(e.conf(), old)
+            with patch.object(rt, "npm_nginx") as nginx:
+                e.sites("add", "PAN", "status")
+                nginx.assert_any_call("-t")
+                nginx.assert_any_call("-s", "reload")
+                self.assertIn('"boost.example.com" sub;', base.read_text())
+                self.assertIn('"pan.example.com" status;', base.read_text())
+                self.assertIn("sub|status):444$ guard", base.read_text())
+                nginx.reset_mock()
+                e.sites("add", "pan.example.com", "status")
+                nginx.assert_not_called()
+                for host in ("ops-cpa", "pan", "bad/name", "*.example.com", "bad;name"):
+                    with self.assertRaises(ValueError):
+                        e.sites("add", host, "api")
+                nginx.assert_not_called()
+                e.sites("del", "boost")
+                self.assertEqual(p.with_site_defaults(e.conf())["sub_sites"], ["sub"])
+                before = base.read_bytes()
+                cfg = e.conf()
+                nginx.side_effect = RuntimeError("nginx test failed")
+                with self.assertRaisesRegex(RuntimeError, "nginx test failed"):
+                    e.sites("add", "news", "status")
+                self.assertEqual(base.read_bytes(), before)
+                self.assertEqual(e.conf(), cfg)
+        for subs in ([], ["feed"], ["sub", "feed"]):
+            self.assertEqual(p.with_site_defaults(dict(old, sub_sites=subs))["sub_sites"], subs)
+        self.assertEqual(p.with_site_defaults(dict(old, api_sites=["boost"]))["sub_sites"], ["sub"])
+
+    def test_docker_udp_firewall_order(self):
+        script = (REPO / "modules/05-firewall.sh").read_text()
+        for marker, prefix in (("UFW-DOCKER", "ufw"), ("UFW6-DOCKER", "ufw6")):
+            rules = script.split(f"# BEGIN VPSKIT {marker}\n", 1)[1].split("COMMIT", 1)[0]
+            chain = [line for line in rules.splitlines() if line.startswith("-A DOCKER-USER ")]
+            self.assertIn("RELATED,ESTABLISHED", chain[0])
+            self.assertEqual(chain[1], f"-A DOCKER-USER -j {prefix}-user-forward")
+            for iface in ("docker0", "br-+"):
+                deny = f"-A DOCKER-USER -j {prefix}-docker-logging-deny -p udp -o {iface}"
+                self.assertLess(chain.index(f"-A DOCKER-USER -i {iface} -j RETURN"), chain.index(deny))
+                self.assertLess(chain.index(deny), len(chain) - 1)
+            self.assertNotIn("--sport 53", rules)
+            self.assertIn("-p udp -m conntrack --ctstate DNAT -d ", rules)
+            self.assertNotRegex(rules, r"-A DOCKER-USER .* -s .*RETURN")
+
+    def test_invalid_jail_upgrade_restores_previous_files(self):
+        e = self.edge
+        overlay = e.overlay()
+        for path in overlay:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("previous")
+        rescue = e.etc / rt.RESCUE_DEFAULTS
+        rescue.unlink()
+        with patch.object(rt, "run", side_effect=RuntimeError("invalid jail")) as run:
+            with self.assertRaisesRegex(RuntimeError, "invalid jail"):
+                e._sync_fail2ban_overlay(upgrade=True)
+            run.assert_called_once_with("fail2ban-client", "-t")
+        self.assertFalse(rescue.exists())
+        self.assertTrue(all(path.read_text() == "previous" for path in overlay if path != rescue))
+
+    def test_subboost_bindings_and_guard(self):
+        snippet = (SNIPS / "subboost-guard.conf").read_text()
+        self.assertIn('if ($uri ~ "^/api/cron(?:/|$)")', snippet)
+        e = self.edge
+        for name, bind, allowed in (
+            ("subboost", "127.0.0.1", True), ("subboost", "::", False),
+            ("vaultwarden", "0.0.0.0", False), ("subboost-db", "127.0.0.1", False),
+            ("subboost-cron", "0.0.0.0", False),
+        ):
+            bindings = {"3000/tcp": [{"HostIp": bind, "HostPort": "31337"}]}
+            with patch.object(rt, "run", side_effect=[name, json.dumps(bindings)]), contextlib.redirect_stdout(io.StringIO()):
+                if allowed:
+                    e.check_ports()
+                else:
+                    with self.assertRaises(ValueError):
+                        e.check_ports()
+
     def test_sui_upgrade_from_active_pre_proxy_snapshot(self):
         e = self.edge
         snapshot = e.nftdir / "edge.nft"
@@ -949,6 +1037,10 @@ class PolicyTests(unittest.TestCase):
         # The previous release had exactly the same rules except for the proxy sets/rules.
         legacy = "".join(line for line in current.splitlines(True) if "f2b_proxy_" not in line)
         snapshot.write_text(legacy)
+        old_conf = dict(self.c, sub_sites=["sub"])
+        old_conf.pop("site_defaults_version")
+        p.atomic(e.ops / "edge.json", old_conf)
+        (e.ng / "http-base.conf").write_text(rt.site_http(old_conf))
         (e.state / "enabled").touch()
         with contextlib.redirect_stderr(io.StringIO()) as notice:
             e.render()
@@ -973,6 +1065,9 @@ class PolicyTests(unittest.TestCase):
         backup = e.state / "legacy-overlay"
         backup.mkdir()
         (backup / "2").write_text("previous action")
+        rescue = e.etc / rt.RESCUE_DEFAULTS
+        rescue.parent.mkdir(parents=True)
+        rescue.write_text("# previous rescue configuration")
         (e.etc / "fail2ban/action.d").mkdir(parents=True)
         with patch.object(rt, "run", side_effect=run) as calls, patch.object(rt, "nft") as nft:
             e.upgrade_runtime()
@@ -986,13 +1081,16 @@ class PolicyTests(unittest.TestCase):
                     self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
                 live_sets.append({"set": {"name": name}})
             self.assertEqual(snapshot.read_text(), current)
+            self.assertEqual(e.conf()["sub_sites"], ["sub", "boost"])
+            self.assertIn('"boost.example.com" sub;', (e.ng / "http-base.conf").read_text())
             e.upgrade_runtime()
             nft.assert_called_once()
-            calls.assert_any_call("fail2ban-client", "reload", "--if-exists", "sui-reality-scan")
+            calls.assert_any_call("fail2ban-client", "reload")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
             with patch.object(e, "bans", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
                 e.rollback(False, False)
             self.assertEqual((e.etc / "fail2ban/action.d/vpskit-edge.conf").read_text(), "previous action")
+            self.assertEqual(rescue.read_text(), "# previous rescue configuration")
             self.assertFalse((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").exists())
 
 

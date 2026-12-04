@@ -1,13 +1,18 @@
+[DEFAULT]
+vpskit_rescue_ips = 127.0.0.0/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48 172.16.0.0/12
+
 [npmplus-scan]
 enabled = false
 
 [sshd]
 enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
 backend = systemd
 action = vpskit-edge[kind=ssh]
 
 [npmplus-guard]
 enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
 backend = auto
 filter = npmplus-guard
 action = vpskit-edge[kind=guard]
@@ -20,6 +25,7 @@ bantime.maxtime = 4w
 
 [npmplus-auth-scan]
 enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
 backend = auto
 filter = npmplus-auth-scan
 action = vpskit-edge[kind=scan]
@@ -32,10 +38,10 @@ bantime.maxtime = 4w
 
 [sui-reality-scan]
 enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
 backend = systemd
 filter = sui-reality-scan
 action = vpskit-edge[kind=proxy]
-ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 172.16.0.0/12
 maxretry = 15
 findtime = 20s
 bantime = -1

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from edge_policy import require
+from edge_policy import PUBLIC_ROLES, require
 from edge_runtime import Edge, lock, run
 
 
@@ -39,6 +39,13 @@ def main(argv):
         parser.add_argument("address", nargs="?", default="self")
     elif action == "edge-diagnose":
         parser.add_argument("address", nargs="?")
+    elif action == "site":
+        sub = parser.add_subparsers(dest="op", required=True)
+        sub.add_parser("list")
+        add = sub.add_parser("add")
+        add.add_argument("host")
+        add.add_argument("--role", choices=PUBLIC_ROLES, default="status")
+        sub.add_parser("del").add_argument("host")
     elif action == "wl":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -169,6 +176,8 @@ def main(argv):
             edge.audit()
         elif action == "edge-diagnose":
             edge.diagnose(args.address)
+        elif action == "site":
+            edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None))
         elif action == "wl":
             edge.wl(
                 args.op,
