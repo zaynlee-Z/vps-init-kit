@@ -159,7 +159,16 @@ sudo vpskit --restore-srv /root/vpskit-srv-backup-YYYYMMDD-HHMMSS.tar.gz.gpg
 
 ### 3. 公网边缘防护：地区放行/封禁、手工白名单与封禁雷达 (`08-edge`)
 
-日常推荐直接输入 `sudo vpskit` 选择 **`[e]` 公网边缘防护与黑白名单**（或运行 `sudo vpskit -m edge`）通过菜单交互操作；也支持直接执行命令行：
+运行 `sudo vpskit` 打开工具箱。各菜单中的 `[0]` 返回上一级。
+
+| 常用操作 | 从主菜单进入 |
+|---|---|
+| 查看、添加或移除 NPMplus 域名 | `[w] 网站域名防护` |
+| 查看 UFW 规则和 Docker 端口映射，放行或撤销端口 | `[p] 端口放行与撤销` |
+| 为已启用 edge 的主机加载新版站点和封禁规则 | `[e] 公网边缘防护` → `[u] 升级已启用的边缘防护` |
+| 查看封禁 IP / 诊断连接异常 / 整机审计 | `[b]` / `[d]` / `[a]` |
+
+在边缘控制台内也可以按 `[d]` 管理域名，按 `[p]` 管理端口。以下命令供脚本或直接调用：
 
 ```bash
 # 0. 新机或迁移后一键向导：自动探测本机公网网卡/IP、SSH 端口与 /srv/ops/ports.env 生成 edge.json 并安装 systemd 单元
@@ -191,7 +200,7 @@ sudo vpskit --audit                     # 执行整机深度安全与 /srv + 08-
 sudo vpskit --npm-reset-pw
 ```
 
-**为 NPMplus 域名启用防护**。在边缘菜单选 `[d]`，或用以下命令登记 Proxy Host 的主域名。前缀按 `edge.json` 的主域名补全，同一 Nginx server 的别名共享日志分类。
+**添加网站域名**。从主菜单选 `[w] → [1]`，输入 Proxy Host 的域名（如 `pan` 或 `vw.example.org`），再选 `[1] 普通站点`、`[2] API` 或 `[3] 订阅`。保存后列表会刷新，可以继续添加。选 `[2] 移除域名` 并输入域名即可撤销登记。前缀按 `edge.json` 的主域名补全，同一 Nginx server 的别名共享日志分类。对应 CLI 示例：
 
 ```bash
 sudo vpskit --site add pan --role status
@@ -203,11 +212,11 @@ sudo vpskit --site del feed
 
 普通站点 `status` 的 444 计入扫描封禁，`api` 和 `sub` 的 401/403 还计入凭证失败封禁。启用地区限制时，在该 Proxy Host 的 Advanced 中加入 `include /etc/vpskit-edge/ordinary.conf;`。删除登记后，需在面板移除这个 include 才会撤销该站地区限制。
 
-**存量主机升级**。执行 `sudo vpskit --edge-upgrade` 热加载站点分类和受管 jail。旧默认订阅列表会补上 `boost`，自定义列表沿用原配置。NPMplus Default Site 选 444，`boost.<主域名>` 的上游为 `http://subboost:3000`，在 Advanced 中更新仓库的 `subboost-guard.conf`。首次管理员建号完成后，可将 `/srv/stacks/09-subboost/.env` 和 `/srv/ops/ports.env` 中的 `SUBBOOST_SETUP_TOKEN` 都设为空值，在栈目录执行 `sudo docker compose up -d --no-deps subboost`，并删除 `/srv/README.md` 里的旧建号链接。
+**存量主机升级**。更新并安装工具箱后，从主菜单选 `[e] → [u]`（CLI 为 `sudo vpskit --edge-upgrade`）热加载站点分类和受管 jail。旧默认订阅列表会补上 `boost`，自定义列表沿用原配置。NPMplus Default Site 选 444，`boost.<主域名>` 的上游为 `http://subboost:3000`，在 Advanced 中更新仓库的 `subboost-guard.conf`。首次管理员建号完成后，可将 `/srv/stacks/09-subboost/.env` 和 `/srv/ops/ports.env` 中的 `SUBBOOST_SETUP_TOKEN` 都设为空值，在栈目录执行 `sudo docker compose up -d --no-deps subboost`，并删除 `/srv/README.md` 里的旧建号链接。
 
-受管的四个 jail 对回环、Tailscale 双栈及 `172.16.0.0/12` 豁免封禁。用 `sudo fail2ban-client get sshd ignoreip` 核对实际列表。Docker 转发规则由 `sudo vpskit -m firewall` 更新，公网 UDP 服务须先按**容器内目标端口**配置 UFW route allow。默认栈已由 `--init-srv` 放行 HY2、443/udp 和容器内的 STUN 3478/udp。第三方 ufw-docker 规则块继续由其所有者管理。上线后执行 `sudo vpskit --edge-audit`、`sudo vpskit --diagnose` 和 `sudo vpskit --audit` 核对实际端口、日志和内核规则。
+受管的四个 jail 对回环、Tailscale 双栈及 `172.16.0.0/12` 豁免封禁。用 `sudo fail2ban-client get sshd ignoreip` 核对实际列表。Docker 转发规则从主菜单 `[6] UFW 防火墙与 Fail2ban` 更新，公网 UDP 服务须先按**容器内目标端口**配置 UFW route allow。默认栈已由 `--init-srv` 放行 HY2、443/udp 和容器内的 STUN 3478/udp。第三方 ufw-docker 规则块继续由其所有者管理。上线后执行 `sudo vpskit --edge-audit`、`sudo vpskit --diagnose` 和 `sudo vpskit --audit` 核对实际端口、日志和内核规则。
 
-**存量主机接入 s-ui 扫描封禁**。已完成边缘迁移的 VPS 可以直接升级。在修复版仓库目录运行 `sudo ./vpskit.sh --install-cli`，再运行 `sudo vpskit --edge-upgrade`。升级会补齐 IPv4、IPv6 封禁集合并加载 `sui-reality-scan` jail。若旧容器仍在写 `json-file`，需将 02-s-ui 模板中整个 `logging` 段合入现有 Compose，再执行以下命令应用日志驱动。重建 s-ui 时已有代理连接会短暂中断。
+**存量主机接入 s-ui 扫描封禁**。已完成边缘迁移的 VPS 可以直接升级。在修复版仓库目录运行 `sudo ./vpskit.sh --install-cli`，再打开工具箱选 `[e] → [u]`。升级会补齐 IPv4、IPv6 封禁集合并加载 `sui-reality-scan` jail。若旧容器仍在写 `json-file`，需将 02-s-ui 模板中整个 `logging` 段合入现有 Compose，再执行以下命令应用日志驱动。重建 s-ui 时已有代理连接会短暂中断。
 
 ```bash
 sudo docker inspect -f '{{.HostConfig.LogConfig.Type}}' s-ui
@@ -223,16 +232,14 @@ sudo vpskit --edge-bans
 > **💡 双救援通道本地代理避坑提示**：若你的本地电脑开启了系统全局代理（连接本机 `s-ui` 节点），直接访问 Tailscale 私网地址（`100.64.0.0/10`）会被发往远端 `s-ui` 并触发 `ip_is_private -> reject`。请在本地代理客户端的分流规则中将 `100.64.0.0/10` 设为 `DIRECT` 直连。
 
 ### 4. 管理 Docker 容器端口公网暴露
-开启 `DOCKER-USER` 防护后：
-- **推荐做法**：容器绑定本地回环 `-p 127.0.0.1:8080:80`，由 NPMplus 反代（仅开放公网 `443`）。
-- **公网直连容器**：若需让外部直接访问 `-p 8080:80` 映射的容器（注意填写**容器内部目标端口** `80`）：
-  ```bash
-  # 放行容器目标端口 80/tcp
-  sudo vpskit --allow-docker-port 80/tcp
+从主菜单选 **`[p] 端口放行与撤销`**。面板展示 UFW 规则及运行中容器的端口映射。对 `8080->80/tcp`，Docker 目标端口填 `80/tcp`；对映射到容器内 STUN 的高位 UDP 端口，填 `3478/udp`。
 
-  # 撤销放行
-  sudo vpskit --deny-docker-port 80/tcp
-  ```
+| 目标 | 放行 | 撤销放行 |
+|---|---|---|
+| VPS 宿主机监听的端口 | `[1]` | `[4]` |
+| Docker 容器内的目标端口 | `[2]` | `[3]` |
+
+输入端口后面板会刷新。Docker 转发规则对同一目标端口和协议的转发流量生效。仅通过 NPMplus 提供访问的服务可继续绑定回环地址。脚本中可使用 `sudo vpskit --allow-docker-port 80/tcp` 和 `sudo vpskit --deny-docker-port 80/tcp`。
 
 ### 5. `03-cpa` NPMplus 反代鉴权与插件开荒指南
 

@@ -725,6 +725,54 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(ttl_out, "11h25m (41157s)|永久|45s")
 
+    def test_toolbox_domain_and_port_navigation(self):
+        for name in ("config", "lib", "modules"):
+            (self.root / name).symlink_to(REPO / name)
+        entry = (REPO / "vpskit.sh").read_text()
+        before, call = entry.rsplit('\nmain "$@"', 1)
+        self.assertFalse(call.strip())
+        # Keep the real dispatch and menus; replace host services and terminal input.
+        stubs = r"""
+VPSKIT_LOG_FILE="$VPSKIT_ROOT/test.log"
+require_root() { :; }
+detect_os() { :; }
+detect_virt() { :; }
+detect_ssh_state() { CURRENT_SSH_PORT=22; }
+_edge_print_dashboard() { :; }
+edge_cli() { echo "EDGE $*"; }
+ufw() {
+    echo "UFW $*"
+    [[ "$*" != "route allow proto tcp from any to any port 9999 comment VPSKit Docker 9999/tcp" ]]
+}
+docker() { echo "test-proxy 8080->80/tcp"; }
+prompt_input() {
+    local answer
+    IFS= read -r answer || exit 91
+    printf -v "$3" '%s' "${answer:-$2}"
+}
+main "$@"
+"""
+        script = self.root / "vpskit.sh"
+        script.write_text(before + "\n" + stubs)
+        selections = [
+            "w", "1", "pan", "", "1", "feed", "3", "2", "feed", "0",
+            "p", "2", "443/icmp", "2", "9999", "2", "3478/udp", "3", "3478/udp",
+            "1", "443/tcp", "4", "443/tcp", "0",
+            "e", "u", "d", "1", "api2", "2", "0", "p", "0", "0", "0",
+        ]
+        result = subprocess.run(["bash", str(script)], input="\n".join(selections) + "\n",
+                                text=True, capture_output=True, check=True, timeout=10)
+        for line in (
+            "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
+            "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
+            "UFW route allow proto udp from any to any port 3478 comment VPSKit Docker 3478/udp",
+            "UFW route delete allow proto udp from any to any port 3478",
+            "UFW allow 443/tcp", "UFW delete allow 443/tcp", "test-proxy 8080->80/tcp",
+        ):
+            self.assertIn(line, result.stdout.splitlines())
+        self.assertIn("无效的容器端口", result.stderr)
+        self.assertNotIn("已放行 Docker 容器公网转发规则 9999/tcp", result.stdout)
+
     def test_t16_diagnose_anomalies_and_five_layers(self):
         logs = self.root / "srv/logs/npmplus"
         logs.mkdir(parents=True, exist_ok=True)

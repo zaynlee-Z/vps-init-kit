@@ -50,6 +50,8 @@ done
 
 确认 `npmplus-scan` 的唯一 action 为 `vpskit-ufw-docker`，`sshd` 的为 `ufw`。比对当前每条活动 ticket 和单 IP UFW 规则。所给编号 [1]–[6] 和 [7]–[28] 仅是取证时刻的编号。手工同形规则无法由 UFW 自证所有权；如果现场与“无手工单 IP 封禁”的盘点有差异，先保留旧动作并独立确认归属。确认 Fail2ban 服务与命令行使用同一时区。NPMplus 的 America/New_York 并不决定宿主机 Fail2ban 的时区。
 
+已完成 C3 迁移的主机，更新工具箱后可运行 `sudo vpskit`，选 `[e] → [u]` 加载新版边缘规则。日常域名登记从主菜单 `[w]` 进入，端口放行与撤销从 `[p]` 进入。Docker 规则使用容器内目标端口，例如 STUN 填 `3478/udp`。
+
 ## C2　分别渲染、观察日志和管理路径
 
 ### 生成候选配置

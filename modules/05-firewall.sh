@@ -261,68 +261,74 @@ run_module_firewall() {
 }
 
 # 容器端口公网放行/撤销快捷函数 (封装 ufw route allow/delete)
-firewall_allow_docker_port() {
-    local spec="$1" # 如 80 或 443/tcp 或 53/udp
-    local port="${spec%/*}"
-    local proto="${spec#*/}"
-    [[ "$proto" == "$port" ]] && proto="tcp"
-
-    if ! is_valid_port "$port" || [[ ! "$proto" =~ ^(tcp|udp)$ ]]; then
-        die "端口格式无效: '${spec}'，示例: 80/tcp 或 443 或 51820/udp"
+# 输出规范的容器端口；未指定协议时与 CLI 保持一致，默认使用 TCP。
+_firewall_docker_port_spec() {
+    if [[ "$1" =~ ^0*([1-9][0-9]{0,4})(/(tcp|udp))?$ ]]; then
+        local port="${BASH_REMATCH[1]}" proto="${BASH_REMATCH[3]:-tcp}"
+        if is_valid_port "$port"; then
+            printf '%s/%s' "$port" "$proto"
+            return 0
+        fi
     fi
+    log_warn "无效的容器端口，请输入 1–65535，可附 /tcp 或 /udp。"
+    return 1
+}
 
-    ufw route allow proto "$proto" from any to any port "$port" comment "VPSKit Docker ${port}/${proto}"
-    log_ok "已放行 Docker 容器端口公网转发访问: ${port}/${proto}"
+firewall_allow_docker_port() {
+    local spec
+    spec="$(_firewall_docker_port_spec "$1")" || return 1
+    ufw route allow proto "${spec#*/}" from any to any port "${spec%/*}" comment "VPSKit Docker ${spec}" || return 1
+    log_ok "已放行 Docker 容器公网转发规则 ${spec}"
 }
 
 firewall_deny_docker_port() {
-    local spec="$1"
-    local port="${spec%/*}"
-    local proto="${spec#*/}"
-    [[ "$proto" == "$port" ]] && proto="tcp"
-
-    if ! is_valid_port "$port" || [[ ! "$proto" =~ ^(tcp|udp)$ ]]; then
-        die "端口格式无效: '${spec}'，示例: 80/tcp 或 443"
-    fi
-
-    ufw route delete allow proto "$proto" from any to any port "$port"
-    log_ok "已撤销 Docker 容器端口公网转发放行: ${port}/${proto}"
+    local spec
+    spec="$(_firewall_docker_port_spec "$1")" || return 1
+    ufw route delete allow proto "${spec#*/}" from any to any port "${spec%/*}" || return 1
+    log_ok "已撤销 Docker 容器公网转发规则 ${spec}"
 }
 
-# 交互式容器端口管理子菜单
 firewall_manage_docker_ports_menu() {
     require_root
-    log_step "UFW + Docker 容器端口公网放行管理"
-    printf '%s\n' "说明：开启 DOCKER-USER 防护后，docker run -p 8080:80 映射的【容器内部目标端口(如 80)】默认禁止外网直连。"
-    printf '%s\n' "      推荐优先使用 -p 127.0.0.1:8080:80 配合宿主机反代；若需公网直连容器，可在此放行容器目标端口。"
-    echo ""
-    ufw status numbered 2>/dev/null || true
-    echo ""
-    printf '  [1] 放行宿主机自身端口 (ufw allow <port>/<proto>)\n'
-    printf '  [2] 放行 Docker 容器内部端口公网访问 (ufw route allow ...)\n'
-    printf '  [3] 撤销 Docker 容器内部端口公网访问 (ufw route delete allow ...)\n'
-    printf '  [0] 返回主菜单\n'
-
-    local sub_choice="" spec=""
-    prompt_input "请选择操作" "0" sub_choice
-    case "$sub_choice" in
-        1)
-            prompt_input "请输入宿主机端口 (如 80/tcp 或 443/tcp)" "443/tcp" spec
-            ufw allow "$spec"
-            log_ok "已放行宿主机端口: ${spec}"
-            ;;
-        2)
-            prompt_input "请输入容器内部目标端口 (如映射 -p 8080:80 则填 80/tcp)" "80/tcp" spec
-            firewall_allow_docker_port "$spec"
-            ;;
-        3)
-            prompt_input "请输入要撤销放行的容器内部目标端口 (如 80/tcp)" "80/tcp" spec
-            firewall_deny_docker_port "$spec"
-            ;;
-        *)
-            return 0
-            ;;
-    esac
+    if ! command -v ufw >/dev/null; then
+        log_warn "未安装 UFW，可从主菜单 [6] 配置防火墙。"
+        return 0
+    fi
+    local sub_choice spec
+    while true; do
+        log_step "端口放行与撤销"
+        ufw status numbered || { log_warn "无法读取 UFW 状态。"; return 0; }
+        if command -v docker >/dev/null; then
+            docker ps --format 'table {{.Names}}\t{{.Ports}}' || log_warn "无法读取运行中容器的端口映射。"
+        fi
+        echo "  Docker 转发规则按容器内目标端口生效。例如 8080->80/tcp 应填 80/tcp，同一目标端口的其他容器也受此规则影响。"
+        echo "  [1] 放行宿主机端口    [2] 放行 Docker 目标端口"
+        echo "  [3] 撤销 Docker 放行   [4] 撤销宿主机放行"
+        echo "  [0] 返回上一级"
+        prompt_input "请选择端口操作" "0" sub_choice
+        case "$sub_choice" in
+            1|4)
+                prompt_input "宿主机端口及协议（如 443/tcp，留空取消）" "" spec
+                [[ -n "$spec" ]] || continue
+                if [[ "$sub_choice" == "1" ]]; then
+                    ufw allow "$spec" && log_ok "已添加宿主机放行规则 ${spec}"
+                else
+                    ufw delete allow "$spec" && log_ok "已撤销宿主机放行规则 ${spec}"
+                fi
+                ;;
+            2|3)
+                prompt_input "容器内目标端口（如 3478/udp，留空取消）" "" spec
+                [[ -n "$spec" ]] || continue
+                if [[ "$sub_choice" == "2" ]]; then
+                    firewall_allow_docker_port "$spec" || continue
+                else
+                    firewall_deny_docker_port "$spec" || continue
+                fi
+                ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效的端口操作" ;;
+        esac
+    done
 }
 
 # ==============================================================================

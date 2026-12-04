@@ -660,22 +660,40 @@ _edge_menu_lifecycle() {
     esac
 }
 
-_edge_menu_sites() {
-    _edge_run_ui --site list || return
+edge_menu_sites() {
     local op host role
-    prompt_input "域名防护操作 (add 添加 / del 移除 / 0 返回)" "0" op
-    case "$op" in
-        add|del) ;;
-        *) return 0 ;;
-    esac
-    prompt_input "NPMplus 站点的主域名或子域名前缀" "" host
-    [[ -n "$host" ]] || return 0
-    if [[ "$op" == "add" ]]; then
-        prompt_input "站点类型 (status 普通站 / api 接口 / sub 订阅)" "status" role
-        _edge_run_ui --site add "$host" --role "$role"
-    else
-        _edge_run_ui --site del "$host"
-    fi
+    while true; do
+        log_step "网站域名防护"
+        if ! _edge_run_ui --site list; then
+            log_warn "请检查 /srv/ops/edge.json；首次配置可从边缘菜单 [i] 进入初始化向导。"
+            return 0
+        fi
+        echo "  [1] 添加域名    [2] 移除域名    [0] 返回上一级"
+        prompt_input "请选择域名操作" "0" op
+        case "$op" in
+            1|add)
+                prompt_input "NPMplus 域名或子域名前缀（如 pan）" "" host
+                [[ -n "$host" ]] || continue
+                echo "  [1] 普通站点（444）    [2] API（444、401/403）    [3] 订阅（444、401/403）"
+                prompt_input "请选择站点类型" "1" role
+                case "$role" in
+                    1|status) role=status ;;
+                    2|api)    role=api ;;
+                    3|sub)    role=sub ;;
+                    0)        continue ;;
+                    *) log_warn "无效的站点类型"; continue ;;
+                esac
+                _edge_run_ui --site add "$host" --role "$role" || continue
+                ;;
+            2|del)
+                prompt_input "要移除的域名或子域名前缀" "" host
+                [[ -n "$host" ]] || continue
+                _edge_run_ui --site del "$host" || continue
+                ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效的域名操作" ;;
+        esac
+    done
 }
 
 # 模块 08 交互式总入口
@@ -693,6 +711,8 @@ run_module_edge_menu() {
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[d]%b 域名防护列表、添加与移除   %b(--site)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[p]%b 端口放行与撤销             %b(UFW 规则 / Docker 端口映射)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[u]%b 升级已启用的边缘防护       %b(--edge-upgrade)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[i]%b 新机向导：自动生成 edge.json %b(--edge-init-from-srv: 探测网卡/IP/ports.env)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 返回工具箱主菜单\n' "$C_RED" "$C_RESET"
         echo ""
@@ -714,7 +734,9 @@ run_module_edge_menu() {
             7) edge_menu_troubleshoot ;;
             8) _edge_menu_diagnostics ;;
             9) _edge_menu_lifecycle ;;
-            d|D) _edge_menu_sites || true ;;
+            d|D) edge_menu_sites ;;
+            p|P) firewall_manage_docker_ports_menu ;;
+            u|U) _edge_run_ui --edge-upgrade || true ;;
             i|I) edge_init_from_srv_wizard || true ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
