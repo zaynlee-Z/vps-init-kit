@@ -30,10 +30,10 @@ services:
         # 固定内网 IP，作为 NPMplus admin-rescue-guard.conf 严格校验的代理来源白名单
         ipv4_address: ${SUI_NET_IP:-172.22.0.20}
     logging:
-      driver: json-file
+      # 输出至宿主机 journald（保留 docker logs s-ui 与面板日志查看，受宿主机 100M 上限守护并直连 Fail2ban）
+      driver: journald
       options:
-        max-size: "10m"
-        max-file: "3"
+        tag: vpskit-s-ui
 
 networks:
   net_core:

@@ -33,7 +33,7 @@
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
    - **`09-subboost` 可视化订阅转换与私有模板库**：集成 [`SubBoost/subboost`](https://github.com/SubBoost/subboost) 官方镜像栈，将 PostgreSQL 数据库与定时刷新器锁死在无外网私有网桥 `net_subboost_internal`；对外通过 NPMplus + `subboost-guard.conf` 承载，兼顾**游客纯前端无状态转换**与**管理员加密多套模板库 + 托管订阅自动刷新**。
 7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
-   - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_ssh`（SSH 爆破）三组独立 TTL 动态封禁集，Web 封禁绝不连坐 SSH。
+   - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_proxy`（`s-ui` Reality 高频扫段脚本永久黑名单，保留 SSH 逃生）、`f2b_ssh`（SSH 爆破）四组独立动态封禁集。
    - **一键地区策略与高优先级白名单**：支持一键设为「仅开放中国大陆 `CN` + 白名单」（`--geo allow-only CN`）或按国家码灵活拉黑/解封（`--geo deny/allow`），受限及未知地区统一返回无缓存 `451`；手工来源白名单（`--wl add/del/list`，支持单 IP、规范 CIDR、DDNS 与 `--days` 自动到期撤权）**优先级高于地区限制**，可选 `--exempt` 额外豁免公网 Web 新连接的 DROP 情报。
    - **容器内三点探针熔断与隐私脱敏日志**：每次地区/白名单或 `Country.mmdb` 变更均先在容器内临时 Unix Socket 实测 `allow + deny + unknown` 三点探针（内置非 Anycast 探针池自动适配），探针通过才热切换生效；HTTP `alog` 仅落盘脱敏五元组（彻底剥离 URL 路径、Query、订阅后缀与凭证头），`451/429/499` 零误封。
    - **全集成交互式控制台**：直接运行 `sudo vpskit` 输入 `[e]`（或 `sudo vpskit -m edge`）即可通过可视化菜单完成地区开关、白名单增删、DROP 同步、封禁雷达解封、边缘审计及 C1–C3 迁移回滚，无需死记复杂命令。
@@ -181,8 +181,9 @@ sudo vpskit --wl del 203.0.113.8        # 撤除白名单条目
 # 3. 异常拦截排障、封禁雷达、一键解封与全盘安全合规审计
 sudo vpskit --diagnose                  # 一键扫描近期 451/444/401 异常日志并自动给出根因与放行命令
 sudo vpskit --diagnose <IP>             # 对指定 IP 执行五层全链路诊断 (Fail2ban/DROP/白名单/GeoIP 451/日志)
-sudo vpskit --bans                      # 可读化查看当前封禁集合 (guard/scan/ssh) 与剩余 TTL
+sudo vpskit --bans                      # 可读化查看当前封禁集合 (guard/scan/proxy/ssh) 与剩余 TTL
 sudo vpskit --unban self                # 一键解封当前 SSH 登录的本机 IP（或传指定 IP / all）
+sudo vpskit --edge-upgrade              # 在线运行态无损升级边缘 nftables 集合与 Fail2ban 规则
 sudo vpskit --edge-audit                # 单独执行边缘运行态审计（内核表/挂载隔离/探针/网关洗白）
 sudo vpskit --audit                     # 执行整机深度安全与 /srv + 08-edge 联合合规审计
 

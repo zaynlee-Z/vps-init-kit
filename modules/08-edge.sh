@@ -120,14 +120,14 @@ edge_show_bans_pretty() {
 
     echo ""
     if [[ -z "$raw" ]]; then
-        log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / ssh) 中。"
+        log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / proxy / ssh) 中。"
         log_info "提示：HTTP 451 属于地区限制（非封禁，不在此列表）；排查 451 / 444 / 连不上请用 [5] 或 vpskit --diagnose"
         return 0
     fi
 
     local total=0 caller_banned="false"
     local kind ip _ttl_word ttl label self_tag
-    printf '  %-24s %-30s %s\n' "封禁集合 (类型)" "被封禁 IP" "剩余封禁时长"
+    printf '  %-28s %-30s %s\n' "封禁集合 (类型)" "被封禁 IP" "剩余封禁时长"
     echo "  ----------------------------------------------------------------------"
     while read -r kind ip _ttl_word ttl; do
         [[ -z "${kind:-}" || -z "${ip:-}" ]] && continue
@@ -135,6 +135,7 @@ edge_show_bans_pretty() {
         case "$kind" in
             guard) label="guard (444 边界扫描拦截)" ;;
             scan)  label="scan  (401/403 鉴权探测)" ;;
+            proxy) label="proxy (Reality 扫段永久封禁)" ;;
             ssh)   label="ssh   (SSH 登录爆破拦截)" ;;
             *)     label="$kind" ;;
         esac
@@ -143,7 +144,7 @@ edge_show_bans_pretty() {
             self_tag=" ${C_RED}${C_BOLD}<-- ⚠️ 你当前的本机 IP！${C_RESET}"
             caller_banned="true"
         fi
-        printf '  %-24s %b%-30s%b %s%b\n' "$label" "$C_YELLOW" "$ip" "$C_RESET" "$(_edge_format_ttl "$ttl")" "$self_tag"
+        printf '  %-28s %b%-30s%b %s%b\n' "$label" "$C_YELLOW" "$ip" "$C_RESET" "$(_edge_format_ttl "$ttl")" "$self_tag"
     done <<< "$raw"
     echo ""
 
@@ -669,7 +670,7 @@ run_module_edge_menu() {
         printf '  %b[3]%b 添加手工来源白名单         %b(IP / CIDR / DDNS，优先于地区黑名单)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[4]%b 删除手工来源白名单         %b(支持按列表序号或 IP/域名撤权)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[5]%b 立即同步白名单与 DROP 情报 %b(--sync-whitelist & --sync-drop)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[6]%b 边缘封禁雷达与一键解封     %b(查 guard/scan/ssh 集合 TTL + 解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[6]%b 边缘封禁雷达与一键解封     %b(查 guard/scan/proxy/ssh 集合 TTL + 解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"

@@ -31,7 +31,7 @@ def main(argv):
         parser.add_argument("--finish", action="store_true")
     elif action == "edge-ticket":
         parser.add_argument("op", choices=["ban", "unban"])
-        parser.add_argument("kind", choices=["ssh", "guard", "scan"])
+        parser.add_argument("kind", choices=["ssh", "guard", "scan", "proxy"])
         parser.add_argument("address")
         parser.add_argument("seconds", type=int, nargs="?", default=0)
         parser.add_argument("start", type=float, nargs="?")
@@ -130,13 +130,15 @@ def main(argv):
             )
         return
     with lock(edge.state / "publish.lock"):
-        if action in ("sync-drop", "sync-whitelist", "edge-migrate"):
+        if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade"):
             require(
                 (edge.state / "enabled").exists() and not (edge.state / "rollback.json").exists(),
                 "edge inactive or rolling back",
             )
         if action == "edge-restore":
             edge.restore()
+        elif action == "edge-upgrade":
+            edge.upgrade_runtime()
         elif action == "edge-migrate":
             edge.migrate(args.commit)
         elif action == "edge-rollback":

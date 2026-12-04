@@ -139,9 +139,17 @@ def firewall(c):
         typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
         for prefix in ["drop", "source_exempt_web"]:
             sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
-        for jail in ["guard", "scan", "ssh"]:
+        for jail in ["guard", "scan", "proxy", "ssh"]:
             name = f"f2b_{jail}_v{v}"
             sets.append(nft_set(name, typ, flags="flags timeout; "))
+            if jail == "proxy":
+                bans.append(
+                    f"        fib daddr type local tcp dport != @ssh_ports {addr} saddr @{name} counter drop"
+                )
+                bans.append(
+                    f"        fib daddr type local meta l4proto udp {addr} saddr @{name} counter drop"
+                )
+                continue
             for proto in ["tcp"] if jail == "ssh" else ["tcp", "udp"]:
                 ports = "ssh_ports" if jail == "ssh" else f"ban_web_{proto}"
                 bans.append(

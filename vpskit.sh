@@ -119,6 +119,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
                                               独立运行态审计、按集合查封禁与解封
+  --edge-upgrade                              在线运行态无损升级 nftables 封禁集与 Fail2ban 规则 (如接入 Reality 防扫描)
   --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
@@ -498,7 +499,7 @@ main() {
             edge_init_from_srv_wizard "$@"
             return
             ;;
-        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--sync-whitelist|--sync-drop|--wl|--geo)
+        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--sync-whitelist|--sync-drop|--wl|--geo)
             trap - ERR
             edge_cli "$@"
             return

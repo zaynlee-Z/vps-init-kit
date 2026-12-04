@@ -37,7 +37,12 @@ from edge_policy import (
 TABLE = "inet vpskit_edge"
 MOUNT = "/etc/vpskit-edge"
 MMDB_MOUNT = "/etc/vpskit-geoip"
-JAILS = {"npmplus-guard": "guard", "npmplus-auth-scan": "scan", "sshd": "ssh"}
+JAILS = {
+    "npmplus-guard": "guard",
+    "npmplus-auth-scan": "scan",
+    "sui-reality-scan": "proxy",
+    "sshd": "ssh",
+}
 BOOT = "observation"
 PROBE_POOL = (
     ("CN", "223.5.5.5"),
@@ -62,6 +67,7 @@ FB = BASE / "templates/srv/fail2ban"
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
     {
+        "filter.d/sui-reality-scan.conf": FB / "filter-sui-reality-scan.conf",
         "action.d/vpskit-edge.conf": FB / "action-vpskit-edge.conf",
         "jail.d/99-vpskit-edge.local": FB / "jail-vpskit-edge.local",
     }
@@ -1138,7 +1144,8 @@ http {
                 (backup / str(i)).unlink(missing_ok=True)
         atomic(self.state / "migration.json", {"phase": "installing"})
 
-    def install_jails(self):
+    def _sync_fail2ban_overlay(self):
+        """Deploy Fail2ban filter/jail overlay, restart service, and verify edge action binding."""
         for p, raw in self.overlay().items():
             p.parent.mkdir(parents=True, exist_ok=True)
             atomic(p, raw, 0o644)
@@ -1157,6 +1164,37 @@ http {
                 if i == 24:
                     raise
                 time.sleep(0.4)
+
+    def upgrade_runtime(self):
+        """Atomically refresh live inet vpskit_edge sets/rules and Fail2ban jails on active hosts."""
+        c = self.conf()
+        rules = firewall(c)
+        saved = read_json(self.state / "drop-status.json", {}).get("active", {})
+        blocks = [n for fam in saved.values() for n in fam["networks"]]
+        prev = read_json(self.state / "policy.json", {})
+        exempt = prev.get("exempt", [])
+        version = prev.get("version")
+        prefix = f"delete table {TABLE}\n" if table_exists() else ""
+        batch = prefix + rules + static_batch("drop", blocks) + static_batch("source_exempt_web", exempt)
+        if version and (self.ng / "current").resolve().name != BOOT:
+            batch += revision_batch(version)
+        nft(batch, check=True)
+        nft(batch)
+        atomic(self.nftdir / "edge.nft", rules)
+        with lock(self.state / "tickets.lock"):
+            records = read_json(self.state / "handoff.json", [])
+            live = read_json(self.state / "tickets.json", {})
+            pairs = {(r["kind"], r["ip"]) for r in records}
+            for key in live:
+                kind, _, addr = key.partition("/")
+                if kind in JAILS.values() and addr:
+                    pairs.add((kind, addr))
+            for kind, addr in sorted(pairs):
+                self.write_ticket(kind, addr, live, int(time.time()))
+        self._sync_fail2ban_overlay()
+
+    def install_jails(self):
+        self._sync_fail2ban_overlay()
         self.replay_legacy()
         self.verify_handoff(read_json(self.state / "handoff.json", []))
         # Old actions can already have withdrawn their own rules on restart.
@@ -1669,7 +1707,7 @@ http {{
                     rem = "永久" if b["expiry"] == -1 else f"剩余 {max(0, round(b['expiry'] - time.time()))}s"
                     print(f"  1. 动态行为封禁 (Fail2ban) : [拦截!] 命中集合 f2b_{b['kind']}_v{ver_fam} ({rem}) -> 解封: vpskit --unban {addr}")
             else:
-                print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / ssh 封禁集合中")
+                print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / proxy / ssh 封禁集合中")
         except (RuntimeError, ValueError):
             print("  1. 动态行为封禁 (Fail2ban) : [跳过] inet vpskit_edge 表尚未加载")
 

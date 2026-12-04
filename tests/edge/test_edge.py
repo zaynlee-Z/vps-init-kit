@@ -182,7 +182,9 @@ class PolicyTests(unittest.TestCase):
         cfg = p.firewall(self.c)
         self.assertRegex(cfg, r"set intel_exempt_web_udp_v4 \{[^}]+; \}")
         self.assertNotRegex(cfg, r"set intel_exempt_web_udp_v4 [^}]*elements")
-        self.assertEqual(len(re.findall(r"set f2b_\w+ \{ type ipv[46]_addr; flags timeout; \}", cfg)), 6)
+        self.assertEqual(len(re.findall(r"set f2b_\w+ \{ type ipv[46]_addr; flags timeout; \}", cfg)), 8)
+        self.assertIn("tcp dport != @ssh_ports ip saddr @f2b_proxy_v4 counter drop", cfg)
+        self.assertIn("meta l4proto udp ip6 saddr @f2b_proxy_v6 counter drop", cfg)
 
     def test_t05_t08_routing_and_admin_guards(self):
         routing = json.loads((REPO / "templates/srv/s-ui-snippets/routing-and-warp.json").read_text())[
@@ -202,7 +204,7 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("$http_x_forwarded_for", s)
             self.assertNotIn("ordinary.conf", s)
             self.assertIn("$vpskit_peer", s)
-        self.assertEqual(len(list((REPO / "templates/srv/stacks").glob("*/compose.yaml"))), 9)
+        self.assertEqual(len(list((REPO / "templates/srv/stacks").glob("*/compose.yaml"))), 10)
         custom = dict(self.c, status_sites=["kom"], api_sites=["api", "api2.example.org"])
         p.config(custom)
         custom_http = rt.base_http(
@@ -888,6 +890,69 @@ class PolicyTests(unittest.TestCase):
             summary = json.loads(cli_out)
             self.assertEqual(summary["wan"], ["ens7"])
             self.assertTrue((Path(tmp2) / "srv/ops/edge.json").exists())
+
+    def test_t18_sui_reality_scan_filter_and_live_upgrade(self):
+        fb = REPO / "templates/srv/fail2ban"
+        filt = configparser.ConfigParser()
+        filt.read(fb / "filter-sui-reality-scan.conf")
+        pat = filt["Definition"]["failregex"].replace("<ADDR>", r"(?P<addr>[0-9A-Fa-f:.]+)")
+        date = filt["Definition"]["datepattern"]
+        self.assertTrue(date.startswith("^"))
+
+        bad_lines = [
+            ("2026/12/03 22:56:01 ERROR - inbound/vless[us_reality] process connection from 198.51.100.42:26095: TLS handshake: REALITY: processed invalid connection", "198.51.100.42"),
+            ("2026/12/03 22:56:01 ERROR - inbound/vless[us_reality] process connection from [2001:db8::9]:26095: TLS handshake: REALITY: processed invalid connection", "2001:db8::9"),
+        ]
+        for line, expected_addr in bad_lines:
+            m_full = re.fullmatch(pat, line)
+            self.assertIsNotNone(m_full)
+            self.assertEqual(m_full["addr"], expected_addr)
+            stripped = line.split(" ", 2)[2]
+            m_stripped = re.fullmatch(pat, stripped)
+            self.assertIsNotNone(m_stripped)
+            self.assertEqual(m_stripped["addr"], expected_addr)
+
+        noise_lines = [
+            "2026/12/03 10:22:45 ERROR - inbound/vless[us_reality] process connection from 198.51.100.2:55164: mux connection closed: read frame header: EOF",
+            "2026/12/03 18:38:26 ERROR - connection connection download closed: stream 1652 canceled by remote with error code 0",
+        ]
+        for line in noise_lines:
+            self.assertIsNone(re.fullmatch(pat, line))
+
+        jails = configparser.ConfigParser()
+        jails.read(fb / "jail-vpskit-edge.local")
+        sec = jails["sui-reality-scan"]
+        self.assertEqual(sec["enabled"], "true")
+        self.assertEqual(sec["backend"], "systemd")
+        self.assertEqual(sec["journalmatch"], "CONTAINER_NAME=s-ui")
+        self.assertEqual(sec["action"], "vpskit-edge[kind=proxy]")
+        self.assertEqual(sec["bantime"], "-1")
+        self.assertEqual(sec["maxretry"], "15")
+        self.assertEqual(sec["findtime"], "20s")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            e = rt.Edge(Path(tmp))
+            e.render(CFG)
+            (e.state / "enabled").write_text("1\n")
+            p.atomic(e.state / "tickets.json", {"proxy/203.0.113.50": -1})
+            nft_calls = []
+
+            def fake_upgrade_run(*args, **kw):
+                if args[:3] == ("nft", "-j", "list"):
+                    return json.dumps({"nftables": [{"table": {"family": "inet", "name": "vpskit_edge"}}]})
+                if args[:2] == ("fail2ban-client", "get"):
+                    return "vpskit-edge\n"
+                return ""
+
+            with (
+                patch.object(rt, "run", side_effect=fake_upgrade_run),
+                patch.object(rt, "nft", side_effect=lambda batch, check=False: nft_calls.append(batch)),
+            ):
+                e.upgrade_runtime()
+
+            self.assertTrue(any("delete table inet vpskit_edge" in b and "f2b_proxy_v4" in b for b in nft_calls))
+            self.assertTrue(any("add element inet vpskit_edge f2b_proxy_v4 { 203.0.113.50 }" in b for b in nft_calls))
+            self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
 
 
 if __name__ == "__main__":
