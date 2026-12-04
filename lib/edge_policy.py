@@ -122,7 +122,16 @@ def nft_set(name, kind, values=(), flags=""):
     )
 
 
-def firewall(c):
+def proxy_drop_rules(v):
+    addr = "ip" if v == 4 else "ip6"
+    source = f"{addr} saddr @f2b_proxy_v{v} counter drop"
+    return (
+        f"fib daddr type local tcp dport != @ssh_ports {source}",
+        f"fib daddr type local meta l4proto udp {source}",
+    )
+
+
+def firewall(c, *, include_proxy=True):
     sets = [
         nft_set("policy_revision", "mark"),
         nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
@@ -140,15 +149,12 @@ def firewall(c):
         for prefix in ["drop", "source_exempt_web"]:
             sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
         for jail in ["guard", "scan", "proxy", "ssh"]:
+            if jail == "proxy" and not include_proxy:
+                continue
             name = f"f2b_{jail}_v{v}"
             sets.append(nft_set(name, typ, flags="flags timeout; "))
             if jail == "proxy":
-                bans.append(
-                    f"        fib daddr type local tcp dport != @ssh_ports {addr} saddr @{name} counter drop"
-                )
-                bans.append(
-                    f"        fib daddr type local meta l4proto udp {addr} saddr @{name} counter drop"
-                )
+                bans.extend("        " + rule for rule in proxy_drop_rules(v))
                 continue
             for proto in ["tcp"] if jail == "ssh" else ["tcp", "udp"]:
                 ports = "ssh_ports" if jail == "ssh" else f"ban_web_{proto}"

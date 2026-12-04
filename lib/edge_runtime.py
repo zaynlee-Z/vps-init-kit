@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import re
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -27,6 +28,7 @@ from edge_policy import (
     parse_bans,
     parse_ip_addr_json,
     parse_ports_env,
+    proxy_drop_rules,
     read_json,
     require,
     sha,
@@ -257,13 +259,16 @@ class Edge:
                 if c
                 else base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
             )
+            rules = firewall(c) if c else None
             if (self.state / "enabled").exists():
                 require(
-                    self.ng.joinpath("http-base.conf").read_text() == site
-                    and c
-                    and self.nftdir.joinpath("edge.nft").read_text() == firewall(c),
+                    c and self.ng.joinpath("http-base.conf").read_text() == site,
                     "active topology changed; coordinate C2/C3 reconfiguration",
                 )
+                snapshot = self.firewall_snapshot(c, rules)
+                if snapshot != rules:
+                    print("现有防火墙快照可升级。运行 sudo vpskit --edge-upgrade 接入 s-ui 扫描封禁。", file=sys.stderr)
+                rules = snapshot
             atomic(self.ng / "http-base.conf", site, 0o644)
             # Before C3 a mounted ordinary guard is inert and requires no MMDB.
             atomic(
@@ -276,8 +281,16 @@ class Edge:
             atomic(self.base / "npmplus.logrotate", (TPL / "logrotate/npmplus").read_bytes())
             shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
             if c:
-                atomic(self.nftdir / "edge.nft", firewall(c))
+                atomic(self.nftdir / "edge.nft", rules)
                 atomic(self.ops / "edge.json", c)
+
+    def firewall_snapshot(self, c, rules):
+        snapshot = (self.nftdir / "edge.nft").read_text()
+        require(
+            snapshot == rules or snapshot == firewall(c, include_proxy=False),
+            "active topology changed; coordinate C2/C3 reconfiguration",
+        )
+        return snapshot
 
     def conf(self):
         return config(read_json(self.ops / "edge.json"))
@@ -433,8 +446,7 @@ class Edge:
             atomic(marker, "1\n")
             (self.state / "restoring").unlink(missing_ok=True)
             return
-        rules = firewall(c)
-        require((self.nftdir / "edge.nft").read_text() == rules, "snapshot/topology mismatch")
+        rules = self.firewall_snapshot(c, firewall(c))
         saved = read_json(self.state / "drop-status.json", {}).get("active", {})
         blocks = [n for fam in saved.values() for n in fam["networks"]]
         # New boot starts with zero intelligence exceptions. Clip the active
@@ -1144,14 +1156,22 @@ http {
                 (backup / str(i)).unlink(missing_ok=True)
         atomic(self.state / "migration.json", {"phase": "installing"})
 
-    def _sync_fail2ban_overlay(self):
-        """Deploy Fail2ban filter/jail overlay, restart service, and verify edge action binding."""
-        for p, raw in self.overlay().items():
+    def _sync_fail2ban_overlay(self, *, upgrade=False):
+        """Install managed configuration and verify the live jail bindings."""
+        if upgrade:
+            names = ("filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local")
+            overlay = {self.etc / "fail2ban" / name: FILES[name].read_bytes() for name in names}
+        else:
+            overlay = self.overlay()
+        for p, raw in overlay.items():
             p.parent.mkdir(parents=True, exist_ok=True)
             atomic(p, raw, 0o644)
         run("fail2ban-client", "-t")
-        run("systemctl", "daemon-reload")
-        run("systemctl", "restart", "fail2ban")
+        if upgrade:
+            run("fail2ban-client", "reload", "--if-exists", "sui-reality-scan")
+        else:
+            run("systemctl", "daemon-reload")
+            run("systemctl", "restart", "fail2ban")
         for i in range(25):
             try:
                 for jail in JAILS:
@@ -1166,32 +1186,41 @@ http {
                 time.sleep(0.4)
 
     def upgrade_runtime(self):
-        """Atomically refresh live inet vpskit_edge sets/rules and Fail2ban jails on active hosts."""
+        """Add the proxy ban sets and rules to the owned table in one nft transaction."""
         c = self.conf()
         rules = firewall(c)
-        saved = read_json(self.state / "drop-status.json", {}).get("active", {})
-        blocks = [n for fam in saved.values() for n in fam["networks"]]
-        prev = read_json(self.state / "policy.json", {})
-        exempt = prev.get("exempt", [])
-        version = prev.get("version")
-        prefix = f"delete table {TABLE}\n" if table_exists() else ""
-        batch = prefix + rules + static_batch("drop", blocks) + static_batch("source_exempt_web", exempt)
-        if version and (self.ng / "current").resolve().name != BOOT:
-            batch += revision_batch(version)
-        nft(batch, check=True)
-        nft(batch)
+        snapshot = self.firewall_snapshot(c, rules)
+        phase = self.state / "migration.json"
+        migration = read_json(phase, {})
+        if snapshot != rules and migration.get("phase") == "active" and not migration.get("pre_proxy_backup"):
+            # Pre-proxy migrations numbered their backups before the new filter existed.
+            # Keep those slots and save the newly managed filter separately.
+            proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
+            extra = self.state / "legacy-overlay/sui-reality-scan.conf"
+            if proxy.exists():
+                extra.parent.mkdir(mode=0o700, exist_ok=True)
+                atomic(extra, proxy.read_bytes())
+            else:
+                extra.unlink(missing_ok=True)
+            migration["pre_proxy_backup"] = True
+            atomic(phase, migration)
+        # Terse output omits elements, including potentially large DROP lists.
+        objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
+        sets = {obj["set"]["name"] for obj in objects if "set" in obj}
+        commands = []
+        for v in FAMILIES:
+            name = f"f2b_proxy_v{v}"
+            if name not in sets:
+                commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags timeout; }}")
+                commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in proxy_drop_rules(v))
+        if commands:
+            nft("\n".join(commands))
         atomic(self.nftdir / "edge.nft", rules)
-        with lock(self.state / "tickets.lock"):
-            records = read_json(self.state / "handoff.json", [])
-            live = read_json(self.state / "tickets.json", {})
-            pairs = {(r["kind"], r["ip"]) for r in records}
-            for key in live:
-                kind, _, addr = key.partition("/")
-                if kind in JAILS.values() and addr:
-                    pairs.add((kind, addr))
-            for kind, addr in sorted(pairs):
-                self.write_ticket(kind, addr, live, int(time.time()))
-        self._sync_fail2ban_overlay()
+        if migration.get("phase") == "active":
+            self._sync_fail2ban_overlay(upgrade=True)
+            print("sui-reality-scan 已启用，从 s-ui 容器的 journald 日志计数。")
+        else:
+            print("已更新封禁集合。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入 s-ui。")
 
     def install_jails(self):
         self._sync_fail2ban_overlay()
@@ -1249,8 +1278,14 @@ http {
             if phase.exists():
                 backup = self.state / "legacy-overlay"
                 require(backup.is_dir(), "missing legacy overlay backup")
-                for i, p in enumerate(self.overlay()):
-                    old = backup / str(i)
+                paths = list(self.overlay())
+                backups = {}
+                if read_json(phase).get("pre_proxy_backup"):
+                    proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
+                    paths.remove(proxy)
+                    backups[proxy] = backup / "sui-reality-scan.conf"
+                backups.update({p: backup / str(i) for i, p in enumerate(paths)})
+                for p, old in backups.items():
                     if old.exists():
                         atomic(p, old.read_bytes(), 0o644)
                     else:

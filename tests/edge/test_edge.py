@@ -891,7 +891,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(summary["wan"], ["ens7"])
             self.assertTrue((Path(tmp2) / "srv/ops/edge.json").exists())
 
-    def test_t18_sui_reality_scan_filter_and_live_upgrade(self):
+    def test_t18_sui_reality_scan_filter(self):
         fb = REPO / "templates/srv/fail2ban"
         filt = configparser.ConfigParser()
         filt.read(fb / "filter-sui-reality-scan.conf")
@@ -907,6 +907,8 @@ class PolicyTests(unittest.TestCase):
             m_full = re.fullmatch(pat, line)
             self.assertIsNotNone(m_full)
             self.assertEqual(m_full["addr"], expected_addr)
+            journal_line = f"vps vpskit-s-ui[771]: {line}\r"
+            self.assertEqual(re.fullmatch(pat, journal_line)["addr"], expected_addr)
             stripped = line.split(" ", 2)[2]
             m_stripped = re.fullmatch(pat, stripped)
             self.assertIsNotNone(m_stripped)
@@ -924,35 +926,74 @@ class PolicyTests(unittest.TestCase):
         sec = jails["sui-reality-scan"]
         self.assertEqual(sec["enabled"], "true")
         self.assertEqual(sec["backend"], "systemd")
-        self.assertEqual(sec["journalmatch"], "CONTAINER_NAME=s-ui")
+        self.assertEqual(filt["Definition"]["journalmatch"], "CONTAINER_NAME=s-ui")
         self.assertEqual(sec["action"], "vpskit-edge[kind=proxy]")
         self.assertEqual(sec["bantime"], "-1")
         self.assertEqual(sec["maxretry"], "15")
         self.assertEqual(sec["findtime"], "20s")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            e = rt.Edge(Path(tmp))
-            e.render(CFG)
-            (e.state / "enabled").write_text("1\n")
-            p.atomic(e.state / "tickets.json", {"proxy/203.0.113.50": -1})
-            nft_calls = []
+        if shutil.which("fail2ban-regex"):
+            sample = self.root / "sui.log"
+            lines = [line for line, _ in bad_lines] + noise_lines
+            sample.write_text("".join(f"vps vpskit-s-ui[771]: {line}\n" for line in lines))
+            ips = subprocess.check_output(
+                ["fail2ban-regex", "-o", "ip", str(sample), str(fb / "filter-sui-reality-scan.conf")],
+                text=True,
+            )
+            self.assertEqual(ips.splitlines(), [ip for _, ip in bad_lines])
 
-            def fake_upgrade_run(*args, **kw):
-                if args[:3] == ("nft", "-j", "list"):
-                    return json.dumps({"nftables": [{"table": {"family": "inet", "name": "vpskit_edge"}}]})
-                if args[:2] == ("fail2ban-client", "get"):
-                    return "vpskit-edge\n"
-                return ""
+    def test_sui_upgrade_from_active_pre_proxy_snapshot(self):
+        e = self.edge
+        snapshot = e.nftdir / "edge.nft"
+        current = snapshot.read_text()
+        # The previous release had exactly the same rules except for the proxy sets/rules.
+        legacy = "".join(line for line in current.splitlines(True) if "f2b_proxy_" not in line)
+        snapshot.write_text(legacy)
+        (e.state / "enabled").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as notice:
+            e.render()
+        self.assertIn("--edge-upgrade", notice.getvalue())
+        self.assertEqual(snapshot.read_text(), legacy)
+        proposed = self.root / "change.json"
+        p.atomic(proposed, dict(self.c, ssh_tcp=[2223]))
+        with self.assertRaisesRegex(ValueError, "active topology changed"):
+            e.render(proposed)
+        self.assertEqual(snapshot.read_text(), legacy)
 
-            with (
-                patch.object(rt, "run", side_effect=fake_upgrade_run),
-                patch.object(rt, "nft", side_effect=lambda batch, check=False: nft_calls.append(batch)),
-            ):
-                e.upgrade_runtime()
+        live_sets = []
 
-            self.assertTrue(any("delete table inet vpskit_edge" in b and "f2b_proxy_v4" in b for b in nft_calls))
-            self.assertTrue(any("add element inet vpskit_edge f2b_proxy_v4 { 203.0.113.50 }" in b for b in nft_calls))
+        def run(*args, **kw):
+            if args[0] == "nft":
+                return json.dumps({"nftables": live_sets})
+            if args[-1] == "actions":
+                return "vpskit-edge"
+            return ""
+
+        p.atomic(e.state / "migration.json", {"phase": "active"})
+        backup = e.state / "legacy-overlay"
+        backup.mkdir()
+        (backup / "2").write_text("previous action")
+        (e.etc / "fail2ban/action.d").mkdir(parents=True)
+        with patch.object(rt, "run", side_effect=run) as calls, patch.object(rt, "nft") as nft:
+            e.upgrade_runtime()
+            nft.assert_called_once()
+            commands = nft.call_args.args[0].splitlines()
+            self.assertEqual(len(commands), 6)
+            for v in (4, 6):
+                name = f"f2b_proxy_v{v}"
+                self.assertIn(f"add set inet vpskit_edge {name} {{ type ipv{v}_addr; flags timeout; }}", commands)
+                for rule in p.proxy_drop_rules(v):
+                    self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
+                live_sets.append({"set": {"name": name}})
+            self.assertEqual(snapshot.read_text(), current)
+            e.upgrade_runtime()
+            nft.assert_called_once()
+            calls.assert_any_call("fail2ban-client", "reload", "--if-exists", "sui-reality-scan")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
+            with patch.object(e, "bans", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+                e.rollback(False, False)
+            self.assertEqual((e.etc / "fail2ban/action.d/vpskit-edge.conf").read_text(), "previous action")
+            self.assertFalse((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").exists())
 
 
 if __name__ == "__main__":

@@ -33,7 +33,6 @@ bantime.maxtime = 4w
 [sui-reality-scan]
 enabled = true
 backend = systemd
-journalmatch = CONTAINER_NAME=s-ui
 filter = sui-reality-scan
 action = vpskit-edge[kind=proxy]
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 172.16.0.0/12

@@ -191,6 +191,19 @@ sudo vpskit --audit                     # 执行整机深度安全与 /srv + 08-
 sudo vpskit --npm-reset-pw
 ```
 
+**存量主机接入 s-ui 扫描封禁**。已完成边缘迁移的 VPS 可以直接升级。在修复版仓库目录运行 `sudo ./vpskit.sh --install-cli`，再运行 `sudo vpskit --edge-upgrade`。升级会补齐 IPv4、IPv6 封禁集合并加载 `sui-reality-scan` jail。若旧容器仍在写 `json-file`，需将 02-s-ui 模板中整个 `logging` 段合入现有 Compose，再执行以下命令应用日志驱动。重建 s-ui 时已有代理连接会短暂中断。
+
+```bash
+sudo docker inspect -f '{{.HostConfig.LogConfig.Type}}' s-ui
+# 旧驱动切换到 journald 后，应用 Compose 变更
+sudo docker compose -f /srv/stacks/02-s-ui/compose.yaml up -d --no-deps s-ui
+sudo journalctl CONTAINER_NAME=s-ui -n 5 --no-pager
+sudo fail2ban-client status sui-reality-scan
+sudo vpskit --edge-bans
+```
+
+同一来源 IP 在 20 秒内累计 15 次 `REALITY: processed invalid connection` 会进入永久 `proxy` 封禁集，SSH 端口保留。普通连接断开或 EOF 不计数。
+
 > **💡 双救援通道本地代理避坑提示**：若你的本地电脑开启了系统全局代理（连接本机 `s-ui` 节点），直接访问 Tailscale 私网地址（`100.64.0.0/10`）会被发往远端 `s-ui` 并触发 `ip_is_private -> reject`。请在本地代理客户端的分流规则中将 `100.64.0.0/10` 设为 `DIRECT` 直连。
 
 ### 4. 管理 Docker 容器端口公网暴露
