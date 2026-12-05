@@ -84,6 +84,8 @@ CLI_PUBKEY=""
 CLI_PUBKEY_GITHUB=""
 CLI_CREATE_USER=""
 CLI_SSH_USER=""
+CLI_SSH_MANAGE_USER=""
+CLI_SSH_PASSWORD_LOCK="false"
 CLI_PERMIT_ROOT=""
 CLI_TIMEZONE=""
 CLI_SWAP_MB=""
@@ -136,6 +138,10 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
   --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
+  --passwd-root                            交互式修改 root 密码（su - 使用，SSH 公钥认证不变）
+  --passwd-ssh-user [username] [--lock]      设置/修改/锁定本地密码（默认受管 SSH 用户）
+  --rename-ssh-user <username>              安全重命名或切换 SSH 专用用户
+  --ssh-user-manage                        SSH 用户与密码管理菜单
   --audit                                   运行深度安全与 /srv 架构合规审计（检测野生监听进程、双栈防绕过、权限与内网 IP）
   --allow-docker-port <port[/tcp|/udp]>     通过 UFW 放行 Docker 容器内部目标端口公网访问 (如 80/tcp)
   --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行
@@ -294,6 +300,34 @@ parse_args() {
                 CLI_PUBKEY_GITHUB="${2:-}"
                 shift 2
                 ;;
+            --passwd-root)
+                ACTION_MODE="passwd-root"
+                shift
+                ;;
+            --passwd-ssh-user)
+                ACTION_MODE="passwd-ssh-user"
+                CLI_SSH_MANAGE_USER=""
+                if [[ $# -gt 1 && "$2" != -* ]]; then
+                    CLI_SSH_MANAGE_USER="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --lock)
+                CLI_SSH_PASSWORD_LOCK="true"
+                shift
+                ;;
+            --rename-ssh-user)
+                ACTION_MODE="rename-ssh-user"
+                CLI_SSH_MANAGE_USER="${2:-}"
+                [[ -n "$CLI_SSH_MANAGE_USER" && "$CLI_SSH_MANAGE_USER" != -* ]] || die "--rename-ssh-user 需要指定用户名"
+                shift 2
+                ;;
+            --ssh-user-manage)
+                ACTION_MODE="ssh-user-manage"
+                shift
+                ;;
             --ssh-logs)
                 ACTION_MODE="ssh-logs"
                 shift
@@ -377,6 +411,9 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ "$CLI_SSH_PASSWORD_LOCK" == true && "$ACTION_MODE" != passwd-ssh-user ]]; then
+        die "--lock 仅用于 --passwd-ssh-user"
+    fi
 }
 
 # 一键标准开荒全流程（使用统一会话快照点，支持整体回滚）
@@ -446,7 +483,8 @@ run_interactive_menu() {
         printf '  %b[c]%b CPA 只读插件同步与校验  %b(--cpa-plugins: SHA256 强校验拉取并锁死 root:20030)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[w]%b 网站域名防护            %b(查看、添加或移除 NPMplus 域名)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[p]%b 端口放行与撤销          %b(UFW 规则 / Docker 端口映射)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        echo "  [l] SSH 连接与 su/sudo 提权日志 (--ssh-logs)"
+        printf '  %b[u]%b SSH 用户与密码管理    %b(--ssh-user-manage / --passwd-root / --rename-ssh-user)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[l]%b SSH 连接与提权日志    %b(--ssh-logs: 密钥指纹/失败探测/su/wtmpdb)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b 查看服务器全景状态看板  %b(99-status)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[r]%b 备份快照查看与一键回滚  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[i]%b 注册全局快捷命令 (vpskit)%b(/usr/local/bin/vpskit)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -487,6 +525,7 @@ run_interactive_menu() {
             c|C) srv_cpa_sync_plugins ;;
             w|W) edge_menu_sites ;;
             p|P) firewall_manage_docker_ports_menu ;;
+            u|U) ssh_manage_users_menu ;;
             l|L) ssh_show_connection_logs ;;
             9) run_module_status ;;
             r|R)
@@ -551,6 +590,22 @@ main() {
                 audit)       run_module_security_audit ;;
                 *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
             esac
+            ;;
+        passwd-root)
+            require_root
+            ssh_change_root_password
+            ;;
+        passwd-ssh-user)
+            require_root
+            ssh_passwd_jump_user "$CLI_SSH_MANAGE_USER"
+            ;;
+        rename-ssh-user)
+            require_root
+            ssh_rename_jump_user "$CLI_SSH_MANAGE_USER"
+            ;;
+        ssh-user-manage)
+            require_root
+            ssh_manage_users_menu
             ;;
         ssh-logs)
             require_root

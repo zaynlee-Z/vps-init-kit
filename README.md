@@ -18,7 +18,7 @@
    - 使用 `jq` 非破坏性合并 `/etc/docker/daemon.json`，自动注入容器日志大小上限（`10m` x `3`）与 `live-restore`。
 4. **SSH 零失联加固与满配防火墙 (`04-security.sh` + `05-firewall.sh`)**
    - **专用 SSH 用户隔离**：默认使用 `sshgate`（`--ssh-user` 可指定，`--create-user` 为兼容别名），不授予 sudo/docker 等特权组；登录后通过 `su -` 和 root 密码提权，PAM 仅允许 `sshsu` 组。公网默认 `PermitRootLogin no`，Tailscale/回环保留 root 密钥救援；详见 [SSH 隔离与救援](docs/ssh-isolation.md)。
-   - **连接记录与主机加固**：`vpskit --ssh-logs` 或菜单 `[l]` 查看 SSH 密钥指纹、失败探测与 su/sudo 日志；收紧机密目录权限并启用内核防泄露、`/proc hidepid=2`（容器跳过内核设置）。
+   - **用户/密码管理与连接审计**：菜单 `[u]`（`--ssh-user-manage`）及 `--passwd-root` / `--passwd-ssh-user` / `--rename-ssh-user` 支持随时改密或零失联切换登录名；`vpskit --ssh-logs` 或菜单 `[l]` 查看 SSH 密钥指纹、失败探测与 su/sudo 日志（兼容 Debian 13 `wtmpdb`/`lslogins`/`lastlog2`）；收紧机密目录权限并启用内核防泄露、`/proc hidepid=2`（容器跳过内核设置）。
    - **兼容保留 `cloud-init`**：通过 `00-vpskit-hardening.conf` 最高优先级覆盖及 `/etc/cloud/cloud.cfg.d/99-vpskit-ssh.cfg`（`ssh_pwauth: false`）防止云平台重启重置密码开关；自动处理 `ssh.socket` 端口劫持。
    - **UFW + Docker 双栈防绕过**：向 `/etc/ufw/after.rules` 与 `/etc/ufw/after6.rules` 幂等注入 IPv4/IPv6 `DOCKER-USER` 链防护规则，彻底解决 `docker run -p` 绕过 UFW 裸奔公网的问题。
    - **Fail2ban 分层封禁**：基础 SSH jail 使用 systemd；按 C1–C3 切换后，guard、auth-scan、sshd 分别使用独立的 nft 超时集合。迁移工具接管旧 vpskit-ufw-docker 和 sshd UFW 封禁。

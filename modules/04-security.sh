@@ -24,6 +24,14 @@ run_module_security() {
     esac
     backup_init_session "security"
 
+    # Trixie moved login accounting out of util-linux; optional when offline.
+    local package
+    for package in wtmpdb libpam-wtmpdb lastlog2 libpam-lastlog2; do
+        if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
+            apt_install_safe "$package" || true
+        fi
+    done
+
     detect_ssh_state
     detect_network
     local old_port="$CURRENT_SSH_PORT"
@@ -94,6 +102,8 @@ run_module_security() {
         return 1
     fi
 
+    _ssh_retire_previous_user "${SSH_PREVIOUS_JUMP_USER:-}" "$SSH_JUMP_USER"
+
     # 10. 验证通过：清理旧 22 过渡端口，启动绑定新端口的 Fail2ban
     ACTIVE_SSH_PORT="$target_port"
     CURRENT_SSH_PORT="$target_port"
@@ -142,6 +152,7 @@ _setup_ssh_keys() {
     local ssh_dir="${user_home}/.ssh"
     local auth_file="${ssh_dir}/authorized_keys"
     [[ ! -L "$ssh_dir" && ! -L "$auth_file" ]] || die "拒绝修改符号链接 SSH 密钥目录/文件: $auth_file"
+    backup_register_target "$auth_file"
     install -d -m 0700 -o "$owner" -g "$owner" "$ssh_dir"
 
     local new_keys=""
@@ -185,7 +196,6 @@ _setup_ssh_keys() {
     fi
 
     if [[ -n "$new_keys" ]]; then
-        backup_register_target "$auth_file"
         (umask 077; touch "$auth_file")
         chmod 0600 "$auth_file"
         # 逐行去重追加有效公钥
@@ -243,6 +253,86 @@ _ssh_valid_account_name() {
     esac
 }
 
+# Only the global AllowUsers rule identifies the managed jump account.
+_ssh_current_jump_user() {
+    local config=/etc/ssh/sshd_config.d/00-vpskit-hardening.conf
+    [[ -r "$config" ]] || return 0
+    awk 'tolower($1) == "match" {exit}
+         tolower($1) == "allowusers" {print $2; exit}' "$config"
+}
+
+_ssh_backup_accounts() {
+    local file
+    for file in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/subuid /etc/subgid; do
+        backup_register_target "$file"
+        backup_register_target "${file}-"
+    done
+}
+
+ssh_change_root_password() {
+    [[ "${NON_INTERACTIVE:-false}" != true ]] || die "修改 root 密码需要交互终端，请移除 --non-interactive。"
+    log_info "SSH 公钥认证不受影响；su - 使用此 root 密码。"
+    while true; do
+        if passwd root && [[ "$(passwd -S root | awk '{print $2}')" == P ]]; then
+            log_ok "root 密码已更新。"
+            return 0
+        fi
+        log_warn "root 密码设置未成功或仍锁定，请重试。"
+    done
+}
+
+ssh_passwd_jump_user() {
+    local target_user="" lock="${CLI_SSH_PASSWORD_LOCK:-false}" arg choice=""
+    for arg in "$@"; do
+        case "$arg" in
+            --lock) lock=true ;;
+            *) [[ -z "$target_user" ]] || die "仅接受一个 SSH 用户名"; target_user="$arg" ;;
+        esac
+    done
+    target_user="${target_user:-$(_ssh_current_jump_user)}"
+    _ssh_valid_account_name "$target_user" || die "无效或保留的 SSH 用户名: $target_user"
+    local entry
+    entry="$(getent passwd "$target_user")" || die "SSH 用户不存在: $target_user"
+    [[ "$(cut -d: -f3 <<< "$entry")" != 0 ]] || die "不能使用此命令修改 root 密码。"
+    log_info "仅修改本地密码；公网 SSH 仍强制仅公钥认证。"
+    if [[ "$lock" != true ]]; then
+        [[ "${NON_INTERACTIVE:-false}" != true ]] || die "设置密码需要交互终端；锁定本地密码请使用 --lock。"
+        prompt_input "[1] 设置/修改密码 [2] 锁定本地密码 [0] 取消" "1" choice
+        case "$choice" in
+            1) passwd "$target_user"; return ;;
+            2) lock=true ;;
+            0) return 0 ;;
+            *) die "无效选项: $choice" ;;
+        esac
+    fi
+    passwd -l "$target_user"
+}
+
+# Called only after the new SSH login and su have passed the safety gate.
+_ssh_retire_previous_user() {
+    local old_user="$1" target_user="$2" su_group="${SSH_SU_GROUP:-sshsu}"
+    [[ -n "$old_user" && "$old_user" != "$target_user" ]] || return 0
+    gpasswd -d "$old_user" "$su_group" >/dev/null || return 1
+    _ssh_cleanup_previous_account "$old_user"
+}
+
+_ssh_cleanup_previous_account() {
+    local old_user="$1"
+    if [[ "${NON_INTERACTIVE:-false}" != true ]]; then
+        if prompt_confirm "是否锁定旧 SSH 用户 ${old_user} 的本地密码？" n; then
+            passwd -l "$old_user" || return 1
+        fi
+        if prompt_confirm "是否删除旧 SSH 用户 ${old_user} 及其主目录？" n; then
+            # Never force removal of a still-running login/session.
+            if pgrep -u "$old_user" >/dev/null; then
+                log_warn "旧用户仍有活动进程，保留账号及主目录；退出旧会话后可手动删除。"
+            else
+                userdel -r "$old_user" || return 1
+            fi
+        fi
+    fi
+}
+
 _require_root_password() {
     local status
     while true; do
@@ -267,12 +357,8 @@ _render_su_pam() {
     '
 }
 
-_setup_ssh_jump_user() {
-    local target_user="${CLI_SSH_USER:-${CLI_CREATE_USER:-}}" su_group="${SSH_SU_GROUP:-sshsu}"
-    if [[ -z "$target_user" && "${NON_INTERACTIVE:-false}" != true ]]; then
-        prompt_input "专用 SSH 登录用户名（登录后使用 su - 提权）" "${DEFAULT_SSH_USER:-sshgate}" target_user
-    fi
-    target_user="${target_user:-${DEFAULT_SSH_USER:-sshgate}}"
+_ssh_validate_jump_account() {
+    local target_user="$1" su_group="${SSH_SU_GROUP:-sshsu}"
     _ssh_valid_account_name "$target_user" || die "无效或保留的 SSH 用户名: ${target_user}"
     _ssh_valid_account_name "$su_group" || die "无效或保留的 su 组名: ${su_group}"
     [[ "$target_user" != "$su_group" ]] || die "SSH 用户私有组与 su 授权组必须不同。"
@@ -284,6 +370,9 @@ _setup_ssh_jump_user() {
     if [[ -n "$entry" ]]; then
         uid="$(cut -d: -f3 <<< "$entry")"
         (( uid >= uid_min && uid != 65534 )) || die "拒绝将系统账号改为 SSH 专用用户: ${target_user}"
+        local primary_gid
+        primary_gid="$(cut -d: -f4 <<< "$entry")"
+        (( primary_gid >= gid_min && primary_gid != 65534 )) || die "拒绝复用系统主组: ${target_user}"
         user_home="$(cut -d: -f6 <<< "$entry")"
     else
         user_home="/home/${target_user}"
@@ -302,6 +391,31 @@ _setup_ssh_jump_user() {
             fi
         fi
     done
+    printf '%s\n' "$user_home"
+}
+
+_setup_ssh_jump_user() {
+    local target_user="${CLI_SSH_USER:-${CLI_CREATE_USER:-}}" su_group="${SSH_SU_GROUP:-sshsu}"
+    local old_user
+    old_user="$(_ssh_current_jump_user)"
+    if [[ -z "$target_user" && "${NON_INTERACTIVE:-false}" != true ]]; then
+        prompt_input "专用 SSH 登录用户名（登录后使用 su - 提权）" "${old_user:-${DEFAULT_SSH_USER:-sshgate}}" target_user
+    fi
+    target_user="${target_user:-${DEFAULT_SSH_USER:-sshgate}}"
+    local user_home entry old_home=""
+    user_home="$(_ssh_validate_jump_account "$target_user")" || return 1
+    entry="$(getent passwd "$target_user" || true)"
+    if [[ -n "$old_user" && "$old_user" != "$target_user" ]]; then
+        getent passwd "$old_user" >/dev/null || die "原 SSH 用户不存在: $old_user"
+        old_home="$(_ssh_validate_jump_account "$old_user")" || return 1
+        [[ "$old_home" != "$user_home" ]] || die "新旧用户不能共享主目录。"
+    fi
+    _ssh_backup_accounts
+    if [[ "${NON_INTERACTIVE:-false}" != true && "$(passwd -S root 2>/dev/null | awk '{print $2}')" == P ]]; then
+        if prompt_confirm '当前已设置 root 密码，是否需要修改 root 密码？' n; then
+            ssh_change_root_password
+        fi
+    fi
     _require_root_password
     local pam_tmp
     pam_tmp="$(mktemp)"
@@ -312,11 +426,17 @@ _setup_ssh_jump_user() {
     getent group "$target_user" >/dev/null || groupadd "$target_user"
     getent group "$su_group" >/dev/null || groupadd "$su_group"
     if [[ -z "$entry" ]]; then
+        [[ -e "$user_home" ]] || backup_register_target "$user_home"
         useradd -m -d "$user_home" -s /bin/bash -g "$target_user" "$target_user"
     fi
     # Replace supplementary groups: a jump account must not retain any privilege groups.
     usermod -s /bin/bash -g "$target_user" -G "$su_group" "$target_user"
-    gpasswd -M "$target_user" "$su_group" >/dev/null
+    if [[ -n "$old_user" && "$old_user" != "$target_user" ]]; then
+        # Keep the current login's su access until the new login is verified.
+        gpasswd -a "$target_user" "$su_group" >/dev/null
+    else
+        gpasswd -M "$target_user" "$su_group" >/dev/null
+    fi
     install -d -m 0700 -o "$target_user" -g "$target_user" "$user_home"
     local file
     for file in "$user_home/.profile" "$user_home/.bashrc"; do
@@ -336,12 +456,130 @@ _setup_ssh_jump_user() {
     backup_register_target /etc/pam.d/su
     write_file_idempotent /etc/pam.d/su 0644 < "$pam_tmp" || true
     rm -f "$pam_tmp"
-    _setup_ssh_keys "$user_home" "$target_user" /root/.ssh/authorized_keys
+    local fallback=/root/.ssh/authorized_keys
+    if [[ -n "$old_user" && "$old_user" != "$target_user" ]]; then
+        [[ -z "$old_home" || ! -s "$old_home/.ssh/authorized_keys" ]] || fallback="$old_home/.ssh/authorized_keys"
+    fi
+    _setup_ssh_keys "$user_home" "$target_user" "$fallback"
+    if [[ "${NON_INTERACTIVE:-false}" != true ]] && prompt_confirm "是否为 SSH 专用用户 ${target_user} 设置/修改本地密码？(公网 SSH 仍强制禁密码仅公钥)" n; then
+        passwd "$target_user"
+    fi
     if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true ]]; then
         _setup_ssh_keys /root root "$user_home/.ssh/authorized_keys" false
     fi
+    SSH_PREVIOUS_JUMP_USER="$old_user"
     SSH_JUMP_USER="$target_user"
     log_ok "SSH 专用用户 ${target_user} 已隔离（仅 ${su_group} 允许 su -，无 sudo/docker 权限）。"
+}
+
+# A subshell confines the rollback trap and CLI overrides to this transaction.
+ssh_rename_jump_user() (
+    set -Eeuo pipefail
+    local new_name="${1:-}" old_user su_group="${SSH_SU_GROUP:-sshsu}"
+    old_user="$(_ssh_current_jump_user)"
+    [[ -n "$old_user" ]] || die "未找到受管 SSH 专用用户，请先运行 security 模块。"
+    _ssh_valid_account_name "$new_name" || die "无效或保留的 SSH 用户名: $new_name"
+    [[ "$new_name" != "$old_user" ]] || die "新旧 SSH 用户名相同。"
+    getent passwd "$old_user" >/dev/null || die "原 SSH 用户不存在: $old_user"
+    local old_home new_home new_entry old_group active=false direct=false
+    old_home="$(_ssh_validate_jump_account "$old_user")"
+    new_home="$(_ssh_validate_jump_account "$new_name")"
+    new_entry="$(getent passwd "$new_name" || true)"
+    [[ "$old_home" != "$new_home" ]] || die "新旧用户不能共享主目录。"
+    if [[ -z "$new_entry" ]]; then
+        ! getent group "$new_name" >/dev/null || die "新用户名与已有组冲突: $new_name"
+        [[ ! -e "$new_home" && ! -L "$new_home" ]] || die "新主目录已存在，拒绝覆盖: $new_home"
+    fi
+    old_group="$(id -gn "$old_user")"
+    # pgrep errors are not evidence that the account is idle.
+    local process_status=0
+    pgrep -u "$old_user" >/dev/null || process_status=$?
+    case "$process_status" in
+        0) active=true ;;
+        1) ;;
+        *) die "无法检查旧用户的活动进程，拒绝重命名。" ;;
+    esac
+    if [[ "$active" == false && -z "$new_entry" ]]; then
+        direct=true
+    elif [[ "${NON_INTERACTIVE:-false}" == true && "${SKIP_SSH_CONFIRM:-false}" != true ]]; then
+        die "旧用户有活动进程或新用户已存在，必须通过新窗口确认后切换；非交互模式需显式指定 --skip-ssh-confirm。"
+    fi
+    detect_ssh_state
+    local port="$CURRENT_SSH_PORT"
+    local CURRENT_BACKUP_DIR="" committed=false config_tmp=""
+    backup_init_session 'ssh-rename'
+    _ssh_backup_accounts
+    backup_register_target /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
+
+    _ssh_rename_exit() {
+        local status=$?
+        trap - EXIT
+        if [[ "$committed" != true ]]; then
+            # usermod may have moved the home before a later command failed.
+            if [[ "$direct" == true && -d "$new_home" && ! -e "$old_home" ]]; then
+                if ! mv -- "$new_home" "$old_home"; then
+                    log_err "主目录恢复失败: $new_home -> $old_home，请保留当前终端并手动恢复。"
+                fi
+            fi
+            backup_restore_snapshot "$CURRENT_BACKUP_DIR" || log_err "SSH 重命名快照恢复失败，请保留当前终端。"
+            log_warn "SSH 重命名失败或未确认，已尝试恢复原账号及 SSH 配置。"
+            [[ "$status" != 0 ]] || status=1
+        fi
+        [[ -z "$config_tmp" ]] || rm -f "$config_tmp"
+        exit "$status"
+    }
+    trap _ssh_rename_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # The enclosing CLI's ERR trap exits; EXIT still restores this transaction.
+    if [[ "$direct" == true ]]; then
+        usermod -l "$new_name" -d "/home/$new_name" -m "$old_user"
+        if [[ "$old_group" == "$old_user" ]]; then
+            groupmod -n "$new_name" "$old_user"
+        fi
+        usermod -G "$su_group" "$new_name"
+        gpasswd -M "$new_name" "$su_group" >/dev/null
+        SSH_JUMP_USER="$new_name"
+    else
+        # Register a newly created home so rollback also removes its keys.
+        [[ -e "$new_home" ]] || backup_register_target "$new_home"
+        local CLI_SSH_USER="$new_name" CLI_CREATE_USER=""
+        _setup_ssh_jump_user
+    fi
+    config_tmp="$(mktemp)"
+    _render_sshd_hardening "$port" "$new_name" > "$config_tmp"
+    install -m 0600 "$config_tmp" /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
+    sshd -t
+    _check_ssh_effective_policy "$port" "$new_name"
+    systemctl reload-or-restart ssh
+    if [[ "$direct" != true ]]; then
+        _verify_ssh_safety_gate "$port"
+        # Commit before optional destructive cleanup: an old home cannot be restored after deletion.
+        gpasswd -M "$new_name" "$su_group" >/dev/null
+    fi
+    committed=true
+    if [[ "$direct" != true ]]; then
+        # Membership was already removed after the gate; only offer account cleanup.
+        _ssh_cleanup_previous_account "$old_user"
+    fi
+    log_ok "SSH 专用用户已从 ${old_user} 切换为 ${new_name}，端口保持 ${port}。"
+)
+
+ssh_manage_users_menu() {
+    [[ "${NON_INTERACTIVE:-false}" != true ]] || die "SSH 用户管理菜单需要交互模式。"
+    local choice name
+    while true; do
+        printf '\n  [1] 重命名 SSH 专用用户\n  [2] 设置/修改/锁定 SSH 专用用户密码\n  [3] 修改 root 密码\n  [4] 查看 SSH/su 日志\n  [0] 返回\n'
+        prompt_input "请选择" 0 choice
+        case "$choice" in
+            1) prompt_input "新的 SSH 用户名" "" name; ssh_rename_jump_user "$name" ;;
+            2) ssh_passwd_jump_user ;;
+            3) ssh_change_root_password ;;
+            4) ssh_show_connection_logs ;;
+            0) return 0 ;;
+            *) log_warn "无效选项: $choice" ;;
+        esac
+    done
 }
 
 _render_sshd_hardening() {
@@ -624,16 +862,28 @@ EOF
     else
         log_warn "journalctl 不可用。"
     fi
-    local cmd
-    for cmd in last lastb lastlog2; do
-        printf '\n%s — 最近记录\n' "$cmd"
-        if command -v "$cmd" >/dev/null 2>&1; then
-            case "$cmd" in
-                last|lastb) "$cmd" -n 20 -i 2>/dev/null || true ;;
-                lastlog2) "$cmd" --time 7 2>/dev/null | head -n 21 || true ;;
-            esac
-        else
-            printf '未安装 %s；跳过。\n' "$cmd"
+    printf '\nlast — 最近记录\n'
+    if command -v last >/dev/null 2>&1; then
+        last -n 20 -i 2>/dev/null || true
+    else
+        log_info "last 不可用；可选安装 wtmpdb libpam-wtmpdb。"
+    fi
+    printf '\n失败登录记录\n'
+    if command -v lastb >/dev/null 2>&1; then
+        lastb -n 20 -i 2>/dev/null || true
+    else
+        log_info "Debian 13 已移除 lastb/btmp；请结合 journald 与 lslogins --failed 查看。"
+        if command -v lslogins >/dev/null 2>&1; then
+            lslogins --failed 2>/dev/null || true
         fi
-    done
+    fi
+    printf '\n最近登录记录\n'
+    if command -v lastlog2 >/dev/null 2>&1; then
+        lastlog2 --time 7 2>/dev/null || true
+    else
+        if command -v lslogins >/dev/null 2>&1; then
+            lslogins -u 2>/dev/null || true
+        fi
+        log_info "可选执行 sudo apt install -y lastlog2 libpam-lastlog2，启用专用 lastlog2.db 跟踪。"
+    fi
 }
