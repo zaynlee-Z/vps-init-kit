@@ -102,6 +102,9 @@ CLI_BACKUP_SRV_PATH=""
 CLI_RESTORE_SRV_PATH=""
 CLI_EXCLUDE_CPA_ARCHIVE="false"
 CLI_BACKUP_ENCRYPT="false"
+CLI_BACKUP_KEEP_SNAPSHOTS=""
+CLI_BACKUP_KEEP_SRV_ARCHIVES=""
+CLI_DRY_RUN="false"
 
 show_help() {
     cat <<EOF
@@ -145,7 +148,11 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --audit                                   运行深度安全与 /srv 架构合规审计（检测野生监听进程、双栈防绕过、权限与内网 IP）
   --allow-docker-port <port[/tcp|/udp]>     通过 UFW 放行 Docker 容器内部目标端口公网访问 (如 80/tcp)
   --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行
-  --list-backups                            查看所有历史配置快照
+  --list-backups                            查看快照、归档、.bak 与留存配额
+  --prune-backups                           扫描并编号确认清理；--yes 仅清理 safe 项
+  --keep <N>                               配合 --prune-backups：保留 N 个配置快照
+  --keep-archives <M>                      配合 --prune-backups：保留 M 个 /srv 归档
+  --dry-run                                配合 --prune-backups：仅打印清理清单
   --rollback [snapshot_dir]                 回滚配置快照（不填路径则回滚最新一次快照）
   --install-cli                             将工具箱安装至 /opt/vps-init-kit 并注册全局命令 'vpskit'
   -h, --help                                显示本帮助信息
@@ -189,8 +196,31 @@ EOF
 }
 
 parse_args() {
+    local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-logs|--prune-backups)
+                action_count=$((action_count + 1)) ;;
+        esac
+        case "$1" in
+            --prune-backups)
+                ACTION_MODE="prune-backups"
+                prune_requested=true
+                shift
+                ;;
+            --keep|--keep-archives)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] || die "$1 需要非负整数"
+                if [[ "$1" == --keep ]]; then
+                    CLI_BACKUP_KEEP_SNAPSHOTS="$2"
+                else
+                    CLI_BACKUP_KEEP_SRV_ARCHIVES="$2"
+                fi
+                shift 2
+                ;;
+            --dry-run)
+                CLI_DRY_RUN="true"
+                shift
+                ;;
             --all)
                 ACTION_MODE="all"
                 shift
@@ -411,6 +441,12 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ "$prune_requested" == true && "$action_count" -ne 1 ]]; then
+        die "--prune-backups 不可与其他操作模式混用"
+    fi
+    if [[ -n "$CLI_BACKUP_KEEP_SNAPSHOTS$CLI_BACKUP_KEEP_SRV_ARCHIVES" || "$CLI_DRY_RUN" == true ]] && [[ "$ACTION_MODE" != prune-backups ]]; then
+        die "--keep / --keep-archives / --dry-run 仅用于 --prune-backups"
+    fi
     if [[ "$CLI_SSH_PASSWORD_LOCK" == true && "$ACTION_MODE" != passwd-ssh-user ]]; then
         die "--lock 仅用于 --passwd-ssh-user"
     fi
@@ -486,7 +522,7 @@ run_interactive_menu() {
         printf '  %b[u]%b SSH 用户与密码管理    %b(--ssh-user-manage / --passwd-root / --rename-ssh-user)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[l]%b SSH 连接与提权日志    %b(--ssh-logs: 密钥指纹/失败探测/su/wtmpdb)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b 查看服务器全景状态看板  %b(99-status)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[r]%b 备份快照查看与一键回滚  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[r]%b 备份规范、快照管理与系统清理  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[i]%b 注册全局快捷命令 (vpskit)%b(/usr/local/bin/vpskit)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 退出工具箱\n' "$C_RED" "$C_RESET"
         echo ""
@@ -529,10 +565,7 @@ run_interactive_menu() {
             l|L) ssh_show_connection_logs ;;
             9) run_module_status ;;
             r|R)
-                backup_list_snapshots
-                if prompt_confirm "是否立即回滚最新一次快照？" "n"; then
-                    backup_restore_snapshot ""
-                fi
+                backup_policy_menu
                 ;;
             i|I) install_global_cli ;;
             0|q|Q)
@@ -542,6 +575,32 @@ run_interactive_menu() {
             *)
                 log_warn "无效选项: ${choice}"
                 ;;
+        esac
+    done
+}
+
+backup_policy_menu() {
+    local choice
+    while true; do
+        echo "备份规范、快照管理与系统清理 (docs/backup-policy.md)"
+        echo "  [1] 查看快照、归档与留存配额 (--list-backups)"
+        echo "  [2] 扫描并列表确认清理 (工具快照 + 系统冗余 + 根目录异常)"
+        echo "  [3] 仅预览清理清单 (--prune-backups --dry-run)"
+        echo "  [4] 回滚配置快照 (--rollback)"
+        echo "  [0] 返回主菜单"
+        read -r -p "请选择: " choice || return 0
+        case "$choice" in
+            1) backup_list_snapshots ;;
+            2) backup_prune ;;
+            3) backup_prune "" "" "" true ;;
+            4)
+                backup_list_snapshots
+                if prompt_confirm "是否立即回滚最新一次配置快照？" "n"; then
+                    backup_restore_snapshot ""
+                fi
+                ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效选项: ${choice}" ;;
         esac
     done
 }
@@ -646,6 +705,10 @@ main() {
         deny-docker-port)
             require_root
             firewall_deny_docker_port "$DOCKER_PORT_SPEC"
+            ;;
+        prune-backups)
+            require_root
+            backup_prune "$CLI_BACKUP_KEEP_SNAPSHOTS" "$CLI_BACKUP_KEEP_SRV_ARCHIVES" "" "$CLI_DRY_RUN"
             ;;
         list-backups)
             require_root

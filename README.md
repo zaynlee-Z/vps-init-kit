@@ -259,16 +259,27 @@ sudo vpskit --edge-bans
      - **10% 额度保护**需要在每个账号的 **Edit → Protection mode** 开启。**Settings** 中 5 小时和周额度的默认阈值均为 10%。读到任一适用窗口剩余 ≤10% 时，插件会优先选其他可用账号。全部候选都不可用时，CPA 的 `fill-first` 回退仍可能选中受保护账号。两次额度读取之间也可能用穿阈值。若要停止向某个账号派发新请求，可在 CPA 认证文件列表中停用该凭据，窗口重置后再启用。已发出的请求仍可能消耗额度。[Fleet Manager 账号保护与调度说明](https://github.com/doer-ee/cpa-plugin-codex-fleet-manager/blob/v0.5.0/README.zh-CN.md)
      - `codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
 
-### 6. 配置快照查看与一键回滚
+### 6. 备份规范、快照管理与系统清理
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：
 
 ```bash
 # 查看历史快照
 sudo vpskit --list-backups
 
+# 预览四层清理清单（零删除）
+sudo vpskit --prune-backups --keep 5 --keep-archives 2 --dry-run
+
+# 打印完整编号清单后选择 safe、编号/区间或 all；风险项需再次输入 yes
+sudo vpskit --prune-backups
+
 # 一键回滚最新一次变更
 sudo vpskit --rollback
 ```
+
+`/srv` 归档默认存入 `/var/backups/vps-init-kit/archives/`，不会作为配置快照回滚。
+默认保留 10 个配置快照、3 个迁移归档、3 个受管 `.bak`，系统轮转按系列保留 1 个。
+`--non-interactive` 仅清理 safe 项；Docker 挂载与边缘防护状态始终受保护。
+完整位置、权限、四层范围与确认规则见 [备份与清理规范](docs/backup-policy.md)，交互菜单入口为 `[r]`。
 
 ## 存量 VPS 边缘防护平滑迁移 (C1–C3)
 

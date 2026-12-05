@@ -9,7 +9,59 @@
 [[ -n "${_VPSKIT_BACKUP_LOADED:-}" ]] && return 0
 readonly _VPSKIT_BACKUP_LOADED=1
 
-CURRENT_BACKUP_DIR=""
+CURRENT_BACKUP_DIR="${CURRENT_BACKUP_DIR:-}"
+VPSKIT_SCAN_ROOT="${VPSKIT_SCAN_ROOT:-/}"
+VPSKIT_ROOT_HOME="${VPSKIT_ROOT_HOME:-/root}"
+VPSKIT_TMP_DIRS="${VPSKIT_TMP_DIRS:-/tmp:/var/tmp}"
+VPSKIT_VAR_BACKUPS="${VPSKIT_VAR_BACKUPS:-/var/backups}"
+VPSKIT_VAR_LOG="${VPSKIT_VAR_LOG:-/var/log}"
+VPSKIT_CPA_CONFIG="${VPSKIT_CPA_CONFIG:-/srv/data/cpa/config.yaml}"
+_BACKUP_POLICY_PY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/backup_policy.py"
+
+_backup_is_snapshot_dir() {
+    local dir resolved
+    dir="$(realpath -ms -- "$1")" || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    resolved="$(realpath -e -- "$dir")" || return 1
+    [[ "$(basename -- "$resolved")" != archives ]] || return 1
+    [[ "$(basename -- "$dir")" =~ ^[0-9]{8}-[0-9]{6}- || -f "$dir/manifest.tsv" ]]
+}
+
+_backup_policy() (
+    export VPSKIT_SCAN_ROOT VPSKIT_ROOT_HOME VPSKIT_TMP_DIRS VPSKIT_VAR_BACKUPS VPSKIT_VAR_LOG VPSKIT_CPA_CONFIG
+    export CURRENT_BACKUP_DIR
+    [[ -z "${TMPDIR:-}" ]] || export TMPDIR
+    export BACKUP_ROOT_DIR="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
+    export SRV_BACKUP_DIR="${SRV_BACKUP_DIR:-/var/backups/vps-init-kit/archives}"
+    export BACKUP_KEEP_SNAPSHOTS="${BACKUP_KEEP_SNAPSHOTS:-10}"
+    export BACKUP_KEEP_SRV_ARCHIVES="${BACKUP_KEEP_SRV_ARCHIVES:-3}"
+    export BACKUP_KEEP_FILE_BAKS="${BACKUP_KEEP_FILE_BAKS:-3}"
+    export BACKUP_KEEP_SYS_ROTATIONS="${BACKUP_KEEP_SYS_ROTATIONS:-1}"
+    export NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+    python3 "$_BACKUP_POLICY_PY" "$@"
+)
+
+# This helper uses the same conservative mount/protected-path checks as pruning.
+_backup_docker_mount_protected() {
+    if _backup_policy protected "$1"; then
+        return 0
+    else
+        local status=$?
+        # Unknown Docker state is protected too (1 alone means unprotected).
+        [[ "$status" != 1 ]]
+    fi
+}
+
+backup_prune() {
+    _backup_policy prune "${1:-${BACKUP_KEEP_SNAPSHOTS:-10}}" \
+        "${2:-${BACKUP_KEEP_SRV_ARCHIVES:-3}}" "${3:-${BACKUP_KEEP_FILE_BAKS:-3}}" "${4:-false}"
+}
+
+# Empty snapshots use the same numbered preview and selection protocol.
+backup_prune_empty_snapshots() {
+    _backup_policy empty 0 0 0 false "${1:-}"
+}
+
 
 # 初始化本次会话的快照目录
 backup_init_session() {
@@ -22,7 +74,7 @@ backup_init_session() {
     local ts
     ts="$(date '+%Y%m%d-%H%M%S')"
     CURRENT_BACKUP_DIR="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}/${ts}-${label}"
-    install -d -m 0700 "$CURRENT_BACKUP_DIR" "$CURRENT_BACKUP_DIR/files"
+    install -d -m 0700 -o root -g root "$CURRENT_BACKUP_DIR" "$CURRENT_BACKUP_DIR/files"
     : > "$CURRENT_BACKUP_DIR/manifest.tsv"
     chmod 0600 "$CURRENT_BACKUP_DIR/manifest.tsv"
     log_info "已创建配置备份快照点: ${CURRENT_BACKUP_DIR}"
@@ -42,7 +94,13 @@ backup_register_target() {
         local safe_name
         safe_name="$(printf '%s' "$target_path" | sed 's|^/||; s|/|__|g')"
         cp -a "$target_path" "$CURRENT_BACKUP_DIR/files/$safe_name"
-        printf 'EXISTS\t%s\t%s\n' "$target_path" "$safe_name" >> "$CURRENT_BACKUP_DIR/manifest.tsv"
+        local original_mode="-" original_uid="-" original_gid="-"
+        if [[ -f "$target_path" && ! -L "$target_path" ]]; then
+            read -r original_mode original_uid original_gid < <(stat -c '%a %u %g' -- "$target_path")
+            chmod 0600 "$CURRENT_BACKUP_DIR/files/$safe_name"
+            chown root:root "$CURRENT_BACKUP_DIR/files/$safe_name"
+        fi
+        printf 'EXISTS\t%s\t%s\t%s\t%s\t%s\n' "$target_path" "$safe_name" "$original_mode" "$original_uid" "$original_gid" >> "$CURRENT_BACKUP_DIR/manifest.tsv"
     else
         printf 'CREATED\t%s\t-\n' "$target_path" >> "$CURRENT_BACKUP_DIR/manifest.tsv"
     fi
@@ -54,28 +112,38 @@ backup_restore_snapshot() {
     local root_dir="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
 
     if [[ -z "$snap_dir" ]]; then
-        if [[ -n "$CURRENT_BACKUP_DIR" && -d "$CURRENT_BACKUP_DIR" ]]; then
+        if [[ -n "$CURRENT_BACKUP_DIR" ]] && _backup_is_snapshot_dir "$CURRENT_BACKUP_DIR"; then
             snap_dir="$CURRENT_BACKUP_DIR"
         elif [[ -d "$root_dir" ]]; then
-            snap_dir="$(find "$root_dir" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+            local candidate
+            while IFS= read -r -d '' candidate; do
+                if _backup_is_snapshot_dir "$candidate" && [[ -f "$candidate/manifest.tsv" ]]; then
+                    snap_dir="$candidate"
+                    break
+                fi
+            done < <(find "$root_dir" -mindepth 1 -maxdepth 1 -type d -print0 | sort -zr)
         fi
     fi
 
-    if [[ -z "$snap_dir" || ! -f "$snap_dir/manifest.tsv" ]]; then
+    if [[ -z "$snap_dir" || ! -f "$snap_dir/manifest.tsv" ]] || ! _backup_is_snapshot_dir "$snap_dir"; then
         log_err "未找到可用的备份快照目录。"
         return 1
     fi
 
     log_step "正在从快照回滚配置: ${snap_dir}"
 
-    local state target_path backup_name
-    while IFS=$'\t' read -r state target_path backup_name; do
+    local state target_path backup_name original_mode original_uid original_gid
+    while IFS=$'\t' read -r state target_path backup_name original_mode original_uid original_gid; do
         [[ -z "$state" ]] && continue
         case "$state" in
             EXISTS)
                 if [[ -e "$snap_dir/files/$backup_name" || -L "$snap_dir/files/$backup_name" ]]; then
                     [[ -d "$(dirname "$target_path")" ]] || install -d -m 0755 "$(dirname "$target_path")"
                     cp -a "$snap_dir/files/$backup_name" "$target_path"
+                    if [[ "${original_mode:-}" =~ ^[0-7]{1,4}$ && "${original_uid:-}" =~ ^[0-9]+$ && "${original_gid:-}" =~ ^[0-9]+$ ]]; then
+                        chown "$original_uid:$original_gid" "$target_path"
+                        chmod "$original_mode" "$target_path"
+                    fi
                     log_ok "已恢复原文件: ${target_path}"
                 fi
                 ;;
@@ -102,24 +170,7 @@ backup_restore_snapshot() {
     log_ok "快照回滚执行完毕。"
 }
 
-# 列出历史快照
+# 配置快照、跨机归档和受管 .bak 文件分组展示。
 backup_list_snapshots() {
-    local root_dir="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
-    if [[ ! -d "$root_dir" ]]; then
-        log_info "当前尚无备份快照记录 (${root_dir})。"
-        return 0
-    fi
-    local snaps=()
-    mapfile -t snaps < <(find "$root_dir" -mindepth 1 -maxdepth 1 -type d | sort -r)
-    if [[ "${#snaps[@]}" -eq 0 ]]; then
-        log_info "当前尚无备份快照记录。"
-        return 0
-    fi
-    log_info "可用备份快照列表（按时间倒序）："
-    local i=1 s count
-    for s in "${snaps[@]}"; do
-        count="$(wc -l < "$s/manifest.tsv" 2>/dev/null || echo 0)"
-        printf '  [%d] %s (%s 项变更记录)\n' "$i" "$s" "$count"
-        ((i++))
-    done
+    _backup_policy list
 }

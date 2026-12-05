@@ -1233,8 +1233,11 @@ _srv_cpa_ensure_viewer_config() {
     [[ -f "$cfg" ]] || return 0
     compgen -G "${SRV_ROOT}/data/cpa/plugins/linux/*/request-viewer*.so" >/dev/null 2>&1 || return 0
     command -v python3 >/dev/null 2>&1 || { log_warn "未找到 python3，跳过 request-viewer 配置自动补齐。"; return 0; }
-    local bak="${cfg}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -p "$cfg" "$bak"
+    local bak
+    bak="$(mktemp "${cfg}.bak.$(date +%Y%m%d%H%M%S).XXXXXX")"
+    cp "$cfg" "$bak"
+    chmod 0600 "$bak"
+    chown root:root "$bak"
     local out
     out="$(python3 - "$cfg" <<'PY'
 import re, sys
@@ -1305,11 +1308,11 @@ open(path, "w", encoding="utf-8").write("\n".join(lines))
 print("; ".join(notes))
 PY
 )"
-    if [[ -n "$out" ]]; then
-        log_ok "request-viewer 配置检查: ${out}（备份: ${bak}）"
+    if cmp -s -- "$cfg" "$bak"; then
+        rm -f -- "$bak"
+        log_info "request-viewer 配置未变更。${out}"
     else
-        rm -f "$bak"
-        log_info "request-viewer 配置已就绪，无需修改。"
+        log_ok "request-viewer 配置检查: ${out}（备份: ${bak}）"
     fi
 }
 
@@ -1684,8 +1687,10 @@ srv_backup_archive() {
 
     local ts
     ts="$(date '+%Y%m%d-%H%M%S')"
-    local default_out="/root/vpskit-srv-backup-${ts}.tar.gz"
+    local default_out="${SRV_BACKUP_DIR:-/var/backups/vps-init-kit/archives}/vpskit-srv-backup-${ts}.tar.gz"
     if [[ -z "$out_path" ]]; then
+        install -d -m 0700 -o root -g root "${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}" \
+            "${SRV_BACKUP_DIR:-/var/backups/vps-init-kit/archives}"
         if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
             prompt_input "请输入备份归档输出路径" "$default_out" out_path
         else
