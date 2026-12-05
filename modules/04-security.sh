@@ -14,6 +14,14 @@ ACTIVE_SSH_PORT=""
 run_module_security() {
     local with_firewall="${1:-true}"
     log_step "模块 [04/06]: SSH 密钥加固、端口变更与零失联防护闭环"
+    case "${CLI_PERMIT_ROOT:-${PERMIT_ROOT_LOGIN:-no}}" in
+        no|prohibit-password) ;;
+        *) die "--permit-root 仅接受 no 或 prohibit-password" ;;
+    esac
+    case "${SSH_ALLOW_TAILSCALE_ROOT:-true}" in
+        true|false) ;;
+        *) die "SSH_ALLOW_TAILSCALE_ROOT 仅接受 true 或 false" ;;
+    esac
     backup_init_session "security"
 
     detect_ssh_state
@@ -21,11 +29,8 @@ run_module_security() {
     local old_port="$CURRENT_SSH_PORT"
     local was_socket_active="$SSH_SOCKET_ACTIVE"
 
-    # 1. 配置并严格校验 root 的 SSH 公钥
-    _setup_root_ssh_keys
-
-    # 2. 可选：创建普通 sudo (+docker) 用户并同步公钥
-    _optional_create_sudo_user
+    # root 密码与专用用户必须在切换 sshd 前准备完成。
+    _setup_ssh_jump_user
 
     # 3. 确定目标 SSH 端口并检查端口占用
     local target_port
@@ -52,28 +57,18 @@ run_module_security() {
     fi
 
     # 7. 写入最高优先级 Drop-in 配置 00-vpskit-hardening.conf
-    local root_policy="${CLI_PERMIT_ROOT:-${PERMIT_ROOT_LOGIN:-prohibit-password}}"
-    write_file_idempotent "/etc/ssh/sshd_config.d/00-vpskit-hardening.conf" 0600 <<EOF || true
-# Managed by vps-init-kit (00- prefix ensures First-Match-Wins precedence)
-Port ${target_port}
-PermitRootLogin ${root_policy}
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitEmptyPasswords no
-UsePAM yes
-X11Forwarding no
-MaxAuthTries ${SSH_MAX_AUTH_TRIES:-3}
-ClientAliveInterval ${SSH_CLIENT_ALIVE_INTERVAL:-60}
-ClientAliveCountMax ${SSH_CLIENT_ALIVE_COUNT_MAX:-3}
-EOF
+    local ssh_config
+    ssh_config="$(mktemp)"
+    _render_sshd_hardening "$target_port" "$SSH_JUMP_USER" > "$ssh_config"
+    write_file_idempotent /etc/ssh/sshd_config.d/00-vpskit-hardening.conf 0600 < "$ssh_config" || true
+    rm -f "$ssh_config"
 
     # 8. 语法校验与服务重载（不断开当前已连接会话）
     install -d -m 0755 /run/sshd
-    if ! sshd -t; then
-        log_err "sshd -t 语法预检未通过！立即触发自动回滚..."
+    if ! sshd -t || ! _check_ssh_effective_policy "$target_port" "$SSH_JUMP_USER"; then
+        log_err "sshd 语法或有效策略预检未通过！立即触发自动回滚..."
         _rollback_ssh_changes "$was_socket_active" "$target_port" "$old_port"
-        die "SSH 加固因配置语法校验失败已安全回滚，原登录方式不受影响。"
+        die "SSH 加固因配置语法或策略校验失败已安全回滚，原登录方式不受影响。"
     fi
 
     systemctl daemon-reload
@@ -110,6 +105,9 @@ EOF
         firewall_setup_fail2ban "$target_port"
     fi
 
+    _harden_sensitive_directories
+    _harden_security_kernel
+
     log_ok "SSH 密钥加固与端口迁移 (${target_port}) 已圆满锁定！"
 }
 
@@ -125,21 +123,26 @@ _validate_pubkey_content() {
         return 1
     fi
 
-    if ssh-keygen -l -f "$tmp_key" >/dev/null 2>&1; then
-        rm -f "$tmp_key"
-        return 0
-    fi
-
-    rm -f "$tmp_key"
-    return 1
+    local line single
+    single="$(mktemp)"
+    while IFS= read -r line; do
+        printf '%s\n' "$line" > "$single"
+        if ! ssh-keygen -l -f "$single" >/dev/null 2>&1; then
+            rm -f "$tmp_key" "$single"
+            return 1
+        fi
+    done < "$tmp_key"
+    rm -f "$tmp_key" "$single"
+    return 0
 }
 
-# 设置并校验 /root/.ssh/authorized_keys
-_setup_root_ssh_keys() {
-    local ssh_dir="/root/.ssh"
+# 设置并逐行校验登录密钥；仅在目标无有效密钥时复用已有 root/跳板密钥。
+_setup_ssh_keys() {
+    local user_home="$1" owner="$2" fallback="$3" interactive="${4:-true}"
+    local ssh_dir="${user_home}/.ssh"
     local auth_file="${ssh_dir}/authorized_keys"
-    install -d -m 0700 "$ssh_dir"
-    chown root:root "$ssh_dir"
+    [[ ! -L "$ssh_dir" && ! -L "$auth_file" ]] || die "拒绝修改符号链接 SSH 密钥目录/文件: $auth_file"
+    install -d -m 0700 -o "$owner" -g "$owner" "$ssh_dir"
 
     local new_keys=""
 
@@ -159,14 +162,18 @@ _setup_root_ssh_keys() {
 
     # 检查现有 authorized_keys 是否已有合法公钥
     local has_existing="false"
-    if [[ -s "$auth_file" ]] && ssh-keygen -l -f "$auth_file" >/dev/null 2>&1; then
+    if [[ -s "$auth_file" ]] && _validate_pubkey_content "$(cat "$auth_file")"; then
         has_existing="true"
         log_info "检测到 ${auth_file} 中已存在以下有效 SSH 公钥："
         ssh-keygen -l -f "$auth_file" | sed 's/^/    /'
     fi
 
+    if [[ "$has_existing" != true && -z "$new_keys" && -s "$fallback" ]] && _validate_pubkey_content "$(cat "$fallback")"; then
+        new_keys="$(cat "$fallback")"
+    fi
+
     # 若尚未通过 CLI 指定新公钥，进入交互引导
-    if [[ -z "$new_keys" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+    if [[ -z "$new_keys" && "$interactive" == true && "${NON_INTERACTIVE:-false}" != "true" ]]; then
         if [[ "$has_existing" == "true" ]]; then
             if prompt_confirm "是否额外追加新的 SSH 公钥？(选 n 将直接使用上方已有公钥)" "n"; then
                 new_keys="$(_prompt_for_pubkey)"
@@ -179,7 +186,7 @@ _setup_root_ssh_keys() {
 
     if [[ -n "$new_keys" ]]; then
         backup_register_target "$auth_file"
-        touch "$auth_file"
+        (umask 077; touch "$auth_file")
         chmod 0600 "$auth_file"
         # 逐行去重追加有效公钥
         local line
@@ -189,17 +196,17 @@ _setup_root_ssh_keys() {
                 printf '%s\n' "$line" >> "$auth_file"
             fi
         done <<< "$new_keys"
-        chown root:root "$auth_file"
+        chown "$owner:$owner" "$auth_file"
         chmod 0600 "$auth_file"
         log_ok "SSH 公钥已成功写入并去重: ${auth_file}"
     fi
 
     # 最终底线防御：若此时 authorized_keys 仍无有效公钥，严禁继续关密码！
-    if [[ ! -s "$auth_file" ]] || ! ssh-keygen -l -f "$auth_file" >/dev/null 2>&1; then
+    if [[ ! -s "$auth_file" ]] || ! _validate_pubkey_content "$(cat "$auth_file")"; then
         die "安全拦截：${auth_file} 中没有任何合法的 SSH 公钥，拒绝关闭密码登录！"
     fi
     chmod 0600 "$auth_file"
-    chown root:root "$auth_file"
+    chown "$owner:$owner" "$auth_file"
 }
 
 _prompt_for_pubkey() {
@@ -228,51 +235,180 @@ _prompt_for_pubkey() {
     done
 }
 
-# 可选创建普通 sudo 用户并同步公钥
-_optional_create_sudo_user() {
-    local target_user="${CLI_CREATE_USER:-}"
+# Dedicated login identity; root remains the only administrative identity.
+_ssh_valid_account_name() {
+    [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] || return 1
+    case "$1" in
+        root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|_apt|nobody|nogroup|sshd|sudo|docker|adm|systemd-*|wheel|svc_*) return 1 ;;
+    esac
+}
 
-    if [[ -z "$target_user" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
-        if prompt_confirm "是否顺便创建一个普通 sudo 运维用户并同步该 SSH 公钥？(root 密钥登录仍保留)" "n"; then
-            prompt_input "请输入新用户名 (小写字母开头)" "ops" target_user
-        else
-            return 0
-        fi
+_require_root_password() {
+    local status
+    while true; do
+        status="$(passwd -S root 2>/dev/null | awk '{print $2}' || true)"
+        [[ "$status" == P ]] && return 0
+        [[ "${NON_INTERACTIVE:-false}" != true ]] || die "root 密码未设置或已锁定。请先运行 passwd root 设置可用密码，再配置 SSH 专用用户；su - 需要 root 密码以避免管理员失联。"
+        prompt_confirm "root 密码未设置或已锁定，必须先设置密码以便 su -。现在运行 passwd root？" y || die "未设置 root 密码，SSH 配置尚未切换。"
+        passwd root || log_warn "密码设置未成功，请重试。"
+    done
+}
+
+# Transform only active wheel rules; pam_rootok must keep root's bypass.
+_render_su_pam() {
+    local group="$1"
+    awk -v group="$group" '
+        /^[[:space:]]*auth[[:space:]].*pam_wheel[.]so([[:space:]]|$)/ {next}
+        {print}
+        !done && /^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+([^[:space:]]*\/)?pam_rootok[.]so([[:space:]]|$)/ {
+            print "auth required pam_wheel.so use_uid group=" group; done=1
+        }
+        END {if (!done) exit 1}
+    '
+}
+
+_setup_ssh_jump_user() {
+    local target_user="${CLI_SSH_USER:-${CLI_CREATE_USER:-}}" su_group="${SSH_SU_GROUP:-sshsu}"
+    if [[ -z "$target_user" && "${NON_INTERACTIVE:-false}" != true ]]; then
+        prompt_input "专用 SSH 登录用户名（登录后使用 su - 提权）" "${DEFAULT_SSH_USER:-sshgate}" target_user
     fi
-
-    [[ -z "$target_user" ]] && return 0
-
-    if [[ ! "$target_user" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; then
-        log_warn "用户名 '${target_user}' 不符合规范，已跳过创建。"
-        return 0
-    fi
-
-    apt_install_safe sudo
-    if ! id "$target_user" >/dev/null 2>&1; then
-        useradd -m -s /bin/bash -G sudo "$target_user"
-        log_ok "已创建普通用户: ${target_user} (已加入 sudo 组)"
+    target_user="${target_user:-${DEFAULT_SSH_USER:-sshgate}}"
+    _ssh_valid_account_name "$target_user" || die "无效或保留的 SSH 用户名: ${target_user}"
+    _ssh_valid_account_name "$su_group" || die "无效或保留的 su 组名: ${su_group}"
+    [[ "$target_user" != "$su_group" ]] || die "SSH 用户私有组与 su 授权组必须不同。"
+    local entry uid user_home gid_min uid_min
+    uid_min="$(awk '$1 == "UID_MIN" {print $2; exit}' /etc/login.defs)"
+    gid_min="$(awk '$1 == "GID_MIN" {print $2; exit}' /etc/login.defs)"
+    uid_min="${uid_min:-1000}"; gid_min="${gid_min:-1000}"
+    entry="$(getent passwd "$target_user" || true)"
+    if [[ -n "$entry" ]]; then
+        uid="$(cut -d: -f3 <<< "$entry")"
+        (( uid >= uid_min && uid != 65534 )) || die "拒绝将系统账号改为 SSH 专用用户: ${target_user}"
+        user_home="$(cut -d: -f6 <<< "$entry")"
     else
-        usermod -aG sudo "$target_user"
-        log_info "用户 ${target_user} 已存在，已确保加入 sudo 组。"
+        user_home="/home/${target_user}"
     fi
-
-    if getent group docker >/dev/null 2>&1; then
-        usermod -aG docker "$target_user"
-        log_info "已将用户 ${target_user} 加入 docker 组。"
+    # Never chown a system/shared tree supplied by a pre-existing account.
+    [[ "$user_home" == /home/* && "$user_home" != *'/../'* && "$user_home" != */.. ]] || die "SSH 用户必须使用 /home 下的独立主目录: ${user_home}"
+    [[ "$(realpath -m "$user_home")" == "$user_home" && ! -L "$user_home" ]] || die "SSH 用户主目录不能使用符号链接或非规范路径。"
+    local group group_entry group_gid
+    for group in "$target_user" "$su_group"; do
+        group_entry="$(getent group "$group" || true)"
+        if [[ -n "$group_entry" ]]; then
+            group_gid="$(cut -d: -f3 <<< "$group_entry")"
+            (( group_gid >= gid_min && group_gid != 65534 )) || die "拒绝复用系统组: ${group}"
+            if getent passwd | awk -F: -v gid="$group_gid" -v user="$target_user" '$4 == gid && $1 != user {found=1} END {exit !found}'; then
+                die "组 ${group} 是其他用户的主组，不能用作隔离组。"
+            fi
+        fi
+    done
+    _require_root_password
+    local pam_tmp
+    pam_tmp="$(mktemp)"
+    if ! _render_su_pam "$su_group" < /etc/pam.d/su > "$pam_tmp"; then
+        rm -f "$pam_tmp"
+        die "/etc/pam.d/su 缺少 auth sufficient pam_rootok.so，拒绝修改未知 PAM 栈。"
     fi
+    getent group "$target_user" >/dev/null || groupadd "$target_user"
+    getent group "$su_group" >/dev/null || groupadd "$su_group"
+    if [[ -z "$entry" ]]; then
+        useradd -m -d "$user_home" -s /bin/bash -g "$target_user" "$target_user"
+    fi
+    # Replace supplementary groups: a jump account must not retain any privilege groups.
+    usermod -s /bin/bash -g "$target_user" -G "$su_group" "$target_user"
+    gpasswd -M "$target_user" "$su_group" >/dev/null
+    install -d -m 0700 -o "$target_user" -g "$target_user" "$user_home"
+    local file
+    for file in "$user_home/.profile" "$user_home/.bashrc"; do
+        [[ ! -L "$file" ]] || die "拒绝修改符号链接: $file"
+        backup_register_target "$file"
+        if ! grep -qxF 'umask 077 # vpskit SSH isolation' "$file" 2>/dev/null; then
+            printf '\numask 077 # vpskit SSH isolation\n' >> "$file"
+        fi
+        chown "$target_user:$target_user" "$file"
+        chmod 0600 "$file"
+    done
+    file="/etc/sudoers.d/90-vpskit-${target_user}"
+    if [[ -e "$file" || -L "$file" ]]; then
+        backup_register_target "$file"
+        rm -f "$file"
+    fi
+    backup_register_target /etc/pam.d/su
+    write_file_idempotent /etc/pam.d/su 0644 < "$pam_tmp" || true
+    rm -f "$pam_tmp"
+    _setup_ssh_keys "$user_home" "$target_user" /root/.ssh/authorized_keys
+    if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true ]]; then
+        _setup_ssh_keys /root root "$user_home/.ssh/authorized_keys" false
+    fi
+    SSH_JUMP_USER="$target_user"
+    log_ok "SSH 专用用户 ${target_user} 已隔离（仅 ${su_group} 允许 su -，无 sudo/docker 权限）。"
+}
 
-    # 配置免密 sudo 或按需设置密码（纯密钥登录场景下配置 NOPASSWD sudo 最实用）
-    write_file_idempotent "/etc/sudoers.d/90-vpskit-${target_user}" 0440 <<EOF || true
-${target_user} ALL=(ALL) NOPASSWD:ALL
+_render_sshd_hardening() {
+    local target_port="$1" ssh_user="$2" root_policy="${CLI_PERMIT_ROOT:-${PERMIT_ROOT_LOGIN:-no}}"
+    case "$root_policy" in no|prohibit-password) ;; *) die "无效的 PermitRootLogin: ${root_policy}" ;; esac
+    cat <<EOF
+# Managed by vps-init-kit (00- prefix ensures First-Match-Wins precedence)
+Port ${target_port}
+PermitRootLogin ${root_policy}
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM yes
+LogLevel VERBOSE
+PrintLastLog yes
+AllowTcpForwarding no
+AllowAgentForwarding no
+PermitTunnel no
+X11Forwarding no
+GatewayPorts no
+MaxAuthTries ${SSH_MAX_AUTH_TRIES:-3}
+ClientAliveInterval ${SSH_CLIENT_ALIVE_INTERVAL:-60}
+ClientAliveCountMax ${SSH_CLIENT_ALIVE_COUNT_MAX:-3}
 EOF
+    if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true ]]; then
+        cat <<EOF
+AllowUsers ${ssh_user} root@100.64.0.0/10 root@fd7a:115c:a1e0::/48 root@127.0.0.1 root@::1
+Match Address 100.64.0.0/10,fd7a:115c:a1e0::/48,127.0.0.1,::1
+    PermitRootLogin prohibit-password
+# Do not leak the address scope into subsequent included files.
+Match all
+EOF
+    else
+        printf 'AllowUsers %s\n' "$ssh_user"
+    fi
+}
 
-    local user_home
-    user_home="$(getent passwd "$target_user" | cut -d: -f6)"
-    install -d -m 0700 -o "$target_user" -g "$target_user" "${user_home}/.ssh"
-    cp -f /root/.ssh/authorized_keys "${user_home}/.ssh/authorized_keys"
-    chown "${target_user}:${target_user}" "${user_home}/.ssh/authorized_keys"
-    chmod 0600 "${user_home}/.ssh/authorized_keys"
-    log_ok "已将 SSH 公钥同步至 ${user_home}/.ssh/authorized_keys。"
+# sshd -T may emit one AllowUsers value per line; normalize either form.
+_ssh_effective_allowusers() {
+    awk '$1 == "allowusers" {for (i=2; i<=NF; i++) value=value (value ? " " : "") $i} END {print value}'
+}
+
+# Check effective policy before reload, including overrides in the main config.
+_check_ssh_effective_policy() {
+    local port="$1" user="$2" addr effective actual expected allow
+    expected="$user"
+    if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true ]]; then
+        expected+=" root@100.64.0.0/10 root@fd7a:115c:a1e0::/48 root@127.0.0.1 root@::1"
+    fi
+    for addr in 198.51.100.1 2001:db8::1 100.64.0.1 fd7a:115c:a1e0::1 127.0.0.1 ::1; do
+        effective="$(sshd -T -C "user=root,addr=$addr,host=vpskit-check")" || return 1
+        allow="$(printf '%s\n' "$effective" | _ssh_effective_allowusers)"
+        [[ "$allow" == "$expected" ]] || { log_err "AllowUsers 被其他配置覆盖: $allow"; return 1; }
+        actual="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$effective")"
+        local policy="${CLI_PERMIT_ROOT:-${PERMIT_ROOT_LOGIN:-no}}"
+        if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true && "$addr" != 198.51.100.1 && "$addr" != 2001:db8::1 ]]; then
+            policy=prohibit-password
+        fi
+        [[ "$actual" == without-password ]] && actual=prohibit-password
+        [[ "$actual" == "$policy" ]] || { log_err "${addr} 的 root 策略未生效: ${actual}"; return 1; }
+    done
+    effective="$(sshd -T -C "user=$user,addr=198.51.100.1,host=vpskit-check")" || return 1
+    local directive
+    for directive in "port $port" 'pubkeyauthentication yes' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'allowtcpforwarding no' 'allowagentforwarding no' 'permittunnel no' 'x11forwarding no' 'gatewayports no' 'loglevel VERBOSE' 'printlastlog yes'; do
+        grep -qixF "$directive" <<< "$effective" || { log_err "SSH 专用用户的配置未生效: $directive"; return 1; }
+    done
 }
 
 # 选择并检查目标 SSH 端口
@@ -327,9 +463,9 @@ _clean_conflicting_sshd_dropins() {
     shopt -s nullglob
     for f in /etc/ssh/sshd_config.d/*.conf; do
         [[ "$(basename "$f")" == "00-vpskit-hardening.conf" ]] && continue
-        if grep -qiE '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin|Port)[[:space:]]+' "$f"; then
+        if grep -qiE '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin|Port|AllowUsers|AllowGroups|LogLevel|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|X11Forwarding|GatewayPorts|PrintLastLog)[[:space:]]+' "$f"; then
             backup_register_target "$f"
-            sed -i -E 's/^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin|Port)[[:space:]]+/# [vpskit-disabled] &/I' "$f"
+            sed -i -E 's/^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin|Port|AllowUsers|AllowGroups|LogLevel|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|X11Forwarding|GatewayPorts|PrintLastLog)[[:space:]]+/# [vpskit-disabled] &/I' "$f"
             log_info "已注释冲突的云镜像 SSH 片段项: ${f}"
         fi
     done
@@ -359,7 +495,8 @@ _verify_ssh_safety_gate() {
     printf '%b======================================================================%b\n' "$C_YELLOW" "$C_RESET"
     printf '%b[防失联安全门禁] 请勿关闭当前终端窗口！%b\n' "$C_BOLD" "$C_RESET"
     printf '现在请【新开一个本地终端窗口】，执行以下命令测试密钥登录是否畅通：\n\n'
-    printf '    %bssh -p %s root@%s%b\n\n' "$C_GREEN" "$new_port" "$display_ip" "$C_RESET"
+    printf '    %bssh -p %s %s@%s%b\n\n' "$C_GREEN" "$new_port" "${SSH_JUMP_USER:-${DEFAULT_SSH_USER:-sshgate}}" "$display_ip" "$C_RESET"
+    printf '登录后必须在新 SSH 会话中执行 su -，输入 root 密码并确认成功切换 root。\n'
     printf '提示：若你的云厂商后台有安全组/外部防火墙（如阿里云/腾讯云/AWS/甲骨文），\n'
     printf '      请同时确保已在云控制台安全组放行 TCP 端口: %b%s%b\n' "$C_CYAN" "$new_port" "$C_RESET"
     printf '%b======================================================================%b\n' "$C_YELLOW" "$C_RESET"
@@ -369,7 +506,7 @@ _verify_ssh_safety_gate() {
 
     local confirm_str=""
     while true; do
-        prompt_input "新窗口测试密钥登录成功请输入 yes 正式锁定；输入 rollback 立即还原" "" confirm_str
+        prompt_input "新窗口 SSH 登录及 su - 均成功后请输入 yes 正式锁定；输入 rollback 立即还原" "" confirm_str
         if [[ "$gate_interrupted" == "true" ]]; then
             trap - INT TERM
             echo ""
@@ -386,7 +523,7 @@ _verify_ssh_safety_gate() {
                 return 1
                 ;;
             *)
-                log_warn "请输入完整的 'yes' 确认登录成功，或输入 'rollback' 立即回滚！"
+                log_warn "请输入完整的 'yes' 确认 SSH 登录及 su - 均成功，或输入 'rollback' 立即回滚！"
                 ;;
         esac
     done
@@ -409,4 +546,94 @@ _rollback_ssh_changes() {
     if [[ "$added_port" != "$old_port" ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw delete allow "${added_port}/tcp" >/dev/null 2>&1 || true
     fi
+}
+
+_harden_sensitive_directories() {
+    local dir mode group
+    while read -r dir mode group; do
+        [[ -d "$dir" ]] || continue
+        chown "root:$group" "$dir"
+        chmod "$mode" "$dir"
+    done <<'EOF'
+/root 0700 root
+/opt/vps-init-kit 0700 root
+/var/backups/vps-init-kit 0700 root
+/srv 0750 root
+/srv/stacks 0750 root
+/srv/data 0750 root
+/srv/logs 0750 adm
+/srv/ops 0700 root
+EOF
+    if [[ -e /var/log/vps-init-kit.log ]]; then
+        chown root:root /var/log/vps-init-kit.log
+        chmod 0600 /var/log/vps-init-kit.log
+    fi
+}
+
+_render_proc_fstab() {
+    awk '
+        /^[[:space:]]*#/ {print; next}
+        $2 == "/proc" && $3 == "proc" {
+            opts=""; n=split($4, a, ",")
+            for (i=1; i<=n; i++) if (a[i] !~ /^hidepid=/) opts=opts (opts ? "," : "") a[i]
+            $4=opts ",hidepid=2"; found=1
+        }
+        {print}
+        END {if (!found) print "proc /proc proc defaults,hidepid=2 0 0"}
+    '
+}
+
+_harden_security_kernel() {
+    [[ "${IS_CONTAINER:-false}" != true ]] || { log_info "容器环境：跳过宿主内核及 /proc 加固。"; return 0; }
+    write_file_idempotent /etc/sysctl.d/98-vpskit-security.conf 0644 <<'EOF' || true
+# Managed by vps-init-kit
+kernel.dmesg_restrict=1
+kernel.kptr_restrict=2
+fs.protected_hardlinks=1
+fs.protected_symlinks=1
+fs.suid_dumpable=0
+EOF
+    sysctl -p /etc/sysctl.d/98-vpskit-security.conf || log_warn "部分内核安全参数未能生效，请检查 --audit。"
+    if mount -o remount,hidepid=2 /proc; then
+        local tmp
+        tmp="$(mktemp)"
+        _render_proc_fstab < /etc/fstab > "$tmp"
+        backup_register_target /etc/fstab
+        write_file_idempotent /etc/fstab 0644 < "$tmp" || true
+        rm -f "$tmp"
+        log_ok "/proc hidepid=2 已测试并持久化。"
+    else
+        log_warn "内核不支持或不允许 /proc hidepid=2，未修改 fstab。"
+    fi
+}
+
+ssh_show_connection_logs() {
+    log_step "SSH 连接与 su/sudo 日志（最近 7 天，每类最多 50 条）"
+    if command -v journalctl >/dev/null 2>&1; then
+        local pattern title
+        while IFS='|' read -r title pattern; do
+            printf '\n%s\n' "$title"
+            # sshd-session is used by newer OpenSSH; full messages preserve key fingerprints.
+            journalctl --no-pager --since '7 days ago' -n 50 -o short-iso \
+                -t sshd -t sshd-session -t su -t sudo --grep="$pattern" 2>/dev/null || true
+        done <<'EOF'
+成功公钥登录（用户、来源 IP/端口、密钥指纹）|Accepted publickey
+失败登录 / 拒绝 / 扫描|Failed|Invalid user|not allowed|refused|Unable to negotiate|[Dd]isconnected|[Cc]onnection closed|maximum authentication|[Aa]uthentication failure
+su / sudo 提权|pam_unix\((su|su-l|sudo):|COMMAND=|Successful su|FAILED SU|pam_wheel
+EOF
+    else
+        log_warn "journalctl 不可用。"
+    fi
+    local cmd
+    for cmd in last lastb lastlog2; do
+        printf '\n%s — 最近记录\n' "$cmd"
+        if command -v "$cmd" >/dev/null 2>&1; then
+            case "$cmd" in
+                last|lastb) "$cmd" -n 20 -i 2>/dev/null || true ;;
+                lastlog2) "$cmd" --time 7 2>/dev/null | head -n 21 || true ;;
+            esac
+        else
+            printf '未安装 %s；跳过。\n' "$cmd"
+        fi
+    done
 }

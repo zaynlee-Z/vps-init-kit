@@ -202,13 +202,20 @@ EOF
     rm -f "$tmp_clean" "$tmp_final"
 }
 
+# Read only active literals and fresh cached DDNS answers; never resolve DNS here.
+_firewall_ssh_ignore_ips() {
+    python3 "${VPSKIT_ROOT}/lib/ssh_whitelist.py" \
+        "${1:-/srv/ops/source-whitelist.conf}" "${2:-/srv/ops/edge-runtime/state/ddns.json}"
+}
+
 # 配置并启动 Fail2ban（基于 Debian 13 systemd backend + ufw banaction）
 firewall_setup_fail2ban() {
-    if edge_managed; then log_info "保留边缘受管 jail"; return; fi
     local ssh_port="$1"
     log_info "正在安装并配置 Fail2ban (systemd 日志后端 + UFW 封禁联动)..."
     apt_install_safe fail2ban python3-systemd
 
+    local ignore_ips
+    ignore_ips="$(_firewall_ssh_ignore_ips)" || die "SSH 白名单无效，未更改 Fail2ban 配置。"
     local ban_act="ufw"
     if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
         ban_act="nftables-multiport"
@@ -216,15 +223,13 @@ firewall_setup_fail2ban() {
 
     write_file_idempotent "/etc/fail2ban/jail.d/00-vpskit-sshd.local" 0644 <<EOF || true
 # Managed by vps-init-kit (Debian 13 Trixie systemd backend)
-[DEFAULT]
+[sshd]
 banaction = ${ban_act}
 banaction_allports = ${ban_act}
-backend = systemd
-
-[sshd]
 enabled = true
 port = ${ssh_port}
-mode = normal
+mode = aggressive
+ignoreip = ${ignore_ips}
 backend = systemd
 maxretry = ${F2B_MAXRETRY:-5}
 findtime = ${F2B_FINDTIME:-10m}

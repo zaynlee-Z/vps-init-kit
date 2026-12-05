@@ -14,6 +14,7 @@ CURRENT_BACKUP_DIR=""
 # 初始化本次会话的快照目录
 backup_init_session() {
     local label="${1:-session}"
+    install -d -m 0700 -o root -g root "${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
     if [[ -n "$CURRENT_BACKUP_DIR" && -d "$CURRENT_BACKUP_DIR" ]]; then
         return 0
     fi
@@ -21,7 +22,7 @@ backup_init_session() {
     local ts
     ts="$(date '+%Y%m%d-%H%M%S')"
     CURRENT_BACKUP_DIR="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}/${ts}-${label}"
-    install -d -m 0700 "$CURRENT_BACKUP_DIR/files"
+    install -d -m 0700 "$CURRENT_BACKUP_DIR" "$CURRENT_BACKUP_DIR/files"
     : > "$CURRENT_BACKUP_DIR/manifest.tsv"
     chmod 0600 "$CURRENT_BACKUP_DIR/manifest.tsv"
     log_info "已创建配置备份快照点: ${CURRENT_BACKUP_DIR}"
@@ -73,7 +74,7 @@ backup_restore_snapshot() {
         case "$state" in
             EXISTS)
                 if [[ -e "$snap_dir/files/$backup_name" || -L "$snap_dir/files/$backup_name" ]]; then
-                    install -d -m 0755 "$(dirname "$target_path")"
+                    [[ -d "$(dirname "$target_path")" ]] || install -d -m 0755 "$(dirname "$target_path")"
                     cp -a "$snap_dir/files/$backup_name" "$target_path"
                     log_ok "已恢复原文件: ${target_path}"
                 fi

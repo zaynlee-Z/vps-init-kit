@@ -352,7 +352,7 @@ _setup_srv_directories_and_permissions() {
     _ensure_service_uid 20050 svc_vaultwarden
     _ensure_service_uid 20060 svc_filebrowser
 
-    install -d -m 0755 -o root -g root "$SRV_ROOT"
+    install -d -m 0750 -o root -g root "$SRV_ROOT"
     install -d -m 0750 -o root -g root "${SRV_ROOT}/stacks"
     install -d -m 0750 -o root -g root "${SRV_ROOT}/data"
     install -d -m 0750 -o root -g adm  "${SRV_ROOT}/logs"
@@ -466,8 +466,8 @@ plugins:
       priority: 100
       state_path: "/CLIProxyAPI/plugin-data/secret-manager/state.json"
 
-    # [2] Codex 多号集群调度器（按额度压力/重置时间排序、每号 Protection 保护预留 10%、账号健康监控；
-    #     不拦截 Fast/priority 请求，仅管 Codex；状态目录由 compose 环境变量 CODEX_FLEET_MANAGER_STATE_DIR 指向可写 plugin-data）
+    # [2] Fleet Manager 只调度 CPA 账号优先级最高的 Codex 组。每个账号可开启 10% 保护。
+    #     全组受保护时 CPA 仍可能回退选用其中一个账号。Compose 指定可写的状态目录。
     codex-fleet-manager:
       enabled: true
       priority: 80
@@ -989,7 +989,9 @@ _generate_srv_runbook() {
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **按用途/熟人分 Key（Keeper 100% 识别）**：点侧栏 \`API Key Manager\`（\`cpa-secret-manager\`），直接创建官方同构 \`sk-...\` 密钥，为每把 Key 设置中文备注、过期时间、Token/金额预算上限与**独立模型白名单**（客户端填 \`https://api.${SRV_DOMAIN}/v1\`）。
-   - **10% 预留调度、保护与告警协同**：点侧栏 \`Codex Fleet Manager\`，在【Settings】确认 5h/周保护阈值（默认 10%），再到每个 Codex 账号【Edit】里**勾选 Protection mode**（不勾不生效）；Fast/priority 请求不会被拦截；\`codex-switch-guard\`（\`strip\`）自动清理 Codex 跨号加密状态；\`antigravity-proactive-refresh\` 提前续期防 \`401\`；\`Lamplighter\` 设置页可配 Bark/Telegram 告警与 5h 点火。
+   - **Fleet Manager 只显示一个账号时**，在 CPA 认证文件列表核对 Codex 凭据数量和账号优先级。插件只接管最高组。要共同调度，把目标账号设为相同的最高优先级，再到 Fleet Manager 刷新额度并核对账号数。
+   - **10% 保护**需要在每个账号的【Edit】开启 Protection mode，【Settings】中可分别设置 5 小时和周阈值。插件依据最近一次额度读数避开受保护账号。全部候选不可用时 CPA 仍可能回退选中受保护账号。若要立即停止向某个账号派发新请求，在 CPA 认证文件列表停用该凭据，窗口重置后再启用。
+   - \`codex-switch-guard\`（\`strip\`）自动清理 Codex 跨号加密状态；\`antigravity-proactive-refresh\` 提前续期防 \`401\`；\`Lamplighter\` 设置页可配 Bark/Telegram 告警与 5h 点火。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
    - 查看 \`cat /srv/ops/s-ui-snippets/routing-and-warp.json\`，在【路由列表 -> 导入规则 -> JSON】选【替换】导入，最后点击**页面右上角总【保存】**。
@@ -1556,8 +1558,9 @@ _srv_enforce_permissions() {
     _ensure_service_uid 20050 svc_vaultwarden
     _ensure_service_uid 20060 svc_filebrowser
 
-    install -d -m 0755 -o root -g root "$SRV_ROOT"
-    install -d -m 0755 -o root -g root "${SRV_ROOT}/stacks" "${SRV_ROOT}/data" "${SRV_ROOT}/logs"
+    install -d -m 0750 -o root -g root "$SRV_ROOT"
+    install -d -m 0750 -o root -g root "${SRV_ROOT}/stacks" "${SRV_ROOT}/data"
+    install -d -m 0750 -o root -g adm "${SRV_ROOT}/logs"
     install -d -m 0700 -o root -g root "${SRV_ROOT}/ops"
     install -d -m 0700 -o root -g root "${SRV_ROOT}/ops/nginx-snippets" "${SRV_ROOT}/ops/s-ui-snippets"
 

@@ -6,13 +6,14 @@ enabled = false
 
 [sshd]
 enabled = true
-ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
+mode = aggressive
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 action = vpskit-edge[kind=ssh]
 
 [npmplus-guard]
 enabled = true
-ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-guard
 action = vpskit-edge[kind=guard]
@@ -25,7 +26,7 @@ bantime.maxtime = 4w
 
 [npmplus-auth-scan]
 enabled = true
-ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-auth-scan
 action = vpskit-edge[kind=scan]
@@ -38,7 +39,7 @@ bantime.maxtime = 4w
 
 [sui-reality-scan]
 enabled = true
-ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = sui-reality-scan
 action = vpskit-edge[kind=proxy]

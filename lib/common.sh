@@ -37,6 +37,11 @@ _write_log_file() {
     local ts
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     if [[ -w "$(dirname "$VPSKIT_LOG_FILE")" ]] || [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        (umask 077; touch "$VPSKIT_LOG_FILE") 2>/dev/null || return 0
+        chmod 0600 "$VPSKIT_LOG_FILE" 2>/dev/null || return 0
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+            chown root:root "$VPSKIT_LOG_FILE" || return 0
+        fi
         printf '[%s] [%s] %s\n' "$ts" "$level" "$*" >> "$VPSKIT_LOG_FILE" 2>/dev/null || true
     fi
 }
@@ -185,7 +190,7 @@ write_file_idempotent() {
         backup_register_target "$target_path"
     fi
 
-    install -d -m 0755 "$(dirname "$target_path")"
+    [[ -d "$(dirname "$target_path")" ]] || install -d -m 0755 "$(dirname "$target_path")"
     install -m "$mode" "$tmp_file" "$target_path"
     rm -f "$tmp_file"
     log_ok "已写入配置: ${target_path}"

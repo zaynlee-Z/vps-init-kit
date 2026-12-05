@@ -83,6 +83,7 @@ CLI_SSH_PORT=""
 CLI_PUBKEY=""
 CLI_PUBKEY_GITHUB=""
 CLI_CREATE_USER=""
+CLI_SSH_USER=""
 CLI_PERMIT_ROOT=""
 CLI_TIMEZONE=""
 CLI_SWAP_MB=""
@@ -147,7 +148,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --ssh-port <1-65535>                      指定新的 SSH 端口 (默认: ${DEFAULT_SSH_PORT})
   --pubkey "<ssh-ed25519 ...>"              直接传入 SSH 公钥字符串
   --pubkey-github <username>                从 https://github.com/<username>.keys 自动拉取公钥
-  --create-user <username>                  可选创建普通 sudo (+docker) 运维用户并同步公钥
+  --ssh-user <username>                     专用 SSH 用户 (默认: ${DEFAULT_SSH_USER})，仅可通过 su - 提权
+  --create-user <username>                  --ssh-user 的兼容别名
+  --ssh-logs                                查看 SSH 连接、拒绝探测与 su/sudo 日志
   --permit-root <prohibit-password|no>      Root SSH 登录策略 (默认: ${PERMIT_ROOT_LOGIN})
   --timezone <TZ>                           按需修改系统时区（默认不改，保留系统当前默认时区）
   --swap-mb <MB>                            强制指定要创建的 Swap 大小 (单位 MB，0 表示不创建)
@@ -291,8 +294,18 @@ parse_args() {
                 CLI_PUBKEY_GITHUB="${2:-}"
                 shift 2
                 ;;
+            --ssh-logs)
+                ACTION_MODE="ssh-logs"
+                shift
+                ;;
+            --ssh-user)
+                CLI_SSH_USER="${2:-}"
+                [[ -n "$CLI_SSH_USER" && "$CLI_SSH_USER" != --* ]] || die "--ssh-user 需要指定用户名"
+                shift 2
+                ;;
             --create-user)
                 CLI_CREATE_USER="${2:-}"
+                [[ -n "$CLI_CREATE_USER" && "$CLI_CREATE_USER" != --* ]] || die "--create-user 需要指定用户名"
                 shift 2
                 ;;
             --permit-root)
@@ -388,9 +401,11 @@ install_global_cli() {
     require_root
     local target_dir="/opt/vps-init-kit"
     if [[ "$VPSKIT_ROOT" != "$target_dir" ]]; then
-        install -d -m 0755 "$target_dir"
+        install -d -m 0700 -o root -g root "$target_dir"
         cp -a "${VPSKIT_ROOT}/." "$target_dir/"
     fi
+    chown root:root "$target_dir"
+    chmod 0700 "$target_dir"
     chmod +x "${target_dir}/vpskit.sh"
     ln -sfn "${target_dir}/vpskit.sh" /usr/local/bin/vpskit
     log_ok "已安装至 ${target_dir}，现在你可以在任意位置直接输入 'sudo vpskit' 启动工具箱！"
@@ -431,6 +446,7 @@ run_interactive_menu() {
         printf '  %b[c]%b CPA 只读插件同步与校验  %b(--cpa-plugins: SHA256 强校验拉取并锁死 root:20030)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[w]%b 网站域名防护            %b(查看、添加或移除 NPMplus 域名)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[p]%b 端口放行与撤销          %b(UFW 规则 / Docker 端口映射)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        echo "  [l] SSH 连接与 su/sudo 提权日志 (--ssh-logs)"
         printf '  %b[9]%b 查看服务器全景状态看板  %b(99-status)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[r]%b 备份快照查看与一键回滚  %b(backup & rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[i]%b 注册全局快捷命令 (vpskit)%b(/usr/local/bin/vpskit)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -471,6 +487,7 @@ run_interactive_menu() {
             c|C) srv_cpa_sync_plugins ;;
             w|W) edge_menu_sites ;;
             p|P) firewall_manage_docker_ports_menu ;;
+            l|L) ssh_show_connection_logs ;;
             9) run_module_status ;;
             r|R)
                 backup_list_snapshots
@@ -534,6 +551,10 @@ main() {
                 audit)       run_module_security_audit ;;
                 *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
             esac
+            ;;
+        ssh-logs)
+            require_root
+            ssh_show_connection_logs
             ;;
         bans)
             require_root

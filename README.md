@@ -17,7 +17,8 @@
    - 采用 Debian 13 标准 **deb822** 格式（`/etc/apt/sources.list.d/docker.sources`）安装最新稳定版 `docker-ce` 与 `docker-compose-plugin`（支持国内外源自动探测切换）。
    - 使用 `jq` 非破坏性合并 `/etc/docker/daemon.json`，自动注入容器日志大小上限（`10m` x `3`）与 `live-restore`。
 4. **SSH 零失联加固与满配防火墙 (`04-security.sh` + `05-firewall.sh`)**
-   - **保留 `root` 仅密钥登录**（`PermitRootLogin prohibit-password`），支持粘贴公钥或从 GitHub (`github.com/<user>.keys`) 自动拉取并严格校验格式；可选创建普通 `sudo`（含 `docker` 组）用户。
+   - **专用 SSH 用户隔离**：默认使用 `sshgate`（`--ssh-user` 可指定，`--create-user` 为兼容别名），不授予 sudo/docker 等特权组；登录后通过 `su -` 和 root 密码提权，PAM 仅允许 `sshsu` 组。公网默认 `PermitRootLogin no`，Tailscale/回环保留 root 密钥救援；详见 [SSH 隔离与救援](docs/ssh-isolation.md)。
+   - **连接记录与主机加固**：`vpskit --ssh-logs` 或菜单 `[l]` 查看 SSH 密钥指纹、失败探测与 su/sudo 日志；收紧机密目录权限并启用内核防泄露、`/proc hidepid=2`（容器跳过内核设置）。
    - **兼容保留 `cloud-init`**：通过 `00-vpskit-hardening.conf` 最高优先级覆盖及 `/etc/cloud/cloud.cfg.d/99-vpskit-ssh.cfg`（`ssh_pwauth: false`）防止云平台重启重置密码开关；自动处理 `ssh.socket` 端口劫持。
    - **UFW + Docker 双栈防绕过**：向 `/etc/ufw/after.rules` 与 `/etc/ufw/after6.rules` 幂等注入 IPv4/IPv6 `DOCKER-USER` 链防护规则，彻底解决 `docker run -p` 绕过 UFW 裸奔公网的问题。
    - **Fail2ban 分层封禁**：基础 SSH jail 使用 systemd；按 C1–C3 切换后，guard、auth-scan、sshd 分别使用独立的 nft 超时集合。迁移工具接管旧 vpskit-ufw-docker 和 sshd UFW 封禁。
@@ -254,7 +255,9 @@ sudo vpskit --edge-bans
    - **启动与归档开关**：因默认开启了 `cpa-session-archive`（已收敛缓冲为 `32/4MB` 降低内存峰值），启动 `03-cpa` 请用 `cd /srv/stacks/03-cpa && sudo docker compose --profile archive up -d`（同时拉起 `cpa`、`cpa-keeper` 与私网隔离的 `cpa-session-collector`，并受每日 `15GiB` 红线 GC 守护）；后续如需停用归档，将 `/srv/data/cpa/config.yaml` 中 `cpa-session-archive.enabled` 改为 `false` 并执行 `sudo docker compose --profile archive stop cpa-session-collector && sudo docker restart cpa`。
    - **日常运维与插件配合**：
      - **API Key Manager (`cpa-secret-manager`) & Keeper**：侧栏点 `API Key Manager` 创建官方原生 `sk-...` 密钥，按用途/熟人设中文备注、过期时间、Token/金额预算及**单 Key 模型白名单**——**`Keeper` 100% 识别每把 Key**（使用 `/srv/ops/ports.env` 中的 `KEEPER_LOGIN_PASSWORD` 登录 `/keeper/` 查看账单与生成单 Key 分享页）。
-     - **Codex Fleet Manager（10% 保护防干崩）与多号保护**：侧栏点 `Codex Fleet Manager`，【Settings】5h/周保护阈值默认 10%，并在每个账号【Edit】勾选 **Protection mode**（到线即跳过该号；基于最近一次额度读数，非绝对硬底线；不拦截 Fast）；`codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
+     - **Fleet Manager 只显示一个 Codex 账号时**，先在 CPA 的认证文件列表核对 Codex 凭据数量和各自的账号优先级。Fleet Manager 只列出最高 CPA 优先级组。要让多个账号一起调度，把希望纳入的账号设为相同的最高优先级（例如全部为 `0`），再到 Fleet Manager 刷新额度并核对账号数。插件配置中的 `priority: 80` 控制插件执行顺序。
+     - **10% 额度保护**需要在每个账号的 **Edit → Protection mode** 开启。**Settings** 中 5 小时和周额度的默认阈值均为 10%。读到任一适用窗口剩余 ≤10% 时，插件会优先选其他可用账号。全部候选都不可用时，CPA 的 `fill-first` 回退仍可能选中受保护账号。两次额度读取之间也可能用穿阈值。若要停止向某个账号派发新请求，可在 CPA 认证文件列表中停用该凭据，窗口重置后再启用。已发出的请求仍可能消耗额度。[Fleet Manager 账号保护与调度说明](https://github.com/doer-ee/cpa-plugin-codex-fleet-manager/blob/v0.5.0/README.zh-CN.md)
+     - `codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
 
 ### 6. 配置快照查看与一键回滚
 每次运行修改系统文件前，工具箱都会在 `/var/backups/vps-init-kit/` 下自动生成快照：

@@ -439,6 +439,135 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("f2b_", str(nft.call_args_list))
             self.assertEqual(rt.intersect(["11.1.0.0/24"], ["11.1.0.1/32"]), ["11.1.0.1/32"])
 
+    def test_fail2ban_whitelist_policy_and_ddns_cache(self):
+        e = self.edge
+        path = e.etc / rt.WHITELIST_DEFAULTS
+        self.assertNotIn(path, e.overlay())
+        (e.ops / "Country.mmdb").write_bytes(b"fixture DB")
+        (e.ops / "source-whitelist.conf").write_text(
+            "203.0.113.0/24\n2001:db8::8 scope=source-exempt\nhome.example\n"
+            "stale.example\n198.51.100.7 expires=2000-01-01T00:00:00Z\n"
+        )
+        now = time.time()
+        p.atomic(e.state / "ddns.json", {
+            "home.example": {"time": now, "answers": ["198.51.100.8/32", "2001:db8::9/128"]},
+            "stale.example": {"time": now - 86401, "answers": ["198.51.100.9/32"]},
+        })
+
+        def cached(*args):
+            return p.memberships(*args, lookup=lambda _: ("temporary", []))
+
+        with (
+            patch.object(rt, "memberships", side_effect=cached),
+            patch.object(rt, "nft"),
+            patch.object(rt, "read_static", return_value=([], {})),
+            patch.object(e, "candidate"), patch.object(e, "activate"),
+            patch.object(rt, "run") as run,
+        ):
+            for phase in (None, "installing", "active"):
+                if phase:
+                    p.atomic(e.state / "migration.json", {"phase": phase})
+                e.policy()
+                if phase != "active":
+                    self.assertFalse(path.exists())
+                    run.assert_not_called()
+            expected = ["198.51.100.8/32", "2001:db8::8/128", "2001:db8::9/128", "203.0.113.0/24"]
+            self.assertEqual(p.read_json(e.state / "policy.json")["geo"], expected)
+            self.assertEqual(path.read_text(), "[DEFAULT]\nvpskit_whitelist_ips = " + " ".join(expected) + "\n")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.assertEqual([c.args for c in run.call_args_list], [
+                ("fail2ban-client", "-t"), ("fail2ban-client", "reload"),
+            ])
+            run.reset_mock()
+            e.policy()
+            run.assert_not_called()
+            (e.ops / "source-whitelist.conf").write_text("")
+            e.policy()
+            self.assertEqual(path.read_text(), "[DEFAULT]\nvpskit_whitelist_ips = \n")
+            run.assert_any_call("fail2ban-client", "reload")
+
+    def test_fail2ban_whitelist_failed_validation_retries(self):
+        e = self.edge
+        p.atomic(e.state / "migration.json", {"phase": "active"})
+        path = e.etc / rt.WHITELIST_DEFAULTS
+        for previous in (None, b"[DEFAULT]\nvpskit_whitelist_ips = 203.0.113.1/32\n"):
+            if previous:
+                p.atomic(path, previous, 0o644)
+            with patch.object(rt, "run", side_effect=RuntimeError("invalid configuration")) as run:
+                with self.assertRaisesRegex(RuntimeError, "invalid configuration"):
+                    e._sync_fail2ban_whitelist(["203.0.113.2/32"])
+                run.assert_called_once_with("fail2ban-client", "-t")
+            self.assertEqual(path.read_bytes() if path.exists() else None, previous)
+        with patch.object(rt, "run") as run:
+            e._sync_fail2ban_whitelist(["203.0.113.2/32"])
+            run.assert_any_call("fail2ban-client", "reload")
+
+    def test_fail2ban_whitelist_add_unbans_only_active_single_hosts(self):
+        e = self.edge
+        (e.ops / "Country.mmdb").write_bytes(b"fixture DB")
+        with (
+            patch.object(rt, "nft"),
+            patch.object(rt, "read_static", return_value=([], {})),
+            patch.object(e, "candidate"), patch.object(e, "activate"),
+            patch.object(rt, "run", return_value="vpskit-edge") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            e.wl("add", "203.0.113.1")
+            run.assert_not_called()
+            p.atomic(e.state / "migration.json", {"phase": "active"})
+            for source, addr in (("203.0.113.1", "203.0.113.1"), ("2001:db8::1/128", "2001:db8::1")):
+                run.reset_mock()
+                e.wl("add", source)
+                calls = [c.args for c in run.call_args_list]
+                for jail in rt.JAILS:
+                    unban = ("fail2ban-client", "set", jail, "unbanip", addr)
+                    self.assertIn(unban, calls)
+                    self.assertLess(calls.index(("fail2ban-client", "reload")), calls.index(unban))
+            for source, options in (
+                ("203.0.113.0/24", {}),
+                ("203.0.113.9", {"expires": "2000-01-01T00:00:00Z"}),
+                ("203.0.113.10", {"sync": False}),
+            ):
+                run.reset_mock()
+                e.wl("add", source, **options)
+                self.assertFalse(any("unbanip" in c.args for c in run.call_args_list))
+
+    def test_fail2ban_whitelist_templates(self):
+        defaults = configparser.ConfigParser()
+        defaults.read(rt.FB / "edge-rescue-defaults.conf")
+        self.assertEqual(defaults["DEFAULT"]["ignoreip"], "127.0.0.0/8 ::1")
+        self.assertEqual(defaults["DEFAULT"]["vpskit_whitelist_ips"], "")
+        jails = configparser.ConfigParser(interpolation=None)
+        jails.read(rt.FB / "jail-vpskit-edge.local")
+        self.assertEqual(jails["sshd"]["mode"], "aggressive")
+        for jail in rt.JAILS:
+            self.assertEqual(jails[jail]["ignoreip"],
+                             "%(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s")
+
+    def test_fail2ban_whitelist_force_cleanup_without_backups(self):
+        e = self.edge
+        path = e.etc / rt.WHITELIST_DEFAULTS
+        for phase in (None, "active"):
+            if phase:
+                p.atomic(e.state / "migration.json", {"phase": phase})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            p.atomic(path, "[DEFAULT]\nvpskit_whitelist_ips = 203.0.113.1/32\n", 0o644)
+
+            def command(*args):
+                if args == ("systemctl", "restart", "fail2ban"):
+                    self.assertFalse(path.exists())
+                return ""
+
+            with (
+                patch.object(e, "bans", return_value=[]),
+                patch.object(rt, "run", side_effect=command) as run,
+                patch.object(rt, "table_exists", return_value=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                e.rollback(False, True)
+                self.assertFalse(path.exists())
+                run.assert_any_call("systemctl", "restart", "fail2ban")
+
     def test_t11_image_log_adapter_and_rotation(self):
         conf = self.root / "nginx.conf"
         launch = self.root / "launch.sh"
@@ -572,6 +701,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_t13_forward_commit_and_normal_rollback(self):
         e = self.edge
+        (e.ops / "source-whitelist.conf").write_text("198.51.100.42\n")
         old = True
         calls = []
         now = int(time.time())
@@ -601,6 +731,12 @@ class PolicyTests(unittest.TestCase):
                 return raw if args[2] == "npmplus-scan" else ssh_raw
             if args == ("systemctl", "restart", "fail2ban"):
                 old = not (e.etc / "fail2ban/jail.d/99-vpskit-edge.local").exists()
+                whitelist = e.etc / rt.WHITELIST_DEFAULTS
+                if old:
+                    self.assertFalse(whitelist.exists())
+                else:
+                    self.assertEqual(whitelist.read_text(),
+                                     "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
             if args == ("ufw", "status", "numbered"):
                 return ufw
             return ""
@@ -1059,6 +1195,7 @@ main "$@"
                 e._sync_fail2ban_overlay(upgrade=True)
             run.assert_called_once_with("fail2ban-client", "-t")
         self.assertFalse(rescue.exists())
+        self.assertFalse((e.etc / rt.WHITELIST_DEFAULTS).exists())
         self.assertTrue(all(path.read_text() == "previous" for path in overlay if path != rescue))
 
     def test_subboost_bindings_and_guard(self):
@@ -1116,9 +1253,12 @@ main "$@"
         rescue = e.etc / rt.RESCUE_DEFAULTS
         rescue.parent.mkdir(parents=True)
         rescue.write_text("# previous rescue configuration")
+        (e.ops / "source-whitelist.conf").write_text("198.51.100.42\n")
         (e.etc / "fail2ban/action.d").mkdir(parents=True)
         with patch.object(rt, "run", side_effect=run) as calls, patch.object(rt, "nft") as nft:
             e.upgrade_runtime()
+            self.assertEqual((e.etc / rt.WHITELIST_DEFAULTS).read_text(),
+                             "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
             nft.assert_called_once()
             commands = nft.call_args.args[0].splitlines()
             self.assertEqual(len(commands), 6)
@@ -1139,6 +1279,7 @@ main "$@"
                 e.rollback(False, False)
             self.assertEqual((e.etc / "fail2ban/action.d/vpskit-edge.conf").read_text(), "previous action")
             self.assertEqual(rescue.read_text(), "# previous rescue configuration")
+            self.assertFalse((e.etc / rt.WHITELIST_DEFAULTS).exists())
             self.assertFalse((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").exists())
 
 

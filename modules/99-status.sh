@@ -93,6 +93,7 @@ run_module_status() {
     printf '  %-18s : %s\n' "TCP 拥塞控制" "$bbr_status"
     echo "  --------------------------------------------------------------------"
     printf '  %-18s : 端口=%b%s%b | 密码登录=%s | Root策略=%s\n' "SSH 安全策略" "$C_BOLD" "$CURRENT_SSH_PORT" "$C_RESET" "$ssh_pw_auth" "$ssh_root_login"
+    _ssh_isolation_status
     printf '  %-18s : %b\n' "UFW 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
     printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
@@ -131,6 +132,9 @@ run_module_security_audit() {
     else
         _audit_warn "SSH 仍在使用默认 22 端口"
     fi
+
+    _audit_ssh_isolation
+    _audit_directory_kernel_security
 
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
     local ufw_out=""
@@ -280,6 +284,7 @@ run_module_security_audit() {
     # 6. Fail2ban 规则与转发链动作核查
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         _audit_pass "Fail2ban 入侵防御守护进程运行正常"
+        _audit_ssh_fail2ban_whitelist
         if ! edge_managed && [[ -f /etc/fail2ban/jail.d/10-vpskit-npmplus.local ]]; then
             if grep -q "banaction = vpskit-ufw-docker" /etc/fail2ban/jail.d/10-vpskit-npmplus.local 2>/dev/null; then
                 _audit_pass "[npmplus-scan] 已采用转发链精准封禁动作 (vpskit-ufw-docker)，真封 443 且不误锁 SSH"
@@ -294,4 +299,173 @@ run_module_security_audit() {
     echo "  --------------------------------------------------------------------"
     printf '  审计汇总: %bPASS=%d%b | %bWARN=%d%b | %bFAIL=%d%b\n\n' \
         "$C_GREEN" "$pass_cnt" "$C_RESET" "$C_YELLOW" "$warn_cnt" "$C_RESET" "$C_RED" "$fail_cnt" "$C_RESET"
+}
+
+_ssh_installed_jump_user() {
+    awk 'tolower($1) == "match" {exit} tolower($1) == "allowusers" {print $2; exit}' \
+        /etc/ssh/sshd_config.d/00-vpskit-hardening.conf 2>/dev/null || true
+}
+
+_ssh_su_group() {
+    awk '/^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel[.]so/ {
+        for (i=4; i<=NF; i++) if ($i ~ /^group=/) {sub(/^group=/, "", $i); print $i; exit}
+    }' /etc/pam.d/su 2>/dev/null || true
+}
+
+_ssh_effective() {
+    sshd -T -C "user=$1,addr=$2,host=vpskit-audit" 2>/dev/null
+}
+
+_ssh_isolation_status() {
+    local user group rescue public root_ts root_public
+    user="$(_ssh_installed_jump_user)"; group="$(_ssh_su_group)"
+    rescue="$(_ssh_effective root 100.64.0.1 || true)"
+    public="$(_ssh_effective root 198.51.100.1 || true)"
+    root_ts="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$rescue")"
+    root_public="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$public")"
+    printf '  SSH 专用用户       : %s\n' "${user:-未配置}"
+    printf '  Tailscale/回环救援 : root=%s | 公网 root=%s（还受 AllowUsers 限制）\n' "${root_ts:-unknown}" "${root_public:-unknown}"
+    printf '  PAM su 授权组      : %s (pam_wheel use_uid)\n' "${group:-未配置}"
+}
+
+_audit_ssh_isolation() {
+    _ssh_isolation_status
+    local user group public allow expected rescue addr effective root_policy groups member gid
+    user="$(_ssh_installed_jump_user)"; group="$(_ssh_su_group)"
+    public="$(_ssh_effective root 198.51.100.1 || true)"
+    root_policy="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$public")"
+    if [[ "$root_policy" == no ]]; then
+        _audit_pass "公网 PermitRootLogin=no"
+    else
+        _audit_warn "公网 PermitRootLogin=${root_policy:-unknown}（可能为显式覆盖）；必须由 AllowUsers 限制"
+    fi
+    allow="$(printf '%s\n' "$public" | _ssh_effective_allowusers)"
+    expected="$user root@100.64.0.0/10 root@fd7a:115c:a1e0::/48 root@127.0.0.1 root@::1"
+    rescue=false
+    if [[ -n "$user" && "$allow" == "$expected" ]]; then
+        rescue=true
+        _audit_pass "AllowUsers 仅允许 ${user} 与 Tailscale/回环 root"
+    elif [[ -n "$user" && "$allow" == "$user" ]]; then
+        _audit_pass "AllowUsers 仅允许 ${user}，root 救援关闭"
+    else
+        _audit_fail "AllowUsers 不符合专用用户隔离策略: ${allow:-未设置}"
+    fi
+    for addr in 100.64.0.1 fd7a:115c:a1e0::1 127.0.0.1 ::1; do
+        effective="$(_ssh_effective root "$addr" || true)"
+        root_policy="$(awk '$1 == "permitrootlogin" {print $2}' <<< "$effective")"
+        if [[ "$rescue" == true && "$root_policy" != prohibit-password && "$root_policy" != without-password ]]; then
+            _audit_fail "root 救援 ${addr} 未采用仅密钥策略: ${root_policy:-unknown}"
+        fi
+    done
+    if [[ -n "$user" ]] && id "$user" >/dev/null 2>&1; then
+        groups="$(id -nG "$user")"
+        if [[ "$(id -u "$user")" == 0 || " $groups " =~ [[:space:]](sudo|docker|adm|systemd-journal|wheel)[[:space:]] ]]; then
+            _audit_fail "SSH 用户 ${user} 具有特权身份或组: ${groups}"
+        else
+            _audit_pass "SSH 专用用户 ${user} 无 sudo/docker/adm/systemd-journal/wheel 组权限"
+        fi
+        [[ ! -e "/etc/sudoers.d/90-vpskit-${user}" ]] || _audit_fail "SSH 用户遗留受管 sudoers 授权"
+    else
+        _audit_fail "SSH 专用用户不存在"
+    fi
+    local rendered
+    rendered="$(mktemp)"
+    if [[ -n "$group" ]] && _render_su_pam "$group" < /etc/pam.d/su > "$rendered" && cmp -s "$rendered" /etc/pam.d/su; then
+        member="$(getent group "$group" | cut -d: -f4 || true)"
+        gid="$(getent group "$group" | cut -d: -f3 || true)"
+        if [[ -n "$user" && "$member" == "$user" && -n "$gid" ]] && ! getent passwd | awk -F: -v gid="$gid" -v user="$user" '$4 == gid && $1 != user {bad=1} END {exit !bad}'; then
+            _audit_pass "pam_rootok 后仅允许 ${group} (${user}) 使用 su"
+        else
+            _audit_fail "su 授权组成员不符合唯一 SSH 用户策略"
+        fi
+    else
+        _audit_fail "PAM su 缺少紧随 pam_rootok 的 pam_wheel required use_uid 规则"
+    fi
+    rm -f "$rendered"
+    [[ "$(passwd -S root 2>/dev/null | awk '{print $2}')" == P ]] || _audit_fail "root 密码锁定或未设置，su - 不可用"
+}
+
+_audit_directory_kernel_security() {
+    local path expected actual key value
+    while read -r path expected; do
+        [[ -e "$path" ]] || { _audit_warn "尚未创建 ${path}"; continue; }
+        actual="$(stat -c '%a:%U:%G' "$path")"
+        if [[ "$actual" == "$expected" ]]; then
+            _audit_pass "${path} ${actual}"
+        else
+            _audit_fail "${path} 权限 ${actual}，预期 ${expected}"
+        fi
+    done <<'EOF'
+/root 700:root:root
+/opt/vps-init-kit 700:root:root
+/var/backups/vps-init-kit 700:root:root
+/var/log/vps-init-kit.log 600:root:root
+/srv 750:root:root
+/srv/stacks 750:root:root
+/srv/data 750:root:root
+/srv/logs 750:root:adm
+/srv/ops 700:root:root
+EOF
+    if [[ "${IS_CONTAINER:-false}" == true ]]; then
+        _audit_warn "容器环境：内核与 hidepid 由宿主管理"
+        return 0
+    fi
+    for key in kernel.dmesg_restrict=1 kernel.kptr_restrict=2 fs.protected_hardlinks=1 fs.protected_symlinks=1 fs.suid_dumpable=0; do
+        value="$(sysctl -n "${key%=*}" 2>/dev/null || true)"
+        if [[ "$value" == "${key#*=}" ]]; then
+            _audit_pass "$key"
+        else
+            _audit_fail "${key%=*}=${value:-unknown}，预期 ${key#*=}"
+        fi
+    done
+    if findmnt -n -o OPTIONS /proc | grep -qE '(^|,)hidepid=(2|invisible)(,|$)'; then
+        _audit_pass "/proc hidepid=2 生效"
+    else
+        _audit_fail "/proc hidepid=2 未生效"
+    fi
+    if awk '$1 !~ /^#/ && $2 == "/proc" && $3 == "proc" && $4 ~ /(^|,)hidepid=2(,|$)/ {ok=1} END {exit !ok}' /etc/fstab; then
+        _audit_pass "/proc hidepid=2 已持久化"
+    else
+        _audit_warn "/proc hidepid=2 未写入 fstab"
+    fi
+}
+
+_audit_ssh_fail2ban_whitelist() {
+    local expected actual missing
+    if ! expected="$(_firewall_ssh_ignore_ips)"; then
+        _audit_fail "无法解析 SSH Fail2ban 白名单"
+        return
+    fi
+    if ! actual="$(fail2ban-client get sshd ignoreip 2>/dev/null)"; then
+        _audit_fail "无法查询 sshd jail 的实际 ignoreip"
+        return
+    fi
+    # Compare network coverage, accepting canonical host/CIDR and wider rescue nets.
+    missing="$(python3 - "$expected" "$actual" <<'PY'
+import ipaddress as ip
+import re
+import sys
+nets = []
+for token in re.split(r"[\s,'\[\]]+", sys.argv[2]):
+    try:
+        nets.append(ip.ip_network(token))
+    except ValueError:
+        pass
+for token in sys.argv[1].split():
+    wanted = ip.ip_network(token)
+    if not any(wanted.version == net.version and wanted.subnet_of(net) for net in nets):
+        print(token)
+PY
+)"
+    if [[ -z "$missing" ]]; then
+        _audit_pass "sshd ignoreip 覆盖救援地址、有效白名单与缓存 DDNS"
+    else
+        _audit_fail "sshd ignoreip 缺少: ${missing//$'\n'/ }（重新运行 firewall 模块同步）"
+    fi
+    if (edge_managed && grep -qE '^mode[[:space:]]*=[[:space:]]*aggressive[[:space:]]*$' /etc/fail2ban/jail.d/99-vpskit-edge.local 2>/dev/null) || \
+       grep -qE '^mode[[:space:]]*=[[:space:]]*aggressive[[:space:]]*$' /etc/fail2ban/jail.d/00-vpskit-sshd.local 2>/dev/null; then
+        _audit_pass "sshd jail 配置 aggressive 探测封禁"
+    else
+        _audit_fail "sshd jail 未配置 aggressive 模式"
+    fi
 }

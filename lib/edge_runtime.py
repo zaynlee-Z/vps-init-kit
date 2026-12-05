@@ -72,6 +72,7 @@ NPM_NGINX_SH = (
 )
 FB = BASE / "templates/srv/fail2ban"
 RESCUE_DEFAULTS = "fail2ban/jail.d/00-vpskit-edge-rescue.conf"
+WHITELIST_DEFAULTS = "fail2ban/jail.d/01-vpskit-edge-whitelist.conf"
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
     {
@@ -890,7 +891,9 @@ http {
                 npm_nginx("-t")
                 npm_nginx("-s", "reload")
             atomic(journal, dict(stage="last-good", error=str(e), active=recovery))
+            self._sync_fail2ban_whitelist(retained if prev else [])
             raise
+        self._sync_fail2ban_whitelist(geo)
         keep = {version, recovery, BOOT}
         for child in self.ng.iterdir():
             if re.fullmatch("[0-9a-f]{24}", child.name) and child.name not in keep:
@@ -967,7 +970,27 @@ http {
         else:
             raise ValueError("unknown whitelist operation")
         self._write_ops("source-whitelist.conf", "\n".join(kept).rstrip() + "\n")
-        self._sync_if_enabled(sync)
+        active = read_json(self.state / "migration.json", {}).get("phase") == "active"
+        if sync and active:
+            require(not (self.state / "rollback.json").exists(), "edge rolling back")
+            self.policy()
+            if op == "add" and "/" in target:
+                net = ip.ip_network(target)
+                geo = read_json(self.state / "policy.json", {}).get("geo", [])
+                if net.num_addresses == 1 and target in geo:
+                    # Limit unbans to managed edge jails, after ignoreip was applied.
+                    addr = str(net.network_address)
+                    for jail in JAILS:
+                        try:
+                            require(
+                                "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
+                                f"{jail}: not an edge jail",
+                            )
+                            run("fail2ban-client", "set", jail, "unbanip", addr)
+                        except (ValueError, RuntimeError) as e:
+                            print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
+        else:
+            self._sync_if_enabled(sync)
 
     def geo(self, op, targets=(), sync=True):
         path = self.ops / "geo-deny-countries.conf"
@@ -1232,6 +1255,39 @@ http {
         migration["rescue_backup"] = True
         atomic(self.state / "migration.json", migration)
 
+    def _fail2ban_whitelist_content(self, geo=None):
+        if geo is None:
+            geo, _, cache = memberships(
+                whitelist((self.ops / "source-whitelist.conf").read_text()),
+                read_json(self.state / "ddns.json", {}), time.time(), self.conf()["bridge_gateway"],
+            )
+            atomic(self.state / "ddns.json", cache)
+        return ("[DEFAULT]\nvpskit_whitelist_ips = " + " ".join(geo) + "\n").encode()
+
+    def _sync_fail2ban_whitelist(self, geo):
+        if read_json(self.state / "migration.json", {}).get("phase") != "active":
+            return
+        path = self.etc / WHITELIST_DEFAULTS
+        raw = self._fail2ban_whitelist_content(geo)
+        previous = path.read_bytes() if path.exists() else None
+        if previous == raw:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic(path, raw, 0o644)
+        reloading = False
+        try:
+            run("fail2ban-client", "-t")
+            reloading = True
+            run("fail2ban-client", "reload")
+        except Exception:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic(path, previous, 0o644)
+            if reloading:
+                run("fail2ban-client", "reload")
+            raise
+
     def _sync_fail2ban_overlay(self, *, upgrade=False):
         """Install managed configuration and verify the live jail bindings."""
         overlay = self.overlay()
@@ -1240,6 +1296,9 @@ http {
             for name in ("filter.d/npmplus-guard.conf", "filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local"):
                 changed.add(self.etc / "fail2ban" / name)
             overlay = {p: raw for p, raw in overlay.items() if p in changed}
+        # Generated state is deliberately outside overlay()'s numbered backup slots.
+        # Install it in the same validated transaction as the jail configuration.
+        overlay[self.etc / WHITELIST_DEFAULTS] = self._fail2ban_whitelist_content()
         previous = {}
         reloading = False
         try:
@@ -1372,6 +1431,7 @@ http {
                 )
 
         def restore_files():
+            (self.etc / WHITELIST_DEFAULTS).unlink(missing_ok=True)
             phase = self.state / "migration.json"
             if phase.exists():
                 backup = self.state / "legacy-overlay"
@@ -1411,6 +1471,7 @@ http {
         step(detach_region)
         step(restore_files)
         if force and not (self.state / "legacy-overlay").is_dir():
+            step(lambda: (self.etc / WHITELIST_DEFAULTS).unlink(missing_ok=True))
             for p, content in self.overlay().items():
                 if p.is_file() and p.read_bytes() == content:
                     p.unlink()
