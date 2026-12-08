@@ -1273,6 +1273,16 @@ http {
                     m = re.search(r"\bfrom\s+([0-9.]+)\b", line)
                     if m:
                         safe_ips.add(m.group(1))
+        # 2b) s-ui authenticated inbound clients -> safe_ips (never auto-blacklist active node ISP /24)
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "CONTAINER_NAME=s-ui")
+            for line in out.splitlines():
+                m = re.search(
+                    r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+\[?([0-9a-fA-F:.]+)\]?:\d+",
+                    line,
+                )
+                if m:
+                    safe_ips.add(m.group(1))
         # 3) NPMplus access logs: 2xx/3xx -> safe_ips; 444 guard -> events
         cutoff = time.time() - hours * 3600
         for name in ("access", "fallback_access"):
@@ -1467,10 +1477,17 @@ http {
                     if m:
                         record(m.group(1), "ssh", for_subnet=True)
 
-        # 5) s-ui Reality invalid connection scans
+        # 5) s-ui: authenticated inbound clients -> safe_ips; Reality invalid connection scans -> events
         with contextlib.suppress(RuntimeError, OSError):
             out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "CONTAINER_NAME=s-ui")
             for line in out.splitlines():
+                m_ok = re.search(
+                    r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+\[?([0-9a-fA-F:.]+)\]?:\d+",
+                    line,
+                )
+                if m_ok:
+                    safe_ips.add(m_ok.group(1))
+                    continue
                 if "REALITY: processed invalid connection" not in line:
                     continue
                 m = re.search(r"from\s+\[?([0-9a-fA-F:.]+)\]?:\d+", line)
@@ -1597,6 +1614,31 @@ http {
         else:
             print(f"近 {hours}h 无需新增自动拉黑网段（无新增高危 /24，无过期自动条目）。")
         return added
+
+    def bl_clear_auto(self):
+        path = self.ops / "source-blacklist.conf"
+        if not path.exists():
+            print("黑名单文件不存在，无需清理。")
+            return 0
+        raw = path.read_text()
+        kept = []
+        removed = 0
+        for line in raw.splitlines():
+            body, _, comment = line.partition("#")
+            if body.strip() and comment.strip().startswith("auto-"):
+                removed += 1
+                continue
+            kept.append(line)
+        if not removed:
+            print("当前黑名单中没有自动拉黑 (# auto-) 条目。")
+            return 0
+        self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
+        if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
+            blocks = self.sync_blacklist()
+            print(f"已清空 {removed} 条自动拉黑条目（保留手工黑名单，当前内核生效 {len(blocks)} 条）。")
+        else:
+            print(f"已清空 {removed} 条自动拉黑条目（保留手工黑名单）。")
+        return removed
 
     def ticket(self, op, kind, addr, seconds=0, start=None):
         require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")

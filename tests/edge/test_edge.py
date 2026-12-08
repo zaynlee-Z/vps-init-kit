@@ -917,21 +917,36 @@ main "$@"
         script = self.root / "vpskit.sh"
         script.write_text(before + "\n" + stubs)
         selections = [
-            "w", "1", "pan", "", "1", "feed", "3", "2", "feed", "0",
-            "p", "2", "443/icmp", "2", "9999", "2", "3478/udp", "3", "3478/udp",
+            # [5] 网站域名与端口管控 -> [1] 域名防护 -> [2] 端口管控 -> [0] 返回
+            "5",
+            "1", "1", "pan", "", "1", "feed", "3", "2", "feed", "1", "api2", "2", "0",
+            "2", "2", "443/icmp", "2", "9999", "2", "3478/udp", "3", "3478/udp",
             "1", "443/tcp", "4", "443/tcp", "0",
-            "e", "u", "d", "1", "api2", "2", "0", "p", "0", "0", "0",
+            "0",
+            # [4] 边缘防护中心 -> [6] 升级与同步 -> [3] 地区策略 -> [4] 黑名单(验证 YES 门禁) -> [5] 白名单 -> [0] 返回
+            "4",
+            "6", "1", "0",
+            "3", "0",
+            "4", "2", "", "5", "", "5", "YES", "0",
+            "5", "0",
+            "0",
+            "0",
         ]
         result = subprocess.run(["bash", str(script)], input="\n".join(selections) + "\n",
                                 text=True, capture_output=True, check=True, timeout=10)
+        lines = result.stdout.splitlines()
         for line in (
             "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
             "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
+            "EDGE --geo list", "EDGE --wl list", "EDGE --bl list",
+            "EDGE --bl auto --hours 24 --min-ips 5 --days 30 --dry-run",
+            "EDGE --bl clear-auto",
             "UFW route allow proto udp from any to any port 3478 comment VPSKit Docker 3478/udp",
             "UFW route delete allow proto udp from any to any port 3478",
             "UFW allow 443/tcp", "UFW delete allow 443/tcp", "test-proxy 8080->80/tcp",
         ):
-            self.assertIn(line, result.stdout.splitlines())
+            self.assertIn(line, lines)
+        self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 5 --days 30", lines)
         self.assertIn("无效的容器端口", result.stderr)
         self.assertNotIn("已放行 Docker 容器公网转发规则 9999/tcp", result.stdout)
 
@@ -1489,6 +1504,46 @@ main "$@"
         self.assertNotIn("198.51.100.7", bl_text)
         self.assertIn("203.0.113.9", bl_text)
         self.assertTrue(any("add element inet vpskit_edge manual_block_v4 { 85.217.149.0/24 }" in b for _, b in nft_calls))
+
+        # 5b) bl_clear_auto removes only # auto- entries and preserves manual entries
+        nft_calls.clear()
+        with (
+            patch.object(rt, "run", side_effect=fake_nft_run),
+            patch.object(rt, "nft", side_effect=lambda b, check=False: nft_calls.append((check, b))),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            removed_cnt = e.bl_clear_auto()
+        self.assertEqual(removed_cnt, 1)
+        bl_after_clear = (e.ops / "source-blacklist.conf").read_text()
+        self.assertNotIn("85.217.149.0/24", bl_after_clear)
+        self.assertIn("203.0.113.9", bl_after_clear)
+        self.assertTrue(any("flush set inet vpskit_edge manual_block_v4" in b for _, b in nft_calls))
+
+        # 5c) bl_suggest protects s-ui authenticated client /24 subnets (both TCP & UDP)
+        def fake_sui_suggest_run(*args, **kw):
+            if args[:2] == ("journalctl", "-k"):
+                return "\n".join(
+                    [f"[UFW BLOCK] IN=ens7 OUT= SRC=111.222.33.{i} DST=1.1.1.1 PROTO=TCP SPT=1000{i} DPT=4000{i}" for i in range(1, 7)]
+                    + [f"[UFW BLOCK] IN=ens7 OUT= SRC=111.222.44.{i} DST=1.1.1.1 PROTO=TCP SPT=1000{i} DPT=4000{i}" for i in range(1, 7)]
+                    + [f"[UFW BLOCK] IN=ens7 OUT= SRC=85.217.149.{i} DST=1.1.1.1 PROTO=TCP SPT=1000{i} DPT=4000{i}" for i in range(1, 7)]
+                )
+            if "CONTAINER_NAME=s-ui" in args:
+                return (
+                    "INFO - inbound/vless[r] inbound connection from 111.222.33.99:51234\n"
+                    "INFO - inbound/hysteria2[h] inbound packet connection from 111.222.44.88:60000\n"
+                    "INFO - inbound/vless[r] inbound connection to 85.217.149.1:443\n"
+                    "ERROR - inbound/vless[r] process connection from 85.217.149.2:50000: REALITY invalid\n"
+                )
+            return ""
+
+        with (
+            patch.object(rt, "run", side_effect=fake_sui_suggest_run),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            sui_ranked = e.bl_suggest(hours=24, min_ips=5, as_json=True)
+        self.assertEqual([r["cidr"] for r in sui_ranked], ["85.217.149.0/24"])
 
         # 6) 24h full-chain anomaly summary (anomalies) + --anomalies help wiring
         logs_dir = e.root / "srv/logs/npmplus"

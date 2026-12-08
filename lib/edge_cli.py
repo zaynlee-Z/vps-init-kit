@@ -85,6 +85,7 @@ def main(argv):
         auto_p.add_argument("--days", type=int, default=30)
         auto_p.add_argument("--max-add", type=int, default=20)
         auto_p.add_argument("--dry-run", action="store_true")
+        sub.add_parser("clear-auto")
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -228,6 +229,8 @@ def main(argv):
                     max_add=args.max_add,
                     dry_run=args.dry_run,
                 )
+            elif args.op == "clear-auto":
+                edge.bl_clear_auto()
             else:
                 edge.bl(
                     args.op,

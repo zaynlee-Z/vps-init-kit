@@ -369,7 +369,16 @@ srv_npmplus_repair true
         text = (ROOT / "vpskit.sh").read_text()
         self.assertNotIn('prompt_input "请输入菜单编号" "1" choice', text)
         self.assertIn('[[ -z "$choice" ]] && continue', text)
+        self.assertIn('[[ -z "$init_choice" ]] && continue', text)
         self.assertIn('_confirm_interactive_system_action "一键标准开荒全流程" "true"', text)
+        self.assertIn("--self-update", text)
+        self.assertIn("clear-auto", text)
+        # Verify V2 menu grouping and order (high-frequency ops first, init moved to [s])
+        self.assertIn("【一、高频攻防与实时监控】", text)
+        self.assertIn("1) firewall_bans_interactive_menu ;;", text)
+        self.assertIn("2) edge_menu_troubleshoot ;;", text)
+        self.assertIn("s|S) new_server_init_menu ;;", text)
+        self.assertIn("u|U) toolbox_update_menu ;;", text)
         # Verify already-initialized host rejects anything other than exact uppercase YES
         script = text.removesuffix('main "$@"\n')
         res = subprocess.run(
@@ -378,6 +387,8 @@ srv_npmplus_repair true
                 "-c",
                 script
                 + """
+parse_args --self-update
+echo "SELF_UPDATE=$ACTION_MODE"
 _vpskit_is_initialized() { return 0; }
 prompt_input() { printf -v "$3" '%s' ""; }
 if _confirm_interactive_system_action "一键标准开荒全流程" "true"; then
@@ -397,6 +408,7 @@ fi
             capture_output=True,
             check=True,
         )
+        self.assertIn("SELF_UPDATE=self-update", res.stdout)
         self.assertIn("BLOCKED_EMPTY", res.stdout)
         self.assertIn("ALLOWED_YES", res.stdout)
 
