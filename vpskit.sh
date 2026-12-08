@@ -780,7 +780,7 @@ run_interactive_menu() {
         echo ""
         printf '  %b安全防护%b\n' "$C_BOLD" "$C_RESET"
         printf '  %b[1]%b 封禁管理         %b查看动态封禁、解封或转永久黑名单%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b 异常处置         %b24h 异常来源排行、诊断与强制拉黑%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[2]%b 异常处置         %b24h 异常排行、强拉黑、解封与加白%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[3]%b 实时监控         %b实时追踪入站请求与拦截事件%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[4]%b 访问控制         %b黑名单、白名单、地区策略与边缘规则%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""

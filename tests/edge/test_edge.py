@@ -941,11 +941,14 @@ main "$@"
             "2", "0",
             "3", "5", "", "5", "YES", "0",
             "0",
-            # [2] 异常处置 -> [1] 强拉黑异常IP(1成功,2受保护回车取消) -> [2] 拉黑/24(S1,默认30天) -> [3] 按编号诊断1 -> [0] 返回
+            # [2] 异常处置 -> [1] 强拉黑异常IP(1成功,2受保护回车取消) -> [2] 拉黑/24(S1,默认30天)
+            # -> [3] 一键解封(2) -> [4] 加白名单(2,默认仅451,永久) -> [5] 按编号诊断1 -> [0] 返回
             "2",
             "1", "1 2", "", "",
             "2", "S1", "",
-            "3", "1",
+            "3", "2",
+            "4", "2", "", "",
+            "5", "1",
             "0",
             # [1] 封禁管理 -> [3] 升级为永久黑名单(1) -> [4] 清空动态封禁(回车取消) -> [0] 返回
             "1",
@@ -965,6 +968,8 @@ main "$@"
             "EDGE --bl clear-auto",
             "EDGE --bl add 45.141.233.18 --note manual-anomaly",
             "EDGE --bl add 69.5.169.0/24 --note manual-anomaly-subnet --days 30",
+            "EDGE --edge-unban 111.222.33.44",
+            "EDGE --wl add 111.222.33.44 --note from-anomaly",
             "EDGE --edge-diagnose 45.141.233.18",
             "EDGE --bl add 85.217.149.6 --note promoted-from-ban",
             "UFW route allow proto udp from any to any port 3478 comment VPSKit Docker 3478/udp",

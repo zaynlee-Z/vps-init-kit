@@ -431,14 +431,14 @@ edge_menu_troubleshoot() {
     local t_choice="" pick="" days="" target_ip="" hours_in=""
     while true; do
         ui_screen_header "主菜单 > 异常处置" \
-            "汇总 SSH / NPM / TLS / UFW / Reality 异常来源，支持对未封禁慢扫 IP 按编号强制拉黑。" \
+            "汇总 SSH / NPM / TLS / UFW / Reality 异常来源，支持按编号强制拉黑、一键解封或加入白名单。" \
             "vpskit --anomalies --hours ${hours}  |  vpskit --diagnose <IP>"
 
         local anom_json=""
-        local -a anom_ips=() anom_prot=() anom_cidrs=()
+        local -a anom_ips=() anom_prot=() anom_bl=() anom_cidrs=()
         anom_json="$(edge_cli --edge-anomalies --hours "$hours" --json 2>&1 || true)"
         if [[ "$anom_json" == \{* ]]; then
-            # 原子化渲染本次快照并提取编号索引，确保展示编号与拉黑目标 100% 一致
+            # 原子化渲染本次快照并提取编号索引，确保展示编号与处置目标 100% 一致
             python3 - "$anom_json" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -482,14 +482,15 @@ else:
             tag = f"S{s_idx}."
             print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
 PY
-            local row_ip row_p
-            while IFS=$'\t' read -r row_ip row_p; do
+            local row_ip row_p row_b
+            while IFS=$'\t' read -r row_ip row_p row_b; do
                 [[ -n "$row_ip" ]] || continue
                 anom_ips+=("$row_ip")
                 anom_prot+=("$row_p")
+                anom_bl+=("$row_b")
             done < <(python3 -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("ip_rows", []):
-    print(r["ip"], 1 if r.get("protected") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
+    print(r["ip"], 1 if r.get("protected") else 0, 1 if r.get("blacklisted") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
             mapfile -t anom_cidrs < <(python3 -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
     print(r["cidr"])' "$anom_json" 2>/dev/null || true)
@@ -500,10 +501,12 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
         echo ""
         echo "  [1] 强制拉黑异常 IP"
         echo "  [2] 拉黑高危 /24 网段"
-        echo "  [3] 深度诊断指定 IP"
-        echo "  [4] 诊断当前 SSH IP"
-        printf '  [5] 切换统计窗口 (当前 %sh)\n' "$hours"
-        echo "  [6] 刷新统计"
+        echo "  [3] 一键解封异常 IP"
+        echo "  [4] 加入来源白名单"
+        echo "  [5] 深度诊断指定 IP"
+        echo "  [6] 诊断当前 SSH IP"
+        printf '  [7] 切换统计窗口 (当前 %sh)\n' "$hours"
+        echo "  [8] 刷新统计"
         echo "  [0] 返回上级"
         echo ""
         t_choice="" pick="" days="" target_ip="" hours_in=""
@@ -557,6 +560,54 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                 done
                 ;;
             3)
+                prompt_input "输入要解封的异常编号（空格多选如 1 2）或 IP（回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                local tok resolved_ip is_bl
+                for tok in $pick; do
+                    is_bl="0"
+                    if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#anom_ips[@]} )); then
+                        resolved_ip="${anom_ips[$((tok - 1))]}"
+                        is_bl="${anom_bl[$((tok - 1))]}"
+                    else
+                        resolved_ip="$tok"
+                    fi
+                    _edge_run_ui --edge-unban "$resolved_ip" && log_ok "已解除动态封禁: ${resolved_ip}"
+                    if [[ "$is_bl" == "1" ]]; then
+                        _edge_run_ui --bl del "$resolved_ip" || true
+                        log_info "若 ${resolved_ip} 命中黑名单中的 /24 网段，请前往 [4] 访问控制 -> [1] 黑名单管理移除对应网段。"
+                    fi
+                done
+                ;;
+            4)
+                prompt_input "输入要加白名单的异常编号（空格多选如 1 2）或 IP/CIDR/DDNS（回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                echo "  [1] 仅豁免地区 451 限制    [2] 同时豁免地区 451 与 DROP"
+                local scope_choice=""
+                prompt_input "选择豁免范围" "1" scope_choice
+                prompt_input "有效天数（直接回车为永久有效）" "" days
+                local tok resolved_ip is_bl
+                for tok in $pick; do
+                    is_bl="0"
+                    if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#anom_ips[@]} )); then
+                        resolved_ip="${anom_ips[$((tok - 1))]}"
+                        is_bl="${anom_bl[$((tok - 1))]}"
+                    else
+                        resolved_ip="$tok"
+                    fi
+                    local -a wl_args=(--wl add "$resolved_ip" --note "from-anomaly")
+                    [[ "$scope_choice" == "2" ]] && wl_args+=(--exempt)
+                    if [[ -n "$days" && "$days" != "0" ]]; then
+                        wl_args+=(--days "$days")
+                    fi
+                    if _edge_run_ui "${wl_args[@]}"; then
+                        log_ok "已加入来源白名单并同步生效: ${resolved_ip}"
+                        if [[ "$is_bl" == "1" ]]; then
+                            _edge_run_ui --bl del "$resolved_ip" || true
+                        fi
+                    fi
+                done
+                ;;
+            5)
                 prompt_input "输入异常编号或 IPv4/IPv6 地址" "${caller_ip}" target_ip
                 [[ -n "$target_ip" ]] || continue
                 if [[ "$target_ip" =~ ^[0-9]+$ ]] && (( target_ip >= 1 && target_ip <= ${#anom_ips[@]} )); then
@@ -564,10 +615,10 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                 fi
                 _edge_run_ui --edge-diagnose "$target_ip" || true
                 ;;
-            4)
+            6)
                 _edge_run_ui --edge-diagnose || true
                 ;;
-            5)
+            7)
                 prompt_input "统计近多少小时（如 6 / 24 / 72 / 168）" "$hours" hours_in
                 if [[ "$hours_in" =~ ^[0-9]+$ ]] && (( hours_in > 0 )); then
                     hours="$hours_in"
@@ -575,7 +626,7 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                     log_warn "小时数须为正整数，保持 ${hours}h。"
                 fi
                 ;;
-            6)
+            8)
                 continue
                 ;;
             0|q|Q)
