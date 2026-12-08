@@ -253,7 +253,7 @@ run_module_security_audit() {
         # 5. 机密文件 0600 最小权限与 CPA 只读插件防篡改核查
         local bad_perms=() f mode
         shopt -s nullglob
-        for f in /srv/ops/ports.env /srv/README.md /srv/ops/source-whitelist.conf /srv/ops/geo-deny-countries.conf /srv/ops/edge.json /srv/ops/Country.mmdb /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
+        for f in /srv/ops/ports.env /srv/README.md /srv/ops/source-whitelist.conf /srv/ops/source-blacklist.conf /srv/ops/geo-deny-countries.conf /srv/ops/edge.json /srv/ops/Country.mmdb /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
             [[ ! -e "$f" ]] && continue
             mode="$(stat -c '%a' "$f" 2>/dev/null || echo "")"
             [[ "$mode" != "600" ]] && bad_perms+=("${f}(${mode})")

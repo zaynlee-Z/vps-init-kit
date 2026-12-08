@@ -20,12 +20,15 @@ from edge_policy import (
     FAMILIES,
     DNS_NAME,
     PUBLIC_ROLES,
+    active_blacklist,
     atomic,
+    blacklist,
     build_edge_config,
     config,
     countries,
     firewall,
     ip,
+    manual_block_drop_rules,
     memberships,
     parse_bans,
     parse_ip_addr_json,
@@ -49,10 +52,12 @@ LEGACY_ACTIVE_SOCK = "/tmp/vpskit-edge-active.sock"
 CANDIDATE_SOCK = "/tmp/vpskit-edge-candidate.sock"
 JAILS = {
     "npmplus-guard": "guard",
+    "npmplus-tls-scan": "guard",
     "npmplus-auth-scan": "scan",
     "sui-reality-scan": "proxy",
     "sshd": "ssh",
 }
+BAN_KINDS = tuple(dict.fromkeys(JAILS.values()))
 BOOT = "observation"
 PROBE_POOL = (
     ("CN", "223.5.5.5"),
@@ -76,6 +81,7 @@ NPM_NGINX_SH = (
 FB = BASE / "templates/srv/fail2ban"
 RESCUE_DEFAULTS = "fail2ban/jail.d/00-vpskit-edge-rescue.conf"
 WHITELIST_DEFAULTS = "fail2ban/jail.d/01-vpskit-edge-whitelist.conf"
+TLS_SCAN_FILTER = "fail2ban/filter.d/npmplus-tls-scan.conf"
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
     {
@@ -248,7 +254,7 @@ class Edge:
             path.mkdir(mode=mode, parents=True, exist_ok=True)
             if path != self.ops:
                 path.chmod(mode)
-        for name in ("source-whitelist.conf", "geo-deny-countries.conf"):
+        for name in ("source-whitelist.conf", "source-blacklist.conf", "geo-deny-countries.conf"):
             p = self.ops / name
             require(not p.is_symlink(), f"{name}: expected a private regular file")
             if not p.exists():
@@ -298,8 +304,14 @@ class Edge:
 
     def firewall_snapshot(self, c, rules):
         snapshot = (self.nftdir / "edge.nft").read_text()
+        allowed = (
+            rules,
+            firewall(c, include_manual_block=False),
+            firewall(c, include_proxy=False),
+            firewall(c, include_proxy=False, include_manual_block=False),
+        )
         require(
-            snapshot == rules or snapshot == firewall(c, include_proxy=False),
+            snapshot in allowed,
             "active topology changed; coordinate C2/C3 reconfiguration",
         )
         return snapshot
@@ -389,7 +401,7 @@ class Edge:
             for line in sshd_out.splitlines():
                 if line.startswith("port "):
                     ssh_ports.append(int(line.split()[1]))
-        except (RuntimeError, OSError, ValueError):
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError):
             pass
         if not ssh_ports:
             try:
@@ -515,6 +527,7 @@ class Edge:
         rules = self.firewall_snapshot(c, firewall(c))
         saved = read_json(self.state / "drop-status.json", {}).get("active", {})
         blocks = [n for fam in saved.values() for n in fam["networks"]]
+        manual_blocks = self._active_manual_blocks(c, strict=False)
         # New boot starts with zero intelligence exceptions. Clip the active
         # Nginx grant list before Docker starts; the timer revalidates DDNS.
         if (self.ng / "current").resolve().name != BOOT and not (self.state / "policy.json").exists():
@@ -522,9 +535,12 @@ class Edge:
         if (self.ng / "current").resolve().name != BOOT:
             version = self.boot_restrict()
             rules += revision_batch(version)
-        nft(rules + static_batch("drop", blocks), check=True)
+        boot_batch = rules + static_batch("drop", blocks)
+        if "manual_block_v4" in rules:
+            boot_batch += static_batch("manual_block", manual_blocks)
+        nft(boot_batch, check=True)
         atomic(self.state / "restoring", "1\n")
-        nft(rules + static_batch("drop", blocks))
+        nft(boot_batch)
         atomic(self.state / "tickets.json", {})
         self.replay_legacy()
         for r in read_json(self.state / "rollback.json", {}).get("bans", []):
@@ -908,6 +924,7 @@ http {
             self._sync_fail2ban_whitelist(retained if prev else [])
             raise
         self._sync_fail2ban_whitelist(geo)
+        self._sync_blacklist_best_effort(c)
         keep = {version, recovery, BOOT}
         for child in self.ng.iterdir():
             if re.fullmatch("[0-9a-f]{24}", child.name) and child.name not in keep:
@@ -1051,8 +1068,146 @@ http {
         print("geo updated:", ", ".join(lines_out) if lines_out else "(empty blacklist)")
         self._sync_if_enabled(sync)
 
+    def _protected_for_blacklist(self, c):
+        nets = [ip.ip_network(s) for s in c["protected"] + [r["address"] for r in c["web"]]]
+        try:
+            nets = self.protected(c)
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError):
+            pass
+        return nets
+
+    def _active_manual_blocks(self, c, *, strict=True):
+        path = self.ops / "source-blacklist.conf"
+        if not path.exists():
+            return []
+        try:
+            records = blacklist(path.read_text())
+            return active_blacklist(records, time.time(), self._protected_for_blacklist(c))
+        except (ValueError, OSError):
+            if strict:
+                raise
+            return []
+
+    def _ensure_manual_block_sets(self):
+        objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
+        sets = {obj["set"]["name"] for obj in objects if "set" in obj}
+        commands = []
+        for v in FAMILIES:
+            name = f"manual_block_v{v}"
+            if name not in sets:
+                commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags interval; auto-merge; }}")
+                commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in manual_block_drop_rules(v))
+        if commands:
+            nft("\n".join(commands))
+        return bool(commands)
+
+    def sync_blacklist(self):
+        c = self.conf()
+        blocks = self._active_manual_blocks(c, strict=True)
+        self._ensure_manual_block_sets()
+        batch = static_batch("manual_block", blocks)
+        nft(batch, check=True)
+        nft(batch)
+        atomic(self.state / "blacklist.json", dict(active=blocks, time=int(time.time())))
+        return blocks
+
+    def _sync_blacklist_best_effort(self, c):
+        path = self.ops / "source-blacklist.conf"
+        if not path.exists() or not (self.state / "enabled").exists():
+            return
+        try:
+            records = blacklist(path.read_text())
+            marker = self.state / "blacklist.json"
+            if not records and not marker.exists():
+                return
+            objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
+            sets = {obj["set"]["name"] for obj in objects if "set" in obj}
+            if "manual_block_v4" not in sets or "manual_block_v6" not in sets:
+                return
+            blocks = active_blacklist(records, time.time(), self._protected_for_blacklist(c))
+            batch = static_batch("manual_block", blocks)
+            nft(batch, check=True)
+            nft(batch)
+            atomic(marker, dict(active=blocks, time=int(time.time())))
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError):
+            pass
+
+    def bl(self, op, source=None, days=None, expires=None, note="", sync=True):
+        path = self.ops / "source-blacklist.conf"
+        raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
+        records = blacklist(raw)
+        if op == "list":
+            if not records:
+                print("(empty blacklist)")
+                return
+            now = time.time()
+            for r in records:
+                if r["expiry"] is not None:
+                    exp = datetime.fromtimestamp(r["expiry"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    st = "expired" if r["expiry"] <= now else "active"
+                else:
+                    exp, st = "-", "active"
+                print(f"{r['source']} status={st} expires={exp}")
+            return
+        if op == "sync":
+            require((self.state / "enabled").exists() and not (self.state / "rollback.json").exists(), "edge inactive or rolling back")
+            blocks = self.sync_blacklist()
+            print(f"blacklist synced ({len(blocks)} active entries)")
+            return
+        require(source, "source required")
+        target = blacklist(source)[0]["source"]
+        kept = []
+        for line in raw.splitlines():
+            body = line.partition("#")[0].strip()
+            if body and blacklist(body)[0]["source"] == target:
+                continue
+            kept.append(line)
+        if op == "add":
+            target_net = ip.ip_network(target)
+            ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+            if ssh:
+                caller_ip = None
+                try:
+                    caller_ip = ip.ip_address(ssh[0].removeprefix("::ffff:"))
+                except ValueError:
+                    pass
+                if caller_ip is not None:
+                    require(
+                        caller_ip.version != target_net.version or caller_ip not in target_net,
+                        f"refusing to blacklist current SSH client {caller_ip}",
+                    )
+            if (self.ops / "edge.json").exists():
+                active_blacklist([dict(source=target, expiry=None)], time.time(), self._protected_for_blacklist(self.conf()))
+            parts = [target]
+            if days is not None:
+                require(days > 0, "days must be > 0")
+                exp_str = datetime.fromtimestamp(time.time() + days * 86400, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                parts.append(f"expires={exp_str}")
+            elif expires:
+                parts.append(f"expires={expires}")
+            if note:
+                clean_note = " ".join(note.splitlines()).strip()
+                if clean_note:
+                    parts.append("# " + clean_note)
+            entry = " ".join(parts)
+            blacklist(entry)
+            kept.append(entry)
+            print("blacklist added:", entry)
+        elif op == "del":
+            require(any(r["source"] == target for r in records), f"{target}: not in blacklist")
+            print("blacklist removed:", target)
+        else:
+            raise ValueError("unknown blacklist operation")
+        self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
+        if sync and (self.state / "enabled").exists():
+            require(not (self.state / "rollback.json").exists(), "edge rolling back")
+            blocks = self.sync_blacklist()
+            print(f"blacklist synced ({len(blocks)} active entries)")
+
     def ticket(self, op, kind, addr, seconds=0, start=None):
-        require(kind in JAILS.values() and op in ("ban", "unban"), "invalid action")
+        require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")
         addr = str(ip.ip_address(addr))
         with lock(self.state / "tickets.lock"):
             now = int(time.time())
@@ -1093,7 +1248,7 @@ http {
 
     def bans(self):
         result = []
-        for kind in JAILS.values():
+        for kind in BAN_KINDS:
             for v in FAMILIES:
                 # Text expiry carries explicit units across nft versions.
                 out = run("nft", "list", "set", "inet", "vpskit_edge", f"f2b_{kind}_v{v}")
@@ -1132,7 +1287,7 @@ http {
             if addr is None:
                 live = {}
             else:
-                for kind in JAILS.values():
+                for kind in BAN_KINDS:
                     live.pop(f"{kind}/{addr}", None)
             for r in self.bans():
                 if addr is None or addr == r["ip"]:
@@ -1313,6 +1468,7 @@ http {
         # Generated state is deliberately outside overlay()'s numbered backup slots.
         # Install it in the same validated transaction as the jail configuration.
         overlay[self.etc / WHITELIST_DEFAULTS] = self._fail2ban_whitelist_content()
+        overlay[self.etc / TLS_SCAN_FILTER] = (FB / "filter-npmplus-tls-scan.conf").read_bytes()
         previous = {}
         reloading = False
         try:
@@ -1371,6 +1527,16 @@ http {
             atomic(phase, migration)
         if migration.get("phase") == "active" and not migration.get("rescue_backup"):
             self.backup_rescue_default(migration)
+        if migration.get("phase") == "active" and not migration.get("tls_scan_backup"):
+            tls_f = self.etc / TLS_SCAN_FILTER
+            extra_tls = self.state / "legacy-overlay/npmplus-tls-scan.conf"
+            if tls_f.exists():
+                extra_tls.parent.mkdir(mode=0o700, exist_ok=True)
+                atomic(extra_tls, tls_f.read_bytes())
+            else:
+                extra_tls.unlink(missing_ok=True)
+            migration["tls_scan_backup"] = True
+            atomic(phase, migration)
         # Terse output omits elements, including potentially large DROP lists.
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
         sets = {obj["set"]["name"] for obj in objects if "set" in obj}
@@ -1380,16 +1546,24 @@ http {
             if name not in sets:
                 commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags timeout; }}")
                 commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in proxy_drop_rules(v))
+            mb = f"manual_block_v{v}"
+            if mb not in sets:
+                commands.append(f"add set {TABLE} {mb} {{ type ipv{v}_addr; flags interval; auto-merge; }}")
+                commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in manual_block_drop_rules(v))
         if commands:
             nft("\n".join(commands))
+        bl_path = self.ops / "source-blacklist.conf"
+        if not bl_path.exists():
+            self._write_ops("source-blacklist.conf", (TPL / "source-blacklist.conf").read_text())
+        self._sync_blacklist_best_effort(c)
         atomic(self.nftdir / "edge.nft", rules)
         shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
         self.publish_sites(c, with_site_defaults(c))
         if migration.get("phase") == "active":
             self._sync_fail2ban_overlay(upgrade=True)
-            print("sui-reality-scan 已启用，从 s-ui 容器的 journald 日志计数。")
+            print("sui-reality-scan、npmplus-tls-scan 与手工黑名单集合 (manual_block) 已启用。")
         else:
-            print("已更新封禁集合。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入 s-ui。")
+            print("已更新封禁集合（含 manual_block）。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入全部规则。")
         if self.root == Path("/"):
             with contextlib.suppress(RuntimeError, OSError):
                 launch_sh = run("docker", "exec", "npmplus", "cat", "/usr/local/bin/launch.sh")
@@ -1465,6 +1639,8 @@ http {
                     proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
                     paths.remove(proxy)
                     backups[proxy] = backup / "sui-reality-scan.conf"
+                tls_backup = backup / "npmplus-tls-scan.conf"
+                backups[self.etc / TLS_SCAN_FILTER] = tls_backup
                 backups.update({p: backup / str(i) for i, p in enumerate(paths)})
                 for p, old in backups.items():
                     if old.exists():
@@ -1492,6 +1668,7 @@ http {
         step(restore_files)
         if force and not (self.state / "legacy-overlay").is_dir():
             step(lambda: (self.etc / WHITELIST_DEFAULTS).unlink(missing_ok=True))
+            step(lambda: (self.etc / TLS_SCAN_FILTER).unlink(missing_ok=True))
             for p, content in self.overlay().items():
                 if p.is_file() and p.read_bytes() == content:
                     p.unlink()
@@ -1931,6 +2108,27 @@ http {{
                 print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / proxy / ssh 封禁集合中")
         except (RuntimeError, ValueError):
             print("  1. 动态行为封禁 (Fail2ban) : [跳过] inet vpskit_edge 表尚未加载")
+
+        # 2. Manual blacklist & Spamhaus DROP kernel sets
+        bl_path = self.ops / "source-blacklist.conf"
+        if bl_path.exists():
+            try:
+                bl_recs = blacklist(bl_path.read_text())
+                now = time.time()
+                bl_hit = [
+                    r["source"]
+                    for r in bl_recs
+                    if (r["expiry"] is None or r["expiry"] > now)
+                    and ip.ip_network(r["source"]).version == ver_fam
+                    and addr_obj in ip.ip_network(r["source"])
+                ]
+                if bl_hit:
+                    print(
+                        f"  2a. 手工来源黑名单         : [拦截!] 命中手工黑名单 ({', '.join(bl_hit)})，内核 prerouting 全端口静默丢弃\n"
+                        f"                               -> 移除: vpskit --bl del {bl_hit[0]}"
+                    )
+            except ValueError as e:
+                print(f"  2a. 手工来源黑名单         : [异常] 名单解析失败 ({e})")
 
         # 2. Spamhaus DROP kernel set
         try:

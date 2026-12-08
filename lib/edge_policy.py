@@ -133,7 +133,12 @@ def proxy_drop_rules(v):
     )
 
 
-def firewall(c, *, include_proxy=True):
+def manual_block_drop_rules(v):
+    addr = "ip" if v == 4 else "ip6"
+    return (f"{addr} saddr @manual_block_v{v} counter drop",)
+
+
+def firewall(c, *, include_proxy=True, include_manual_block=True):
     sets = [
         nft_set("policy_revision", "mark"),
         nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
@@ -148,8 +153,13 @@ def firewall(c, *, include_proxy=True):
         sets.append(nft_set("ban_web_" + proto, "inet_service", sorted(ports)))
     for v in FAMILIES:
         typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
-        for prefix in ["drop", "source_exempt_web"]:
+        prefixes = ["drop", "source_exempt_web"]
+        if include_manual_block:
+            prefixes.append("manual_block")
+        for prefix in prefixes:
             sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
+        if include_manual_block:
+            bans.extend("        " + rule for rule in manual_block_drop_rules(v))
         for jail in ["guard", "scan", "proxy", "ssh"]:
             if jail == "proxy" and not include_proxy:
                 continue
@@ -250,6 +260,56 @@ def whitelist(raw):
             source = str(net)
         result.append(dict(source=source, scope=scope, expiry=expiry))
     return result
+
+
+def blacklist(raw):
+    result = []
+    for n, line in lines(raw):
+        source, *fields = line.split()
+        opts = {}
+        for field in fields:
+            key, sep, value = field.partition("=")
+            require(
+                sep and key == "expires" and key not in opts,
+                f"bad field on line {n}",
+            )
+            opts[key] = value
+        expiry = None
+        if "expires" in opts:
+            require(
+                re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", opts["expires"]),
+                f"expires line {n}",
+            )
+            expiry = datetime.fromisoformat(opts["expires"]).timestamp()
+        try:
+            net = ip.ip_network(source, strict=False)
+        except ValueError:
+            raise ValueError(f"bad blacklist IP/CIDR on line {n}: {source}") from None
+        require(
+            net.prefixlen > 0 and "%" not in source,
+            f"invalid blacklist network line {n}",
+        )
+        result.append(dict(source=str(net), expiry=expiry))
+    return result
+
+
+def active_blacklist(records, now, protected_nets=()):
+    nets_by_fam = {4: [], 6: []}
+    protected = [ip.ip_network(p) for p in protected_nets]
+    for r in records:
+        if r["expiry"] is not None and r["expiry"] <= now:
+            continue
+        net = ip.ip_network(r["source"])
+        for p in protected:
+            require(
+                net.version != p.version or not net.overlaps(p),
+                f"blacklist {net} overlaps protected network {p}",
+            )
+        nets_by_fam[net.version].append(net)
+    out = []
+    for v in FAMILIES:
+        out.extend(str(n) for n in ip.collapse_addresses(nets_by_fam[v]))
+    return out
 
 
 def resolve(name):

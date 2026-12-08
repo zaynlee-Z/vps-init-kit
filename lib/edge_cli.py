@@ -59,6 +59,19 @@ def main(argv):
         del_p = sub.add_parser("del")
         del_p.add_argument("source")
         del_p.add_argument("--no-sync", action="store_true")
+    elif action == "bl":
+        sub = parser.add_subparsers(dest="op", required=True)
+        sub.add_parser("list")
+        add_p = sub.add_parser("add")
+        add_p.add_argument("source")
+        add_p.add_argument("--days", type=int)
+        add_p.add_argument("--expires")
+        add_p.add_argument("--note", default="")
+        add_p.add_argument("--no-sync", action="store_true")
+        del_p = sub.add_parser("del")
+        del_p.add_argument("source")
+        del_p.add_argument("--no-sync", action="store_true")
+        sub.add_parser("sync")
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -183,6 +196,15 @@ def main(argv):
                 args.op,
                 getattr(args, "source", None),
                 getattr(args, "exempt", False),
+                getattr(args, "days", None),
+                getattr(args, "expires", None),
+                getattr(args, "note", ""),
+                not getattr(args, "no_sync", False),
+            )
+        elif action == "bl":
+            edge.bl(
+                args.op,
+                getattr(args, "source", None),
                 getattr(args, "days", None),
                 getattr(args, "expires", None),
                 getattr(args, "note", ""),

@@ -221,6 +221,8 @@ def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> Forma
             return FormattedEvent("npm", sev, f"{status:<4d}", peer, summary, is_deny)
         if NPM_ERR_KEEP_RE.search(text):
             return FormattedEvent("npm", "deny", "ERR ", extract_ip(text), text, True)
+        if "handshake rejected while SSL handshaking" in text or "WRONG_VERSION_NUMBER" in text:
+            return FormattedEvent("npm", "warn", "TLS ", extract_ip(text), text, True)
         # Fallback for unpatched nginx access log lines
         m_code = re.search(r'"\s+(\d{3})\s+', text)
         if m_code:
@@ -458,6 +460,7 @@ def _reader_worker(spec: SourceSpec, out_q: queue.Queue, stop_event: threading.E
     try:
         proc = subprocess.Popen(
             spec.cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -471,7 +474,10 @@ def _reader_worker(spec: SourceSpec, out_q: queue.Queue, stop_event: threading.E
 
     with proc_lock:
         if stop_event.is_set():
-            proc.terminate()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
             return
         procs.append(proc)
 
@@ -481,7 +487,7 @@ def _reader_worker(spec: SourceSpec, out_q: queue.Queue, stop_event: threading.E
             if stop_event.is_set():
                 break
             out_q.put((spec.name, line))
-    except ValueError:
+    except (OSError, ValueError):
         pass
     finally:
         with proc_lock:
@@ -492,31 +498,54 @@ def _reader_worker(spec: SourceSpec, out_q: queue.Queue, stop_event: threading.E
                     proc.terminate()
 
 
-def _stop_all(procs: list[subprocess.Popen], proc_lock: threading.Lock):
+def _kill_group(proc: subprocess.Popen, sig: int):
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
+def _stop_all(procs: list[subprocess.Popen], proc_lock: threading.Lock, *, force: bool = False):
     with proc_lock:
         snapshot = list(procs)
+    first_sig = signal.SIGKILL if force else signal.SIGTERM
     for proc in snapshot:
         if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-    deadline = time.monotonic() + 1.5
+            _kill_group(proc, first_sig)
+    if not force:
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            if all(proc.poll() is not None for proc in snapshot):
+                break
+            time.sleep(0.03)
     for proc in snapshot:
-        remaining = max(0.05, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
+        if proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL)
+        if proc.stdout is not None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.stdout.close()
             except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                pass
+        try:
+            proc.wait(timeout=0.15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _stdin_quit_watcher(out_q: queue.Queue, stop_event: threading.Event):
+    try:
+        for line in sys.stdin:
+            if stop_event.is_set():
+                break
+            if line.strip().lower() in ("q", "quit", "exit"):
+                stop_event.set()
+                out_q.put(None)
+                break
+    except (OSError, ValueError):
+        pass
 
 
 def run_monitor(
@@ -544,7 +573,7 @@ def run_monitor(
 
     bar = "═" * 72
     print(f"\n{bar}")
-    print("  VPSKit 实时入站请求监控（从此刻起实时捕获 | 按 Ctrl+C 退出）")
+    print("  VPSKit 实时入站请求监控（从此刻起实时捕获 | 按 Ctrl+C 或输入 q 回车退出）")
     print("  监听来源: " + ", ".join(s.name for s in active))
     if skipped:
         print("  跳过来源: " + ", ".join(skipped))
@@ -552,14 +581,22 @@ def run_monitor(
     print(f"{bar}", flush=True)
 
     stop_event = threading.Event()
-    out_q: queue.Queue[tuple[str, str]] = queue.Queue()
+    out_q: queue.Queue[tuple[str, str] | None] = queue.Queue()
     procs: list[subprocess.Popen] = []
     proc_lock = threading.Lock()
     counts: Counter[str] = Counter()
     started = time.monotonic()
 
+    def _force_exit(_signum, _frame):
+        _stop_all(procs, proc_lock, force=True)
+        os._exit(0)
+
     def _handle_sig(_signum, _frame):
+        if stop_event.is_set():
+            _force_exit(_signum, _frame)
         stop_event.set()
+        out_q.put(None)
+        raise KeyboardInterrupt
 
     prev_int = signal.signal(signal.SIGINT, _handle_sig)
     prev_term = signal.signal(signal.SIGTERM, _handle_sig)
@@ -570,13 +607,18 @@ def run_monitor(
     ]
     for t in threads:
         t.start()
+    if sys.stdin.isatty():
+        threading.Thread(target=_stdin_quit_watcher, args=(out_q, stop_event), daemon=True).start()
 
     try:
         while not stop_event.is_set():
             try:
-                src, line = out_q.get(timeout=0.2)
+                item = out_q.get(timeout=0.2)
             except queue.Empty:
                 continue
+            if item is None:
+                break
+            src, line = item
             event = format_event(src, line, raw_mode=raw_mode)
             if event is None:
                 continue
@@ -586,8 +628,12 @@ def run_monitor(
                 continue
             counts[event.source] += 1
             print(render_event(event, use_color=use_color), flush=True)
+    except KeyboardInterrupt:
+        pass
     finally:
         stop_event.set()
+        signal.signal(signal.SIGINT, _force_exit)
+        signal.signal(signal.SIGTERM, _force_exit)
         _stop_all(procs, proc_lock)
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)

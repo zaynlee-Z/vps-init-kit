@@ -24,6 +24,19 @@ bantime = 12h
 bantime.increment = true
 bantime.maxtime = 4w
 
+[npmplus-tls-scan]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = auto
+filter = npmplus-tls-scan
+action = vpskit-edge[kind=guard]
+logpath = /srv/logs/npmplus/error.log
+maxretry = 6
+findtime = 1m
+bantime = 12h
+bantime.increment = true
+bantime.maxtime = 4w
+
 [npmplus-auth-scan]
 enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s

@@ -75,9 +75,12 @@ edge_status_summary_line() {
         fi
     fi
 
-    local wl_cnt=0
+    local wl_cnt=0 bl_cnt=0
     if [[ -f /srv/ops/source-whitelist.conf ]]; then
         wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    fi
+    if [[ -f /srv/ops/source-blacklist.conf ]]; then
+        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
     fi
 
     local drop_desc=""
@@ -94,7 +97,7 @@ except Exception:
 ' 2>/dev/null || true)"
     fi
 
-    printf '%b | 地区=%s | 白名单=%s条%s' "$nft_state" "$geo_desc" "$wl_cnt" "$drop_desc"
+    printf '%b | 地区=%s | 白名单=%s条 | 黑名单=%s条%s' "$nft_state" "$geo_desc" "$wl_cnt" "$bl_cnt" "$drop_desc"
 }
 
 # 可读化展示边缘动态封禁集合（供 --bans 与菜单 [b]/[e] 共用）
@@ -179,9 +182,12 @@ _edge_print_dashboard() {
         geo_line="$(edge_cli --geo list 2>/dev/null || echo "读取异常")"
     fi
 
-    local wl_cnt=0
+    local wl_cnt=0 bl_cnt=0
     if [[ -f /srv/ops/source-whitelist.conf ]]; then
         wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    fi
+    if [[ -f /srv/ops/source-blacklist.conf ]]; then
+        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
     fi
 
     echo ""
@@ -696,18 +702,81 @@ edge_menu_sites() {
     done
 }
 
+# 手工 IP / CIDR 黑名单交互子菜单 (--bl)
+_edge_menu_bl() {
+    local op target days note idx
+    while true; do
+        echo ""
+        log_step "手工 IP / CIDR 黑名单管理（内核 prerouting 全端口静默丢弃）"
+        _edge_run_ui --bl list || true
+        echo ""
+        echo "  [1] 添加 IP 或网段到黑名单 (支持单 IP 或 /24 等 CIDR)"
+        echo "  [2] 从黑名单移除 IP 或网段"
+        echo "  [3] 立即同步黑名单至内核 nftables (--bl sync)"
+        echo "  [0] 返回上一级"
+        echo ""
+        prompt_input "请选择黑名单操作" "0" op
+        case "$op" in
+            1|add)
+                prompt_input "请输入要永久/临时拉黑的 IP 或 CIDR (如 45.141.233.0/24 或 3.76.72.143)" "" target
+                [[ -n "$target" ]] || continue
+                prompt_input "拉黑天数 (直接回车为永久拉黑)" "" days
+                prompt_input "备注 (可选，如 高频扫段/TLS扫描)" "" note
+                local -a args=(--bl add "$target")
+                if [[ -n "$days" ]]; then
+                    args+=(--days "$days")
+                fi
+                if [[ -n "$note" ]]; then
+                    args+=(--note "$note")
+                fi
+                _edge_run_ui "${args[@]}" && log_ok "已加入手工黑名单并生效。"
+                ;;
+            2|del)
+                local -a bl_items=()
+                local line item
+                while IFS= read -r line; do
+                    item="${line%% *}"
+                    [[ -n "$item" && "$item" != "(empty" ]] && bl_items+=("$item")
+                done < <(edge_cli --bl list 2>/dev/null || true)
+                if (( ${#bl_items[@]} == 0 )); then
+                    log_info "当前黑名单为空。"
+                    continue
+                fi
+                local i
+                for i in "${!bl_items[@]}"; do
+                    printf '    [%d] %s\n' "$((i + 1))" "${bl_items[$i]}"
+                done
+                prompt_input "请输入要移除的序号或 IP/CIDR" "" idx
+                [[ -n "$idx" ]] || continue
+                if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#bl_items[@]} )); then
+                    target="${bl_items[$((idx - 1))]}"
+                else
+                    target="$idx"
+                fi
+                _edge_run_ui --bl del "$target" && log_ok "已从黑名单移除 ${target}。"
+                ;;
+            3|sync)
+                _edge_run_ui --bl sync && log_ok "手工黑名单已同步至内核。"
+                ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效选项: ${op}" ;;
+        esac
+    done
+}
+
 # 模块 08 交互式总入口
 run_module_edge_menu() {
     require_root
     while true; do
         _edge_print_dashboard
-        printf '  %b[1]%b 查看地区策略与白名单明细   %b(--geo list & --wl list)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[1]%b 查看地区策略与黑白名单明细 %b(--geo list / --wl list / --bl list)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[2]%b 配置地区放行/封禁策略      %b(一键仅开 CN / 拉黑指定国家 / 解封地区)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[3]%b 添加手工来源白名单         %b(IP / CIDR / DDNS，优先于地区黑名单)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[4]%b 删除手工来源白名单         %b(支持按列表序号或 IP/域名撤权)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[k]%b 手工 IP/网段黑名单管理     %b(--bl: 一键永久/按天拉黑扫段，内核直接丢弃)%b\n' "$C_RED" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[5]%b 立即同步白名单与 DROP 情报 %b(--sync-whitelist & --sync-drop)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[6]%b 边缘封禁雷达与一键解封     %b(查 guard/scan/proxy/ssh 集合 TTL + 解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / 黑名单 / DROP)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[v]%b 实时入站请求监控           %b(--live: 从进入起实时看 ssh/npm/sui/f2b/fw/cpa 等)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -726,10 +795,13 @@ run_module_edge_menu() {
                 _edge_run_ui --geo list || true
                 log_step "当前手工来源白名单 (--wl list)"
                 _edge_run_ui --wl list || true
+                log_step "当前手工来源黑名单 (--bl list)"
+                _edge_run_ui --bl list || true
                 ;;
             2) _edge_menu_geo ;;
             3) _edge_menu_wl_add ;;
             4) _edge_menu_wl_del ;;
+            k|K) _edge_menu_bl ;;
             5) _edge_menu_sync ;;
             6) _edge_menu_bans ;;
             7) edge_menu_troubleshoot ;;

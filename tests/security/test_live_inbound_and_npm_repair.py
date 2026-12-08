@@ -152,6 +152,16 @@ class LiveInboundTests(unittest.TestCase):
         self.assertTrue(cpa_gin_429.is_deny)
         self.assertEqual(cpa_gin_429.badge, "ERR ")
 
+        # NPMplus 443 TLS reject in error.log classified as deny TLS event
+        npm_tls = li.format_event(
+            "npm",
+            "2026/12/08 02:07:40 [info] 866#866: *288 handshake rejected while SSL handshaking, client: 3.76.72.143, server: 0.0.0.0:443",
+        )
+        self.assertIsNotNone(npm_tls)
+        self.assertTrue(npm_tls.is_deny)
+        self.assertEqual(npm_tls.badge, "TLS ")
+        self.assertEqual(npm_tls.peer, "3.76.72.143")
+
     def test_live_tail_ignores_old_lines_and_captures_new_lines_only(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -1243,8 +1243,11 @@ main "$@"
         e = self.edge
         snapshot = e.nftdir / "edge.nft"
         current = snapshot.read_text()
-        # The previous release had exactly the same rules except for the proxy sets/rules.
-        legacy = "".join(line for line in current.splitlines(True) if "f2b_proxy_" not in line)
+        # The previous release had neither proxy nor manual_block sets/rules.
+        legacy = "".join(
+            line for line in current.splitlines(True)
+            if "f2b_proxy_" not in line and "manual_block_" not in line
+        )
         snapshot.write_text(legacy)
         old_conf = dict(self.c, sub_sites=["sub"])
         old_conf.pop("site_defaults_version")
@@ -1285,13 +1288,18 @@ main "$@"
                              "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
             nft.assert_called_once()
             commands = nft.call_args.args[0].splitlines()
-            self.assertEqual(len(commands), 6)
+            self.assertEqual(len(commands), 10)
             for v in (4, 6):
                 name = f"f2b_proxy_v{v}"
                 self.assertIn(f"add set inet vpskit_edge {name} {{ type ipv{v}_addr; flags timeout; }}", commands)
                 for rule in p.proxy_drop_rules(v):
                     self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
                 live_sets.append({"set": {"name": name}})
+                mb = f"manual_block_v{v}"
+                self.assertIn(f"add set inet vpskit_edge {mb} {{ type ipv{v}_addr; flags interval; auto-merge; }}", commands)
+                for rule in p.manual_block_drop_rules(v):
+                    self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
+                live_sets.append({"set": {"name": mb}})
             self.assertEqual(snapshot.read_text(), current)
             self.assertEqual(e.conf()["sub_sites"], ["sub", "boost"])
             self.assertIn('"boost.example.com" sub;', (e.ng / "http-base.conf").read_text())
@@ -1300,15 +1308,72 @@ main "$@"
                 (e.base / "npmplus-build/patch-logging.sh").read_text(),
             )
             e.upgrade_runtime()
-            nft.assert_called_once()
             calls.assert_any_call("fail2ban-client", "reload")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
+            self.assertTrue((e.etc / rt.TLS_SCAN_FILTER).is_file())
             with patch.object(e, "bans", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
                 e.rollback(False, False)
             self.assertEqual((e.etc / "fail2ban/action.d/vpskit-edge.conf").read_text(), "previous action")
             self.assertEqual(rescue.read_text(), "# previous rescue configuration")
             self.assertFalse((e.etc / rt.WHITELIST_DEFAULTS).exists())
             self.assertFalse((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").exists())
+            self.assertFalse((e.etc / rt.TLS_SCAN_FILTER).exists())
+
+    def test_manual_blacklist_and_tls_scan_filter(self):
+        # 1) Parser & safety rejections
+        recs = p.blacklist(
+            "45.141.233.0/24 # scanner\n"
+            "3.76.72.143 expires=2099-01-01T00:00:00Z\n"
+            "198.51.100.7 expires=2020-01-01T00:00:00Z # expired\n"
+        )
+        self.assertEqual([r["source"] for r in recs], ["45.141.233.0/24", "3.76.72.143/32", "198.51.100.7/32"])
+        active = p.active_blacklist(recs, 1800000000.0, ["127.0.0.0/8", "100.64.0.0/10"])
+        self.assertEqual(active, ["3.76.72.143/32", "45.141.233.0/24"])
+        for bad in ("0.0.0.0/0", "example.com", "not-an-ip", "1.2.3.4 scope=geo"):
+            with self.assertRaises(ValueError):
+                p.blacklist(bad)
+        with self.assertRaisesRegex(ValueError, "overlaps protected"):
+            p.active_blacklist(p.blacklist("100.64.0.5"), 1800000000.0, ["100.64.0.0/10"])
+
+        # 2) Edge.bl add/list/del + caller SSH protection + nft sync
+        e = self.edge
+        with patch.dict(rt.os.environ, {"SSH_CONNECTION": "198.51.100.55 50000 203.0.113.10 22222"}):
+            with self.assertRaisesRegex(ValueError, "refusing to blacklist current SSH client"):
+                e.bl("add", "198.51.100.0/24", sync=False)
+        (e.state / "enabled").touch()
+        nft_batches = []
+
+        def fake_run(*args, **kw):
+            if args[:4] == ("nft", "-j", "-t", "list"):
+                return json.dumps({"nftables": [{"set": {"name": "manual_block_v4"}}, {"set": {"name": "manual_block_v6"}}]})
+            return ""
+
+        with (
+            patch.object(rt, "run", side_effect=fake_run),
+            patch.object(rt, "nft", side_effect=lambda b, check=False: nft_batches.append((check, b))),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            e.bl("add", "45.141.233.0/24", note="mass scan")
+            e.bl("add", "3.76.72.143", days=7, note="tls reject")
+            e.bl("list")
+            e.bl("del", "3.76.72.143")
+        self.assertIn("45.141.233.0/24 status=active", out.getvalue())
+        self.assertTrue(any("add element inet vpskit_edge manual_block_v4 { 45.141.233.0/24 }" in b for _, b in nft_batches))
+
+        # 3) NPMplus 443 TLS reject Fail2ban filter regex matches real attack samples only
+        flt = (REPO / "templates/srv/fail2ban/filter-npmplus-tls-scan.conf").read_text()
+        m_re = re.search(r"^failregex\s*=\s*(.+)$", flt, re.M)
+        self.assertIsNotNone(m_re)
+        pat = re.compile(m_re.group(1).replace("<ADDR>", r"(?P<addr>[0-9a-fA-F:.]+)"))
+        hits = [
+            " [info] 866#866: *288 handshake rejected while SSL handshaking, client: 3.76.72.143, server: 0.0.0.0:443",
+            " [info] 866#866: *294 SSL_do_handshake() failed (SSL: error:100000f7:SSL routines:OPENSSL_internal:WRONG_VERSION_NUMBER) while SSL handshaking, client: 100.51.195.110, server: 0.0.0.0:443",
+        ]
+        extracted = [pat.search(line).group("addr") for line in hits]
+        self.assertEqual(extracted, ["3.76.72.143", "100.51.195.110"])
+        benign = " [info] 866#866: *301 client closed connection while SSL handshaking, client: 203.0.113.9, server: 0.0.0.0:443"
+        self.assertIsNone(pat.search(benign))
 
 
 if __name__ == "__main__":
