@@ -539,6 +539,43 @@ install_global_cli() {
     log_ok "已安装至 ${target_dir}，现在你可以在任意位置直接输入 'sudo vpskit' 启动工具箱！"
 }
 
+# 检测本机是否已完成过开荒/加固初始化（用于主菜单防误触二次确认）
+_vpskit_is_initialized() {
+    [[ -f /etc/ssh/sshd_config.d/00-vpskit-hardening.conf ]] \
+        || [[ -f /srv/ops/ports.env ]] \
+        || [[ -e /srv/ops/edge-runtime/state/enabled ]]
+}
+
+# 交互式主菜单高影响操作防呆确认
+_confirm_interactive_system_action() {
+    local label="$1"
+    local require_yes_word="${2:-false}"
+    if _vpskit_is_initialized; then
+        log_warn "检测到本机已完成初始化；重新执行「${label}」可能触发 Docker 重启、UFW/Fail2ban 重载或 SSH 配置变更。"
+        if [[ "$require_yes_word" == "true" ]]; then
+            local confirm_word=""
+            prompt_input "如确需继续执行，请输入大写 YES（直接回车取消）" "" confirm_word
+            if [[ "$confirm_word" != "YES" ]]; then
+                log_info "已取消「${label}」。"
+                return 1
+            fi
+            return 0
+        fi
+        if ! prompt_confirm "确认仍要执行「${label}」吗？" "n"; then
+            log_info "已取消「${label}」。"
+            return 1
+        fi
+        return 0
+    fi
+    if [[ "$require_yes_word" == "true" ]]; then
+        if ! prompt_confirm "确认开始执行「${label}」吗？" "n"; then
+            log_info "已取消「${label}」。"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # 交互式 TUI 主菜单
 run_interactive_menu() {
     require_root
@@ -584,16 +621,17 @@ run_interactive_menu() {
         echo ""
 
         local choice=""
-        prompt_input "请输入菜单编号" "1" choice
+        prompt_input "请输入菜单编号 (直接回车不执行，输入 0 退出)" "" choice
         CURRENT_BACKUP_DIR=""
+        [[ -z "$choice" ]] && continue
 
         case "$choice" in
-            1) run_full_init ;;
+            1) _confirm_interactive_system_action "一键标准开荒全流程" "true" && run_full_init ;;
             2) run_module_clean ;;
             3) run_module_base ;;
-            4) run_module_docker ;;
-            5) run_module_security "true" ;;
-            6) run_module_firewall ;;
+            4) _confirm_interactive_system_action "安装/重配 Docker" && run_module_docker ;;
+            5) _confirm_interactive_system_action "SSH 密钥与端口安全加固" && run_module_security "true" ;;
+            6) _confirm_interactive_system_action "UFW 防火墙与 Fail2ban" && run_module_firewall ;;
             7) run_module_komari ;;
             8|s|S) run_module_srv_stacks ;;
             m|M)

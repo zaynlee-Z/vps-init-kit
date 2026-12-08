@@ -365,6 +365,41 @@ srv_npmplus_repair true
             run_fn()
             self.assertEqual(len(list(cpa_dir.glob("config.yaml.bak.*"))), 1)
 
+    def test_main_menu_foolproofing_guards(self):
+        text = (ROOT / "vpskit.sh").read_text()
+        self.assertNotIn('prompt_input "请输入菜单编号" "1" choice', text)
+        self.assertIn('[[ -z "$choice" ]] && continue', text)
+        self.assertIn('_confirm_interactive_system_action "一键标准开荒全流程" "true"', text)
+        # Verify already-initialized host rejects anything other than exact uppercase YES
+        script = text.removesuffix('main "$@"\n')
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                script
+                + """
+_vpskit_is_initialized() { return 0; }
+prompt_input() { printf -v "$3" '%s' ""; }
+if _confirm_interactive_system_action "一键标准开荒全流程" "true"; then
+  echo "UNEXPECTED_ALLOW"
+  exit 1
+else
+  echo "BLOCKED_EMPTY"
+fi
+prompt_input() { printf -v "$3" '%s' "YES"; }
+if _confirm_interactive_system_action "一键标准开荒全流程" "true"; then
+  echo "ALLOWED_YES"
+fi
+""",
+            ],
+            env=dict(os.environ, VPSKIT_LOG_FILE="/tmp/vpskit-foolproof-test.log"),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn("BLOCKED_EMPTY", res.stdout)
+        self.assertIn("ALLOWED_YES", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

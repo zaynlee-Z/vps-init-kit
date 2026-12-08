@@ -91,8 +91,16 @@ EOF
             log_warn '运行中的容器会沿用启动时的 /etc/resolv.conf。请在维护窗口重启受影响的容器；如需重启全部，可运行 docker restart $(docker ps -q)。'
         fi
         systemctl restart docker
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+            ufw reload >/dev/null 2>&1 || true
+        fi
     else
-        systemctl reload docker 2>/dev/null || systemctl restart docker
+        if ! systemctl reload docker 2>/dev/null; then
+            systemctl restart docker
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+                ufw reload >/dev/null 2>&1 || true
+            fi
+        fi
     fi
 
     local docker_ver compose_ver
