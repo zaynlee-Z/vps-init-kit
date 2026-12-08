@@ -86,8 +86,14 @@ EOF
 
     # 6. 启动并设置开机自启
     systemctl enable --now docker
-    # 若 daemon.json 发生变更且 docker 已运行，执行平滑 reload（不中断容器）
-    systemctl reload docker 2>/dev/null || systemctl restart docker
+    if [[ "$DOCKER_DAEMON_DNS_CHANGED" == "true" ]]; then
+        if [[ -n "$(docker ps -q)" ]]; then
+            log_warn '运行中的容器会沿用启动时的 /etc/resolv.conf。请在维护窗口重启受影响的容器；如需重启全部，可运行 docker restart $(docker ps -q)。'
+        fi
+        systemctl restart docker
+    else
+        systemctl reload docker 2>/dev/null || systemctl restart docker
+    fi
 
     local docker_ver compose_ver
     docker_ver="$(docker --version 2>/dev/null || echo "unknown")"
@@ -96,11 +102,12 @@ EOF
 }
 
 _configure_docker_daemon_json() {
-    local daemon_file="/etc/docker/daemon.json"
+    local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
     local current_json="{}"
+    DOCKER_DAEMON_DNS_CHANGED="false"
 
     if [[ -s "$daemon_file" ]]; then
-        if jq empty "$daemon_file" >/dev/null 2>&1; then
+        if jq -es 'length == 1 and (.[0] | type == "object")' "$daemon_file" >/dev/null 2>&1; then
             current_json="$(cat "$daemon_file")"
         else
             log_warn "${daemon_file} JSON 格式异常，将备份后重建标准配置。"
@@ -117,6 +124,7 @@ _configure_docker_daemon_json() {
     merged_json="$(printf '%s' "$current_json" | jq \
         --arg max_size "${DOCKER_LOG_MAX_SIZE:-10m}" \
         --arg max_file "${DOCKER_LOG_MAX_FILE:-3}" \
+        --arg dns "${DOCKER_DNS_SERVERS-1.1.1.1,8.8.8.8}" \
         --argjson live_restore "$live_restore_bool" \
         '. * {
             "log-driver": (."log-driver" // "json-file"),
@@ -125,7 +133,10 @@ _configure_docker_daemon_json() {
                 "max-file": $max_file
             }),
             "live-restore": $live_restore
-        }')"
+        } | [$dns | scan("[^,[:space:]]+")] as $servers
+          | if ($servers | length > 0) and (.dns | type != "array" or length == 0)
+            then .dns = $servers else . end')"
 
-    write_file_idempotent "$daemon_file" 0644 <<< "$merged_json" || true
+    write_file_idempotent "$daemon_file" 0644 --ok-if-unchanged <<< "$merged_json"
+    DOCKER_DAEMON_DNS_CHANGED="$(jq -s '.[0].dns != .[1].dns' <<< "$current_json"$'\n'"$merged_json")"
 }

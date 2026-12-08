@@ -87,7 +87,8 @@ class PolicyTests(unittest.TestCase):
             for name, addr, country, deny in probes:
                 self.assertEqual(country not in allowed, bool(deny))
                 self.assertIn(f'set $vpskit_peer "{addr}";', cfg)
-            self.assertIn("listen unix:", cfg)
+            self.assertIn("listen unix:/run/vpskit-edge-active.sock;", cfg)
+            self.assertNotIn("/tmp/vpskit-edge-active.sock", cfg)
             self.assertIn("source=$vpskit_peer", cfg)
             self.assertIn("if ($vpskit_region_deny) { return 451; }", cfg)
             probe_cfg = (self.edge.ng / ver / "probe.conf").read_text()
@@ -95,9 +96,20 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("error_log stderr", probe_cfg)
             self.assertIn("client_body_temp_path /tmp/vpskit-edge-body_temp;", probe_cfg)
             self.assertIn(f"include /etc/vpskit-edge/{ver}/region.conf;", probe_cfg)
-            with patch.object(rt, "run", return_value="HTTP/1.1 200 OK\r\n\r\nwrong"):
+            self.assertEqual(self.edge.probe_socket(ver, "active"), "/run/vpskit-edge-active.sock")
+            self.assertEqual(self.edge.probe_socket(ver, "candidate"), "/tmp/vpskit-edge-candidate.sock")
+            with patch.object(rt, "run", return_value="HTTP/1.1 200 OK\r\n\r\nwrong") as mock_probe:
                 with self.assertRaises(ValueError):
                     self.edge.probe(ver, probes, "candidate")
+                self.assertIn("/tmp/vpskit-edge-candidate.sock", mock_probe.call_args.args)
+            with patch.object(rt, "run", return_value="HTTP/1.1 200 OK\r\n\r\nwrong") as mock_active:
+                with self.assertRaises(ValueError):
+                    self.edge.probe(ver, probes, "active")
+                self.assertIn("/run/vpskit-edge-active.sock", mock_active.call_args.args)
+        legacy_dir = self.edge.ng / ("0" * 24)
+        legacy_dir.mkdir(exist_ok=True)
+        (legacy_dir / "policy.conf").write_text("server {\n    listen unix:/tmp/vpskit-edge-active.sock;\n}\n")
+        self.assertEqual(self.edge.probe_socket("0" * 24, "active"), "/tmp/vpskit-edge-active.sock")
         ver, probes = self.edge.version(self.c, ["US"], [], b"fixture-db")
         seen = []
 
@@ -578,9 +590,21 @@ class PolicyTests(unittest.TestCase):
 """)
         launch.write_text(
             'if [ "$LOGROTATE" = "true" ]; then while true; do logrotate --verbose --state /data/nginx/logs/logrotate.state /etc/logrotate; sleep 25h; done; fi &\n'
+            'while true; do nginx -e stderr; done &\n'
+            'while true; do index.js; done\n'
         )
         subprocess.run(["sh", p.TPL / "npmplus/patch-logging.sh", conf, launch], check=True)
-        self.assertNotIn("logrotate", launch.read_text())
+        patched_launch = launch.read_text()
+        self.assertNotIn("logrotate", patched_launch)
+        self.assertIn(
+            "while true; do rm -f /run/nginx.sock /run/vpskit-edge-active.sock /tmp/vpskit-edge-active.sock; nginx -e stderr; done &",
+            patched_launch,
+        )
+        self.assertIn(
+            "while true; do rm -f /run/npmplus.sock; index.js; done",
+            patched_launch,
+        )
+        subprocess.run(["sh", "-n", str(launch)], check=True)
         line = next(l for l in conf.read_text().splitlines() if "log_format" in l)
         self.assertEqual(
             re.findall(r"\$\w+", line),
@@ -1271,6 +1295,10 @@ main "$@"
             self.assertEqual(snapshot.read_text(), current)
             self.assertEqual(e.conf()["sub_sites"], ["sub", "boost"])
             self.assertIn('"boost.example.com" sub;', (e.ng / "http-base.conf").read_text())
+            self.assertIn(
+                "rm -f /run/nginx.sock /run/vpskit-edge-active.sock /tmp/vpskit-edge-active.sock",
+                (e.base / "npmplus-build/patch-logging.sh").read_text(),
+            )
             e.upgrade_runtime()
             nft.assert_called_once()
             calls.assert_any_call("fail2ban-client", "reload")

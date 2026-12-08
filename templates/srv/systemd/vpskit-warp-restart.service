@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart the running WARP container
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if docker ps --filter name=^/warp$ --filter status=running -q | grep -q .; then exec docker restart warp; fi'

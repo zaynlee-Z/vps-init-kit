@@ -20,3 +20,21 @@ rm "$conf.vpskit"
 # file-output switch and remove only the verified built-in rotation loop.
 test "$(grep -c 'while true; do logrotate .* /etc/logrotate; sleep 25h;' "$launch")" -eq 1
 sed -i '/while true; do logrotate .* \/etc\/logrotate; sleep 25h;/d' "$launch"
+
+# Clean stale Unix domain sockets before each foreground nginx / backend restart
+# so an unclean container stop or crash cannot cause a permanent EADDRINUSE loop.
+test "$(grep -c '^while true; do nginx -e stderr; done &$' "$launch")" -eq 1
+test "$(grep -c '^while true; do index\.js; done$' "$launch")" -eq 1
+awk '
+  $0 == "while true; do nginx -e stderr; done &" {
+    print "while true; do rm -f /run/nginx.sock /run/vpskit-edge-active.sock /tmp/vpskit-edge-active.sock; nginx -e stderr; done &"
+    next
+  }
+  $0 == "while true; do index.js; done" {
+    print "while true; do rm -f /run/npmplus.sock; index.js; done"
+    next
+  }
+  { print }
+' "$launch" > "$launch.vpskit"
+cat "$launch.vpskit" > "$launch"
+rm "$launch.vpskit"

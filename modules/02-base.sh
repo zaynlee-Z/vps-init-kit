@@ -27,6 +27,7 @@ run_module_base() {
 
     # 2. 配置时区与 NTP 时间同步
     _configure_timezone_and_ntp
+    _ensure_hosts_hostname
 
     # 3. 内核参数 (BBR) 与智能 Swap（容器虚拟化自动跳过）
     if [[ "${IS_CONTAINER:-false}" == "true" ]]; then
@@ -36,6 +37,41 @@ run_module_base() {
 
     _configure_swap
     _configure_sysctl_bbr
+}
+
+_current_short_hostname() {
+    local LC_ALL=C name="${HOSTNAME_OVERRIDE-}"
+    if [[ ! -v HOSTNAME_OVERRIDE ]]; then
+        name="$(hostname -s 2>/dev/null)" || {
+            name="$(hostname 2>/dev/null || cat /etc/hostname)" || return 1
+            name="${name%%.*}"
+        }
+    fi
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${name,,}" != localhost ]] || return 1
+    printf '%s\n' "$name"
+}
+
+_hosts_maps_hostname() {
+    [[ -f "$1" ]] && awk -v name="$2" '
+        { sub(/#.*/, ""); for (i=2; i<=NF; i++) if (($i "") == (name "")) found=1 }
+        END { exit !found }
+    ' "$1"
+}
+
+_ensure_hosts_hostname() {
+    local hosts_file="${HOSTS_FILE:-/etc/hosts}" name
+    name="$(_current_short_hostname)" || return 0
+    if _hosts_maps_hostname "$hosts_file" "$name"; then
+        return 0
+    fi
+    if declare -F backup_register_target >/dev/null; then
+        backup_register_target "$hosts_file"
+    fi
+    if [[ -s "$hosts_file" && -n "$(tail -c 1 "$hosts_file")" ]]; then
+        printf '\n' >> "$hosts_file"
+    fi
+    printf '127.0.1.1 %s\n' "$name" >> "$hosts_file"
+    log_ok "已在 ${hosts_file} 添加本机映射 127.0.1.1 ${name}。"
 }
 
 _configure_timezone_and_ntp() {
@@ -80,7 +116,7 @@ _configure_swap() {
         return 0
     fi
 
-    local threshold="${SWAP_THRESHOLD_MB:-2048}"
+    local threshold="${SWAP_THRESHOLD_MB:-4500}"
     local target_swap_mb="${CLI_SWAP_MB:-}"
 
     if [[ -z "$target_swap_mb" ]]; then

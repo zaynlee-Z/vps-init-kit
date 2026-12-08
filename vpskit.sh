@@ -105,6 +105,12 @@ CLI_BACKUP_ENCRYPT="false"
 CLI_BACKUP_KEEP_SNAPSHOTS=""
 CLI_BACKUP_KEEP_SRV_ARCHIVES=""
 CLI_DRY_RUN="false"
+CLI_NPM_REBUILD="false"
+CLI_LIVE_SOURCES=""
+CLI_LIVE_IP=""
+CLI_LIVE_DENY_ONLY="false"
+CLI_LIVE_RAW="false"
+CLI_LIVE_NO_COLOR="false"
 
 show_help() {
     cat <<EOF
@@ -141,6 +147,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
   --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
+  --npm-repair [--rebuild]                  NPMplus 异常自愈：清理残留 Socket 并重启（--rebuild 重建边缘加固镜像并同步策略）
+  --live [sources] [--ip IP] [--deny-only] [--raw]
+                                            实时入站请求监控：从进入时刻起捕获 ssh/npm/sui/f2b/fw/cpa/derp 等新事件
   --passwd-root                            交互式修改 root 密码（su - 使用，SSH 公钥认证不变）
   --passwd-ssh-user [username] [--lock]      设置/修改/锁定本地密码（默认受管 SSH 用户）
   --rename-ssh-user <username>              安全重命名或切换 SSH 专用用户
@@ -199,7 +208,7 @@ parse_args() {
     local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-logs|--prune-backups)
+            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-logs|--prune-backups)
                 action_count=$((action_count + 1)) ;;
         esac
         case "$1" in
@@ -273,6 +282,45 @@ parse_args() {
                 ;;
             --npm-reset-pw)
                 ACTION_MODE="npm-reset-pw"
+                shift
+                ;;
+            --npm-repair|--npm-fix)
+                ACTION_MODE="npm-repair"
+                shift
+                ;;
+            --rebuild)
+                CLI_NPM_REBUILD="true"
+                shift
+                ;;
+            --live|--live-inbound|--watch-inbound)
+                ACTION_MODE="live-inbound"
+                if [[ $# -gt 1 && "${2:-}" != -* ]]; then
+                    CLI_LIVE_SOURCES="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --sources)
+                CLI_LIVE_SOURCES="${2:-}"
+                [[ -n "$CLI_LIVE_SOURCES" && "$CLI_LIVE_SOURCES" != -* ]] || die "--sources 需要指定监控来源列表 (如 ssh,npm,sui 或 all)"
+                shift 2
+                ;;
+            --ip)
+                CLI_LIVE_IP="${2:-}"
+                [[ -n "$CLI_LIVE_IP" && "$CLI_LIVE_IP" != -* ]] || die "--ip 需要指定目标 IP 或关键字"
+                shift 2
+                ;;
+            --deny-only)
+                CLI_LIVE_DENY_ONLY="true"
+                shift
+                ;;
+            --raw)
+                CLI_LIVE_RAW="true"
+                shift
+                ;;
+            --no-color)
+                CLI_LIVE_NO_COLOR="true"
                 shift
                 ;;
             --cpa-plugins|--cpa-sync-plugins)
@@ -450,6 +498,12 @@ parse_args() {
     if [[ "$CLI_SSH_PASSWORD_LOCK" == true && "$ACTION_MODE" != passwd-ssh-user ]]; then
         die "--lock 仅用于 --passwd-ssh-user"
     fi
+    if [[ "$CLI_NPM_REBUILD" == true && "$ACTION_MODE" != npm-repair ]]; then
+        die "--rebuild 仅用于 --npm-repair"
+    fi
+    if [[ -n "$CLI_LIVE_SOURCES$CLI_LIVE_IP" || "$CLI_LIVE_DENY_ONLY" == true || "$CLI_LIVE_RAW" == true || "$CLI_LIVE_NO_COLOR" == true ]] && [[ "$ACTION_MODE" != live-inbound ]]; then
+        die "--sources / --ip / --deny-only / --raw / --no-color 仅用于 --live"
+    fi
 }
 
 # 一键标准开荒全流程（使用统一会话快照点，支持整体回滚）
@@ -515,7 +569,8 @@ run_interactive_menu() {
         printf '  %b[b]%b 封禁雷达与一键解封      %b(查被封 IP 命中站点/原因 + 一键解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[d]%b 异常请求排障与 IP 诊断  %b(--diagnose: 查 451 地区限制 / 444 断连 / DROP 超时)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[a]%b 深度安全与架构合规审计  %b(--audit: 野生端口/双栈防绕过/0600 权限巡检)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[n]%b NPMplus 密码无损重置    %b(--npm-reset-pw: 自动查库邮箱并重置密码)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[n]%b NPMplus 自愈修复与密码重置 %b(--npm-repair / --npm-reset-pw)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[v]%b 实时入站请求监控        %b(--live: 从进入起实时看 ssh/npm/sui/f2b/fw/cpa 等)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[c]%b CPA 只读插件同步与校验  %b(--cpa-plugins: SHA256 强校验拉取并锁死 root:20030)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[w]%b 网站域名防护            %b(查看、添加或移除 NPMplus 域名)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[p]%b 端口放行与撤销          %b(UFW 规则 / Docker 端口映射)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -557,7 +612,8 @@ run_interactive_menu() {
             b|B) firewall_bans_interactive_menu ;;
             d|D) edge_menu_troubleshoot ;;
             a|A) run_module_security_audit ;;
-            n|N) srv_npmplus_reset_password ;;
+            n|N) srv_npmplus_menu ;;
+            v|V) live_inbound_menu ;;
             c|C) srv_cpa_sync_plugins ;;
             w|W) edge_menu_sites ;;
             p|P) firewall_manage_docker_ports_menu ;;
@@ -681,6 +737,20 @@ main() {
         npm-reset-pw)
             require_root
             srv_npmplus_reset_password
+            ;;
+        npm-repair)
+            require_root
+            srv_npmplus_repair "$CLI_NPM_REBUILD"
+            ;;
+        live-inbound)
+            trap - ERR
+            local -a live_args=()
+            [[ -n "$CLI_LIVE_SOURCES" ]] && live_args+=(--sources "$CLI_LIVE_SOURCES")
+            [[ -n "$CLI_LIVE_IP" ]] && live_args+=(--ip "$CLI_LIVE_IP")
+            [[ "$CLI_LIVE_DENY_ONLY" == "true" ]] && live_args+=(--deny-only)
+            [[ "$CLI_LIVE_RAW" == "true" ]] && live_args+=(--raw)
+            [[ "$CLI_LIVE_NO_COLOR" == "true" ]] && live_args+=(--no-color)
+            live_inbound_run "${live_args[@]}"
             ;;
         cpa-plugins)
             require_root

@@ -12,10 +12,10 @@
    - 一键安装 `vim`、`wget`、`curl`、`git`、`jq`、`htop`、`tmux`、`rsync`、`ncdu`、`lsof`、`bind9-dnsutils` 等工具。
    - **默认保留系统当前默认时区不变**（仅开启 NTP 自动时间同步；如确需指定时区可通过 `--timezone` 传入）。
    - 遵循 Debian 13 规范写入 `/etc/sysctl.d/99-vpskit-tune.conf` 开启 **BBR (`fq` + `bbr`)**（LXC 容器自动跳过）。
-   - 小内存机器自动按需配置 **Swap**（同时兼容 `ext4`/`xfs` 与 `btrfs`）并调优 `vm.swappiness=10`。
+   - 无 **Swap** 且内存低于 4500 MB（含 4 GB 机型）时，默认提示创建 2048 MB Swap，兼容 `ext4`/`xfs` 与 `btrfs`，并调优 `vm.swappiness=10`。
 3. **官方最新稳定版 Docker (`03-docker.sh`)**
    - 采用 Debian 13 标准 **deb822** 格式（`/etc/apt/sources.list.d/docker.sources`）安装最新稳定版 `docker-ce` 与 `docker-compose-plugin`（支持国内外源自动探测切换）。
-   - 使用 `jq` 非破坏性合并 `/etc/docker/daemon.json`，自动注入容器日志大小上限（`10m` x `3`）与 `live-restore`。
+   - 使用 `jq` 合并 `/etc/docker/daemon.json`，配置日志大小上限（`10m` x `3`）与 `live-restore`。DNS 数组缺失或为空时补入 `1.1.1.1,8.8.8.8`，可通过 `DOCKER_DNS_SERVERS` 自定义或留空跳过。DNS 变更会重启 Docker，已有容器需重启以刷新解析配置。
 4. **SSH 零失联加固与满配防火墙 (`04-security.sh` + `05-firewall.sh`)**
    - **专用 SSH 用户隔离**：默认使用 `sshgate`（`--ssh-user` 可指定，`--create-user` 为兼容别名），不授予 sudo/docker 等特权组；登录后通过 `su -` 和 root 密码提权，PAM 仅允许 `sshsu` 组。公网默认 `PermitRootLogin no`，Tailscale/回环保留 root 密钥救援；详见 [SSH 隔离与救援](docs/ssh-isolation.md)。
    - **用户/密码管理与连接审计**：菜单 `[u]`（`--ssh-user-manage`）及 `--passwd-root` / `--passwd-ssh-user` / `--rename-ssh-user` 支持随时改密或零失联切换登录名；`vpskit --ssh-logs` 或菜单 `[l]` 查看 SSH 密钥指纹、失败探测与 su/sudo 日志（兼容 Debian 13 `wtmpdb`/`lslogins`/`lastlog2`）；收紧机密目录权限并启用内核防泄露、`/proc hidepid=2`（容器跳过内核设置）。
@@ -31,7 +31,7 @@
    - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
    - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 8 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`〔默认停用〕/ `request-viewer`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
-   - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。
+   - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。内存上限 512 MiB，预留 128 MiB。默认每周日 04:30 起随机延迟最多 10 分钟，仅重启运行中的 warp；`WARP_RESTART_CALENDAR` 留空可跳过定时器安装。
    - **`09-subboost` 可视化订阅转换与私有模板库**：集成 [`SubBoost/subboost`](https://github.com/SubBoost/subboost) 官方镜像栈，将 PostgreSQL 数据库与定时刷新器锁死在无外网私有网桥 `net_subboost_internal`；对外通过 NPMplus + `subboost-guard.conf` 承载，兼顾**游客纯前端无状态转换**与**管理员加密多套模板库 + 托管订阅自动刷新**。
 7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
    - **独立内核前置表 (`inet vpskit_edge`)**：在 `prerouting`（conntrack 之后、Docker DNAT 之前）拦截公网直连后台高位端口、加载双栈 Spamhaus DROP/DROPv6 恶意网段，并维护 `f2b_guard`（`444` 边界扫描）、`f2b_scan`（`401/403` 凭证探测）、`f2b_proxy`（`s-ui` Reality 高频扫段脚本永久黑名单，保留 SSH 逃生）、`f2b_ssh`（SSH 爆破）四组独立动态封禁集。

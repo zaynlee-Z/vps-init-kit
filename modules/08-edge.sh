@@ -708,6 +708,7 @@ run_module_edge_menu() {
         printf '  %b[5]%b 立即同步白名单与 DROP 情报 %b(--sync-whitelist & --sync-drop)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[6]%b 边缘封禁雷达与一键解封     %b(查 guard/scan/proxy/ssh 集合 TTL + 解封自己)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[7]%b 异常请求排障与 IP 拦截诊断 %b(查 451 地区拒绝 / 444 断连 / DROP 超时根因)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[v]%b 实时入站请求监控           %b(--live: 从进入起实时看 ssh/npm/sui/f2b/fw/cpa 等)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 边缘运行态审计与探针核验   %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[9]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[d]%b 域名防护列表、添加与移除   %b(--site)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -732,6 +733,7 @@ run_module_edge_menu() {
             5) _edge_menu_sync ;;
             6) _edge_menu_bans ;;
             7) edge_menu_troubleshoot ;;
+            v|V) live_inbound_menu ;;
             8) _edge_menu_diagnostics ;;
             9) _edge_menu_lifecycle ;;
             d|D) edge_menu_sites ;;

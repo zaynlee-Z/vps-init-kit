@@ -3,6 +3,8 @@ services:
     image: docker.io/caomingjun/warp:latest
     container_name: warp
     restart: unless-stopped
+    mem_limit: 512m
+    mem_reservation: 128m
     # 注：caomingjun/warp 的 entrypoint.sh 通过 sudo 启动 dbus-daemon 与 warp-svc，
     # 因此不能启用 no-new-privileges:true，否则 sudo 会报 nosuid 失败。
     # 兼容 containerd >= 1.7.24 / runc >= 1.2.2（显式放行 /dev/net/tun 设备主次号 10:200）

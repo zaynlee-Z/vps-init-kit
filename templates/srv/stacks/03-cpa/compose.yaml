@@ -40,9 +40,9 @@ services:
       - /srv/logs/cpa:/CLIProxyAPI/work/logs
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8317"]
-      interval: 30s
+      interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 5
       start_period: 15s
     networks:
       - net_core
@@ -87,7 +87,8 @@ services:
       - net_core
       - net_cpa
     depends_on:
-      - cpa
+      cpa:
+        condition: service_healthy
     logging: *cpa_logging
 
   # 特殊时期会话归档收集器：平时默认休眠不启动（0 内存 0 磁盘），需显式加 --profile archive 启动

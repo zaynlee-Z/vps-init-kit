@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly maintenance for the WARP container
+
+[Timer]
+OnCalendar=__WARP_RESTART_CALENDAR__
+RandomizedDelaySec=10m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

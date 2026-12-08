@@ -44,6 +44,9 @@ from edge_policy import (
 TABLE = "inet vpskit_edge"
 MOUNT = "/etc/vpskit-edge"
 MMDB_MOUNT = "/etc/vpskit-geoip"
+ACTIVE_SOCK = "/run/vpskit-edge-active.sock"
+LEGACY_ACTIVE_SOCK = "/tmp/vpskit-edge-active.sock"
+CANDIDATE_SOCK = "/tmp/vpskit-edge-candidate.sock"
 JAILS = {
     "npmplus-guard": "guard",
     "npmplus-auth-scan": "scan",
@@ -584,7 +587,7 @@ class Edge:
             db=sha(db),
             gateway=c["bridge_gateway"],
             probes=[c["allow_probe"], c["deny_probe"], c["unknown_probe"]],
-            policy=2,
+            policy=3,
         )
         version = sha(json.dumps(identity, sort_keys=True).encode())[:24]
         folder = self.ng / version
@@ -645,7 +648,7 @@ geo $vpskit_peer $vpskit_geo {{
         atomic(folder / "region.conf", (TPL / "nginx/region.conf").read_bytes(), 0o644)
         atomic(
             folder / "policy.conf",
-            cfg + server.replace("__SOCKET__", "/tmp/vpskit-edge-active.sock"),
+            cfg + server.replace("__SOCKET__", ACTIVE_SOCK),
             0o644,
         )
         pre = """load_module modules/ngx_http_geoip2_module.so;
@@ -673,14 +676,25 @@ http {
             folder / "probe.conf",
             pre
             + cfg
-            + server.replace("__SOCKET__", "/tmp/vpskit-edge-candidate.sock")
+            + server.replace("__SOCKET__", CANDIDATE_SOCK)
             + region_check
             + "}\n",
             0o644,
         )
         return version, probes
 
+    def probe_socket(self, version, sock):
+        if sock == "candidate":
+            return CANDIDATE_SOCK
+        if sock == "active":
+            policy_conf = self.ng / version / "policy.conf"
+            if policy_conf.exists() and f"listen unix:{LEGACY_ACTIVE_SOCK};" in policy_conf.read_text():
+                return LEGACY_ACTIVE_SOCK
+            return ACTIVE_SOCK
+        return f"/tmp/vpskit-edge-{sock}.sock"
+
     def probe(self, version, probes, sock):
+        socket_path = self.probe_socket(version, sock)
         for name, _, country, deny in probes:
             res = run(
                 "docker",
@@ -691,7 +705,7 @@ http {
                 "--max-time",
                 "3",
                 "--unix-socket",
-                f"/tmp/vpskit-edge-{sock}.sock",
+                socket_path,
                 "-i",
                 "http://localhost/" + name,
             )
@@ -1369,12 +1383,18 @@ http {
         if commands:
             nft("\n".join(commands))
         atomic(self.nftdir / "edge.nft", rules)
+        shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
         self.publish_sites(c, with_site_defaults(c))
         if migration.get("phase") == "active":
             self._sync_fail2ban_overlay(upgrade=True)
             print("sui-reality-scan 已启用，从 s-ui 容器的 journald 日志计数。")
         else:
             print("已更新封禁集合。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入 s-ui。")
+        if self.root == Path("/"):
+            with contextlib.suppress(RuntimeError, OSError):
+                launch_sh = run("docker", "exec", "npmplus", "cat", "/usr/local/bin/launch.sh")
+                if "vpskit-edge-active.sock" not in launch_sh:
+                    print("提示：检测到当前 npmplus 镜像尚未内置 socket 防残留补丁，建议执行 sudo vpskit --npm-repair --rebuild。")
 
     def install_jails(self):
         migration = read_json(self.state / "migration.json", {})

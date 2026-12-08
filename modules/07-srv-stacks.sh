@@ -417,6 +417,9 @@ _setup_srv_directories_and_permissions() {
 host: ""
 port: 8317
 auth-dir: "/CLIProxyAPI/auths"
+# 仅信任 NPMplus 固定内网 IP 透传真实客户端 IP（防客户端伪造 X-Forwarded-For）
+trusted-proxies:
+  - "${NPM_NET_IP:-172.22.0.10}/32"
 
 remote-management:
   allow-remote: true
@@ -526,6 +529,8 @@ plugins:
 EOF
         chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
         chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
+    else
+        _srv_cpa_ensure_trusted_proxies
     fi
 
     # 注册 03-cpa 归档库每日自动 GC 与 15GiB 磁盘红线清理守护任务 (守护 20GB 预算上限)
@@ -847,6 +852,31 @@ _ensure_env_key() {
     fi
 }
 
+_tailscale_corp_dns() {
+    command -v tailscale >/dev/null && systemctl is-active --quiet tailscaled 2>/dev/null || return 1
+    tailscale debug prefs 2>/dev/null | jq -r '.CorpDNS | select(type == "boolean")' 2>/dev/null
+}
+
+_setup_warp_maintenance_timer() {
+    local calendar="${WARP_RESTART_CALENDAR-}"
+    [[ -n "$calendar" ]] || return 0
+    systemctl show-environment >/dev/null 2>&1 || return 0
+    if [[ "$calendar" == *$'\n'* ]] || {
+        command -v systemd-analyze >/dev/null && ! systemd-analyze calendar -- "$calendar" >/dev/null
+    }; then
+        die "无效的 WARP_RESTART_CALENDAR: ${calendar}"
+    fi
+
+    local template="${VPSKIT_ROOT}/templates/srv/systemd/vpskit-warp-restart"
+    local unit="/etc/systemd/system/vpskit-warp-restart" timer
+    timer="$(<"${template}.timer")"
+    write_file_idempotent "${unit}.service" 0644 --ok-if-unchanged < "${template}.service"
+    write_file_idempotent "${unit}.timer" 0644 --ok-if-unchanged <<< "${timer/__WARP_RESTART_CALENDAR__/"$calendar"}"
+    systemctl daemon-reload
+    systemctl enable --now vpskit-warp-restart.timer
+    log_ok "WARP 维护定时器已启用（${calendar}，随机延迟最多 10 分钟）。"
+}
+
 # 安装配置 Tailscale 私网 + UFW 端口精确放行 + Fail2ban NPMplus 规则
 _setup_tailscale_ufw_and_fail2ban() {
     # 恢复标准 umask 022，防止 APT 源列表或公钥因 0600 权限导致 _apt 用户无法读取
@@ -869,10 +899,13 @@ _setup_tailscale_ufw_and_fail2ban() {
             curl -fsSL https://tailscale.com/install.sh | sh
         fi
         systemctl enable --now tailscaled
-        log_ok "Tailscale 已安装并启动守护进程（稍后执行 'tailscale up' 登录即可组网）。"
+        log_ok "Tailscale 已安装，执行 'tailscale up --accept-dns=false' 登录，避免 MagicDNS 改写宿主机 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。"
     else
         systemctl enable --now tailscaled 2>/dev/null || true
         log_ok "检测到 Tailscale 已就绪。"
+        if [[ "$(_tailscale_corp_dns)" == "true" ]]; then
+            log_warn "Tailscale 已启用 CorpDNS。建议执行 sudo tailscale set --accept-dns=false，避免 MagicDNS 改写宿主机 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。"
+        fi
     fi
 
     # 2. UFW 同步规则：确保 IPv4/IPv6 DOCKER-USER 防绕过齐备 + 放行 Tailscale 虚拟网卡全通 + 精确放行业务端口
@@ -904,7 +937,7 @@ _setup_tailscale_ufw_and_fail2ban() {
 
 # 生成 /srv/README.md 本机专属速查档案 (0600)
 _generate_srv_runbook() {
-    local ts_ip="<执行 tailscale up 后获取的 100.x.y.z>"
+    local ts_ip="<执行 tailscale up --accept-dns=false 后获取的 100.x.y.z>"
     if command -v tailscale >/dev/null 2>&1; then
         local detected_ts
         detected_ts="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
@@ -937,6 +970,7 @@ _generate_srv_runbook() {
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
    - **08-warp**：固定内网地址 \`${WARP_NET_IP}:1080\`，容器内自带 Cloudflare WARP IPv6/IPv4 双栈出口，专供 \`02-s-ui\` 防送中分流与 \`03-cpa\` 按需调用，绝不接管宿主机路由。
+   - \`vpskit-warp-restart.timer\` 仅重启运行中的 warp。本次配置的维护时间为 \`${WARP_RESTART_CALENDAR:-跳过安装}\`，随机延迟最多 10 分钟。
 
 ---
 
@@ -944,8 +978,9 @@ _generate_srv_runbook() {
 
 1. **激活 Tailscale 私网底座**（救援通道 #1）：
    \`\`\`bash
-   tailscale up && tailscale ip -4
+   tailscale up --accept-dns=false && tailscale ip -4
    \`\`\`
+   保留宿主机 /etc/resolv.conf 的 DNS 设置，避免 MagicDNS 改写后导致容器解析返回 SERVFAIL。
 2. **按需逐个启动容器栈**：
    \`\`\`bash
    cd /srv/stacks/00-dockge && docker compose up -d
@@ -1111,6 +1146,7 @@ run_module_srv_stacks() {
     edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}"
     _render_stack_files
     _setup_tailscale_ufw_and_fail2ban
+    _setup_warp_maintenance_timer
     _generate_srv_runbook
 
     echo ""
@@ -1130,7 +1166,7 @@ run_module_srv_stacks() {
     printf '  %-24s : %s:1080 (内网) | 127.0.0.1:%s (调试)\n' "08-warp 独立出口代理" "$WARP_NET_IP" "$WARP_LOCAL_PORT"
     printf '  %-24s : 公网经 NPMplus 443 反代 | 127.0.0.1:%s (回环)\n' "09-subboost 订阅转换" "$SUBBOOST_LOCAL_PORT"
     echo "  --------------------------------------------------------------------"
-    printf '  下一步：1) 运行 %btailscale up%b 登录内网；\n' "$C_CYAN" "$C_RESET"
+    printf '  下一步：1) 运行 %btailscale up --accept-dns=false%b 登录内网，避免 MagicDNS 改写 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。\n' "$C_CYAN" "$C_RESET"
     printf '          2) 查看 %bcat /srv/README.md%b 获取初始密钥、双救援白名单与 WARP 分流指南；\n' "$C_CYAN" "$C_RESET"
     printf '          3) 按需启动 %b08-warp%b 及其他服务，绝不干扰宿主机路由！\n\n' "$C_CYAN" "$C_RESET"
 }
@@ -1217,6 +1253,127 @@ for db in sorted(glob.glob('/srv/data/npmplus/**/*.sqlite', recursive=True)):
     fi
     unset new_pw new_pw_confirm
     log_ok "NPMplus 账号 (${target_email}) 密码重置成功！"
+}
+
+# ==============================================================================
+# NPMplus 异常自愈与加固镜像重建工具 (vpskit --npm-repair [--rebuild])
+# 解决容器重启/异常退出后残留 /tmp/vpskit-edge-active.sock、/run/nginx.sock 或
+# /run/npmplus.sock 导致的 nginx / index.js 无限崩溃与 111 Connection refused 问题。
+# ==============================================================================
+srv_npmplus_repair() {
+    require_root
+    local rebuild="${1:-false}"
+    log_step "NPMplus 异常自愈与运行态核验"
+
+    if ! command -v docker >/dev/null 2>&1; then
+        die "未检测到 docker 命令。"
+    fi
+
+    local srv_root="${VPSKIT_TEST_SRV_ROOT:-$SRV_ROOT}"
+    local compose_file="${srv_root}/stacks/01-npmplus/compose.yaml"
+    local build_dir="${srv_root}/ops/edge-runtime/npmplus-build"
+    local has_container="false"
+    local is_running="false"
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'npmplus'; then
+        has_container="true"
+    fi
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'npmplus'; then
+        is_running="true"
+    fi
+
+    if [[ "$is_running" == "true" ]]; then
+        log_info "正在清理 npmplus 容器内可能残留的 Unix socket 文件..."
+        docker exec npmplus rm -f \
+            /tmp/vpskit-edge-active.sock \
+            /run/vpskit-edge-active.sock \
+            /run/nginx.sock \
+            /run/npmplus.sock 2>/dev/null || true
+    fi
+
+    if [[ "$rebuild" == "true" ]]; then
+        [[ -f "$compose_file" ]] || die "未找到 ${compose_file}，请先运行 --init-srv 或检查 01-npmplus 编排文件。"
+        if [[ -d "${VPSKIT_ROOT}/templates/edge/npmplus" ]]; then
+            install -d -m 0755 "$build_dir"
+            cp -a "${VPSKIT_ROOT}/templates/edge/npmplus/." "$build_dir/"
+            chmod 0755 "${build_dir}/patch-logging.sh" 2>/dev/null || true
+            log_info "已同步最新 NPMplus 镜像修补脚本至 ${build_dir}。"
+        fi
+        log_info "正在重建并重新拉起 npmplus 容器（保留全部数据卷）..."
+        docker compose -f "$compose_file" build npmplus
+        docker compose -f "$compose_file" up -d --force-recreate npmplus
+    else
+        if [[ "$has_container" != "true" ]]; then
+            die "未检测到 'npmplus' 容器；如需从编排文件拉起，请执行: sudo vpskit --npm-repair --rebuild"
+        fi
+        log_info "正在干净重启 npmplus 容器（start.sh 将自动清理 /run/*.sock 与 nginx.pid）..."
+        docker restart npmplus >/dev/null
+    fi
+
+    log_info "等待 nginx 与 /run/npmplus.sock 后端就绪（最多 30 秒）..."
+    local ready="false"
+    local attempt
+    for attempt in $(seq 1 15); do
+        if docker exec npmplus sh -c '
+            pid="$(cat /usr/local/nginx/logs/nginx.pid 2>/dev/null || true)"
+            [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+            curl -sf --max-time 2 --unix-socket /run/npmplus.sock http://localhost/api >/dev/null 2>&1
+        ' >/dev/null 2>&1; then
+            ready="true"
+            break
+        fi
+        sleep 2
+    done
+
+    if [[ "$ready" == "true" ]]; then
+        log_ok "NPMplus 已恢复健康：nginx 进程正常且后端 /run/npmplus.sock 已响应！"
+        # 若边缘防护已启用且当前策略仍指向旧 /tmp socket（或刚执行过 --rebuild），自动刷新至 /run socket
+        if [[ -f "${srv_root}/ops/edge-runtime/state/enabled" ]]; then
+            local cur_policy="${srv_root}/ops/edge-runtime/nginx/current/policy.conf"
+            if [[ "$rebuild" == "true" ]] || grep -q 'listen unix:/tmp/vpskit-edge-active\.sock;' "$cur_policy" 2>/dev/null; then
+                log_info "检测到边缘策略需同步至 /run/vpskit-edge-active.sock，正在执行 --sync-whitelist..."
+                if edge_cli --sync-whitelist; then
+                    log_ok "边缘策略已平滑切换至 /run/vpskit-edge-active.sock。"
+                else
+                    log_warn "边缘策略自动同步未完成，可稍后手动执行: sudo vpskit --sync-whitelist"
+                fi
+            fi
+        fi
+        if [[ "$rebuild" != "true" ]] && ! docker exec npmplus grep -q 'vpskit-edge-active\.sock' /usr/local/bin/launch.sh 2>/dev/null; then
+            log_info "提示：当前运行中的镜像尚未内置 launch.sh socket 清理补丁，建议择机执行 'sudo vpskit --npm-repair --rebuild' 永久根治。"
+        fi
+        return 0
+    fi
+
+    log_warn "NPMplus 在 30 秒内尚未完全就绪，以下为现场诊断信息："
+    echo "--- 容器内进程 (ps aux) ---"
+    docker exec npmplus ps aux 2>/dev/null || true
+    echo "--- Socket 文件 (/run & /tmp) ---"
+    docker exec npmplus sh -c 'ls -la /run/ /tmp/vpskit-edge* 2>/dev/null || true' || true
+    echo "--- 最近 30 行容器日志 ---"
+    docker logs --tail 30 npmplus 2>&1 || true
+    return 1
+}
+
+srv_npmplus_menu() {
+    require_root
+    while true; do
+        echo ""
+        log_step "NPMplus 维护、自愈与账号管理"
+        printf '  %b[1]%b 异常自愈：清理残留 Socket 并干净重启 %b(--npm-repair)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[2]%b 重建边缘加固镜像并同步策略           %b(--npm-repair --rebuild)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[3]%b 管理员账号查询与无损密码重置         %b(--npm-reset-pw)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
+        echo ""
+        local n_choice=""
+        prompt_input "请选择 NPMplus 操作" "0" n_choice
+        case "$n_choice" in
+            1) srv_npmplus_repair "false" || true ;;
+            2) srv_npmplus_repair "true" || true ;;
+            3) srv_npmplus_reset_password || true ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效选项: ${n_choice}" ;;
+        esac
+    done
 }
 
 # ==============================================================================
@@ -1313,6 +1470,104 @@ PY
         log_info "request-viewer 配置未变更。${out}"
     else
         log_ok "request-viewer 配置检查: ${out}（备份: ${bak}）"
+    fi
+}
+
+# 幂等补齐 CPA 的 trusted-proxies（仅信任 NPMplus 单 IP 透传真实调用方 IP，兼容 v8 server.trusted-proxies 与旧扁平布局）
+_srv_cpa_ensure_trusted_proxies() {
+    local cfg="${SRV_ROOT}/data/cpa/config.yaml"
+    [[ -f "$cfg" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    local npm_ip="${NPM_NET_IP:-}"
+    if [[ -z "$npm_ip" && -f "${SRV_ROOT}/ops/ports.env" ]]; then
+        npm_ip="$(awk -F= '/^NPM_NET_IP=/{gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' "${SRV_ROOT}/ops/ports.env" 2>/dev/null || true)"
+    fi
+    npm_ip="${npm_ip:-172.22.0.10}"
+    local cidr="${npm_ip}/32"
+
+    local bak
+    bak="$(mktemp "${cfg}.bak.$(date +%Y%m%d%H%M%S).XXXXXX")"
+    cp "$cfg" "$bak"
+    chmod 0600 "$bak"
+    chown root:root "$bak" 2>/dev/null || true
+
+    local out
+    out="$(python3 - "$cfg" "$npm_ip" "$cidr" <<'PY'
+import re, sys
+path, npm_ip, cidr = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path, encoding="utf-8").read().split("\n")
+
+def indent_of(l): return len(l) - len(l.lstrip(" "))
+
+tp_idx = next((i for i, l in enumerate(lines) if re.match(r"^\s*trusted-proxies\s*:", l)), None)
+if tp_idx is not None:
+    line = lines[tp_idx]
+    base = indent_of(line)
+    # 检查行内列表，如 trusted-proxies: [] 或 trusted-proxies: ["172.22.0.10/32"]
+    after = line.split(":", 1)[1].split("#", 1)[0].strip()
+    if after:
+        if npm_ip in after:
+            print("trusted-proxies 已包含 NPMplus IP")
+            sys.exit(0)
+        if after == "[]":
+            lines[tp_idx] = f"{' ' * base}trusted-proxies:"
+            lines.insert(tp_idx + 1, f"{' ' * (base + 2)}- \"{cidr}\"")
+            open(path, "w", encoding="utf-8").write("\n".join(lines))
+            print(f"已为 trusted-proxies 补入 {cidr}")
+            sys.exit(0)
+        # 非空行内数组，如 ["127.0.0.1"]
+        if after.startswith("[") and after.endswith("]"):
+            inner = after[1:-1].strip()
+            new_val = f'[{inner}, "{cidr}"]' if inner else f'["{cidr}"]'
+            lines[tp_idx] = f"{' ' * base}trusted-proxies: {new_val}"
+            open(path, "w", encoding="utf-8").write("\n".join(lines))
+            print(f"已向 trusted-proxies 追加 {cidr}")
+            sys.exit(0)
+    end = tp_idx + 1
+    found = False
+    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
+        if re.search(rf'(?:^|[\s"\'-]){re.escape(npm_ip)}(?:/32)?(?:$|[\s"\'])', lines[end]):
+            found = True
+        end += 1
+    if found:
+        print("trusted-proxies 已包含 NPMplus IP")
+        sys.exit(0)
+    while end > tp_idx + 1 and not lines[end - 1].strip():
+        end -= 1
+    lines.insert(end, f"{' ' * (base + 2)}- \"{cidr}\"")
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print(f"已向 trusted-proxies 追加 {cidr}")
+    sys.exit(0)
+
+# 不存在 trusted-proxies：优先识别 v8 嵌套 server: 块，否则写入顶层
+srv_idx = next((i for i, l in enumerate(lines) if re.match(r"^server:\s*(?:#.*)?$", l)), None)
+if srv_idx is not None:
+    end = srv_idx + 1
+    port_idx = None
+    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > 0):
+        if re.match(r"^\s+port:\s*", lines[end]):
+            port_idx = end
+        end += 1
+    insert_at = (port_idx + 1) if port_idx is not None else (srv_idx + 1)
+    ind = " " * (indent_of(lines[port_idx]) if port_idx is not None else 2)
+    lines[insert_at:insert_at] = [f"{ind}trusted-proxies:", f"{ind}  - \"{cidr}\""]
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print(f"已在 server 下写入 trusted-proxies: [{cidr}]")
+else:
+    port_idx = next((i for i, l in enumerate(lines) if re.match(r"^port:\s*", l)), None)
+    insert_at = (port_idx + 1) if port_idx is not None else 0
+    lines[insert_at:insert_at] = ["trusted-proxies:", f"  - \"{cidr}\""]
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print(f"已在顶层写入 trusted-proxies: [{cidr}]")
+PY
+)"
+    if cmp -s -- "$cfg" "$bak"; then
+        rm -f -- "$bak"
+        log_info "CPA trusted-proxies 未变更。${out}"
+    else
+        chown 20030:20030 "$cfg" 2>/dev/null || true
+        chmod 0600 "$cfg" 2>/dev/null || true
+        log_ok "CPA 真实 IP 透传配置已更新: ${out}（重启 cpa 容器后生效；备份: ${bak}）"
     fi
 }
 
@@ -1474,6 +1729,7 @@ srv_cpa_sync_plugins() {
     find "$plugin_root" -type f -exec chmod 0640 {} +
 
     _srv_cpa_ensure_viewer_config
+    _srv_cpa_ensure_trusted_proxies
 
     echo ""
     log_info "CPA 插件同步汇总: 成功=${ok_cnt} | 失败/跳过=${fail_cnt} (目录锁死 root:20030 只读)"
@@ -1921,6 +2177,7 @@ srv_restore_archive() {
     _init_or_load_srv_ports
     _ensure_docker_net_core
     _setup_tailscale_ufw_and_fail2ban
+    _setup_warp_maintenance_timer
 
     # 6. 探测新机公网 IPv4 并自动更新 07-derper 的 DERP_HOST
     detect_network
@@ -1945,7 +2202,8 @@ srv_restore_archive() {
     log_ok "/srv 数据、密钥与编排栈已恢复至本机！（所有敏感凭据已保持 0600 锁定，未输出到日志）"
     echo "  --------------------------------------------------------------------"
     printf '  %b下一步迁移收尾（按顺序执行）：%b\n' "$C_CYAN" "$C_RESET"
-    echo "    1) 登录 Tailscale 私网:           sudo tailscale up"
+    echo "    1) 登录 Tailscale 私网:           sudo tailscale up --accept-dns=false"
+    echo "       保留宿主机 /etc/resolv.conf，避免 MagicDNS 改写后导致容器 DNS 返回 SERVFAIL。"
     echo "    2) 更新域名 DNS (A/AAAA) 指向本机新公网 IP，并在 Tailscale ACL 更新 derpMap IP"
     echo "    3) 一键按新机网卡/IP 重建边缘防护: sudo vpskit --edge-init-from-srv"
     echo "    4) 若需更新 CPA 原生 .so 插件:     sudo vpskit --cpa-plugins"

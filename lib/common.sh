@@ -169,7 +169,7 @@ apt_purge_safe() {
         purge -y "$@"
 }
 
-# 幂等写入配置文件（内容完全相同时不触发重写，变更前自动联动 backup_file）
+# 幂等写入配置文件。内容相同默认返回 1，传入 --ok-if-unchanged 时返回成功。
 write_file_idempotent() {
     local target_path="$1"
     local mode="${2:-0644}"
@@ -182,6 +182,9 @@ write_file_idempotent() {
         rm -f "$tmp_file"
         chmod "$mode" "$target_path"
         log_info "配置无变化，跳过写入: ${target_path}"
+        if [[ "${3:-}" == --ok-if-unchanged ]]; then
+            return 0
+        fi
         return 1
     fi
 

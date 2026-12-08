@@ -296,9 +296,81 @@ run_module_security_audit() {
         _audit_warn "Fail2ban 未运行"
     fi
 
+    # 7. DNS 隔离、本机主机名映射与 WARP 内存上限
+    _audit_dns_hostname_warp
+
     echo "  --------------------------------------------------------------------"
     printf '  审计汇总: %bPASS=%d%b | %bWARN=%d%b | %bFAIL=%d%b\n\n' \
         "$C_GREEN" "$pass_cnt" "$C_RESET" "$C_YELLOW" "$warn_cnt" "$C_RESET" "$C_RED" "$fail_cnt" "$C_RESET"
+}
+
+_audit_dns_hostname_warp() {
+    local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
+    if ! command -v jq >/dev/null; then
+        _audit_warn "未安装 jq，无法检查 ${daemon_file} 的 DNS 配置"
+    elif jq -e '.dns | type == "array" and length > 0' "$daemon_file" >/dev/null 2>&1; then
+        _audit_pass "Docker 已在 ${daemon_file} 配置 DNS 服务器"
+    else
+        _audit_warn "${daemon_file} 缺少有效的非空 dns 数组"
+    fi
+
+    local name hosts_file="${HOSTS_FILE:-/etc/hosts}"
+    if name="$(_current_short_hostname)" && _hosts_maps_hostname "$hosts_file" "$name"; then
+        _audit_pass "${hosts_file} 已映射本机短主机名 ${name}"
+    else
+        _audit_warn "${hosts_file} 缺少有效的本机短主机名映射（${name:-未知}）"
+    fi
+
+    local corp_dns running container resolv_path warp_running=false
+    local affected=() unreadable=()
+    corp_dns="$(_tailscale_corp_dns)" || corp_dns=""
+    command -v docker >/dev/null || return 0
+    if ! running="$(docker ps --format '{{.Names}}' 2>/dev/null)"; then
+        _audit_warn "无法列出运行中的 Docker 容器，跳过容器 DNS 与 WARP 检查"
+        return 0
+    fi
+    while IFS= read -r container; do
+        [[ -n "$container" ]] || continue
+        [[ "$container" == warp ]] && warp_running=true
+        if ! resolv_path="$(docker inspect --format '{{.ResolvConfPath}}' "$container" 2>/dev/null)" || [[ ! -f "$resolv_path" || ! -r "$resolv_path" ]]; then
+            unreadable+=("$container")
+        elif grep -Eq '(^|[^0-9.])100\.100\.100\.100([^0-9.]|$)' "$resolv_path" 2>/dev/null; then
+            affected+=("$container")
+        elif (( $? > 1 )); then
+            unreadable+=("$container")
+        fi
+    done <<< "$running"
+
+    if (( ${#unreadable[@]} )); then
+        _audit_warn "无法读取以下容器的 ResolvConfPath: ${unreadable[*]}"
+    fi
+    if (( ${#affected[@]} )); then
+        if [[ "$corp_dns" == false ]]; then
+            _audit_fail "CorpDNS=false，容器 ${affected[*]} 仍引用 100.100.100.100。确认 Docker DNS 配置后执行 sudo docker restart ${affected[*]}"
+        else
+            _audit_warn "CorpDNS=${corp_dns:-unknown}，容器 ${affected[*]} 引用了 100.100.100.100"
+        fi
+    elif (( ${#unreadable[@]} == 0 )); then
+        _audit_pass "运行中的容器均未引用 100.100.100.100（CorpDNS=${corp_dns:-unknown}）"
+    fi
+
+    [[ "$warp_running" == true ]] || return 0
+    local memory
+    memory="$(docker inspect --format '{{.HostConfig.Memory}}' warp 2>/dev/null)" || memory=""
+    if [[ "$memory" =~ ^[0-9]+$ ]] && (( memory > 0 )); then
+        _audit_pass "warp 内存上限为 $((memory / 1024 / 1024)) MiB"
+    elif [[ "$memory" == 0 ]]; then
+        _audit_warn "warp 未设置内存上限"
+    else
+        _audit_warn "无法读取 warp 内存上限"
+    fi
+    if systemctl show-environment >/dev/null 2>&1; then
+        if systemctl is-enabled --quiet vpskit-warp-restart.timer 2>/dev/null; then
+            _audit_pass "vpskit-warp-restart.timer 已启用"
+        else
+            _audit_warn "vpskit-warp-restart.timer 未启用"
+        fi
+    fi
 }
 
 _ssh_installed_jump_user() {
@@ -468,4 +540,48 @@ PY
     else
         _audit_fail "sshd jail 未配置 aggressive 模式"
     fi
+}
+
+# ==============================================================================
+# 实时入站请求与安全事件监控 (vpskit --live)
+# 仅从进入时刻起捕获新事件 (-n 0 / --tail 0)，覆盖 SSH / NPMplus / s-ui /
+# Fail2ban / UFW / CPA / DERP 及可选 Docker 容器，自动脱敏凭据。
+# ==============================================================================
+live_inbound_run() {
+    require_root
+    command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
+    python3 "${VPSKIT_ROOT}/lib/live_inbound.py" "$@"
+}
+
+live_inbound_menu() {
+    require_root
+    command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
+    while true; do
+        echo ""
+        log_step "实时入站请求监控（从进入时刻起捕获新事件 | Ctrl+C 返回）"
+        printf '  %b[1]%b 全部核心入站实时监控     %b(ssh / npm / sui / f2b / fw / cpa / derp)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[2]%b 仅看拦截 / 扫描 / 异常   %b(--deny-only: 444/451/401/403/SSH失败/Reality扫描/Ban/UFW)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[3]%b 全部来源含扩展容器       %b(--sources all: 额外覆盖 filebrowser/subboost/vaultwarden 等)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[4]%b 按指定 IP / 关键字追踪   %b(--ip <IP>: 实时观测单个客户端命中路径)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[5]%b 自定义监听来源           %b(例如 ssh,npm,sui 或 cpa,cpa-keeper)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[0]%b 返回上一级\n' "$C_RED" "$C_RESET"
+        echo ""
+        local v_choice="" custom_src="" target_ip=""
+        prompt_input "请选择实时监控模式" "1" v_choice
+        case "$v_choice" in
+            1) live_inbound_run || true ;;
+            2) live_inbound_run --deny-only || true ;;
+            3) live_inbound_run --sources all || true ;;
+            4)
+                prompt_input "请输入要实时追踪的 IP 或关键字" "" target_ip
+                [[ -n "$target_ip" ]] && live_inbound_run --sources all --ip "$target_ip" || true
+                ;;
+            5)
+                prompt_input "请输入逗号分隔的来源 (支持 ssh,npm,sui,f2b,fw,cpa,derp,all 或任意容器名)" "ssh,npm,sui" custom_src
+                [[ -n "$custom_src" ]] && live_inbound_run --sources "$custom_src" || true
+                ;;
+            0|q|Q) return 0 ;;
+            *) log_warn "无效选项: ${v_choice}" ;;
+        esac
+    done
 }
