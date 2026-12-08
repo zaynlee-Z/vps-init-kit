@@ -384,6 +384,10 @@ srv_npmplus_repair true
         self.assertIn("9) backup_and_migration_menu ;;", text)
         self.assertIn("s|S) new_server_init_menu ;;", text)
         self.assertIn("u|U) toolbox_update_menu ;;", text)
+        # Main menu banner must never expose SSH port
+        main_menu_block = text.split("run_interactive_menu()", 1)[1].split("backup_policy_menu()", 1)[0]
+        self.assertNotIn("CURRENT_SSH_PORT", main_menu_block)
+        self.assertNotIn("SSH 端口", main_menu_block)
         # Verify submenus default to safe 0 instead of 1
         self.assertIn('prompt_input "请选择操作" "0" choice', (ROOT / "modules/06-komari.sh").read_text())
         self.assertIn('prompt_input "请选择操作" "0" v_choice', (ROOT / "modules/99-status.sh").read_text())

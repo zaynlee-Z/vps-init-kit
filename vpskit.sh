@@ -742,9 +742,9 @@ toolbox_update_menu() {
     done
 }
 
-# 主菜单顶部边缘安全速览（轻量纯本地读取，零网络阻塞）
+# 主菜单顶部边缘安全速览（轻量纯本地读取，不暴露任何端口或 IP）
 _main_menu_edge_brief() {
-    local edge_st="未启用" bl_cnt=0
+    local edge_st="未启用" bl_cnt=0 wl_cnt=0
     if [[ -f /srv/ops/edge-runtime/state/rollback.json ]]; then
         edge_st="回滚中"
     elif edge_managed; then
@@ -755,7 +755,10 @@ _main_menu_edge_brief() {
     if [[ -f /srv/ops/source-blacklist.conf ]]; then
         bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
     fi
-    printf '边缘防护: %-8s 黑名单: %s 条' "$edge_st" "$bl_cnt"
+    if [[ -f /srv/ops/source-whitelist.conf ]]; then
+        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    fi
+    printf '边缘防护: %-8s 黑名单: %-6s 白名单: %s 条' "$edge_st" "${bl_cnt} 条" "$wl_cnt"
 }
 
 # 交互式 TUI 主菜单
@@ -765,7 +768,6 @@ run_interactive_menu() {
     detect_virt
 
     while true; do
-        detect_ssh_state
         local edge_brief
         edge_brief="$(_main_menu_edge_brief)"
         echo ""
@@ -773,7 +775,7 @@ run_interactive_menu() {
         printf '%b║     vps-init-kit v%-6s | Debian 13 (Trixie) 运维与安全工具箱   ║%b\n' "$C_CYAN" "$VPSKIT_VERSION" "$C_RESET"
         printf '%b╠══════════════════════════════════════════════════════════════════╣%b\n' "$C_CYAN" "$C_RESET"
         printf '║  系统: %-18s 架构: %-8s 虚拟化: %-15s ║\n' "${OS_ID}-${OS_VERSION_ID}" "$CPU_ARCH" "$VIRT_TYPE"
-        printf '║  SSH 端口: %-14s %s\n' "$CURRENT_SSH_PORT" "$edge_brief"
+        printf '║  %s\n' "$edge_brief"
         printf '%b╚══════════════════════════════════════════════════════════════════╝%b\n' "$C_CYAN" "$C_RESET"
         echo ""
         printf '  %b安全防护%b\n' "$C_BOLD" "$C_RESET"
