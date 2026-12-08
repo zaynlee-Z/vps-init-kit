@@ -76,6 +76,12 @@ def main(argv):
         sug_p.add_argument("--hours", type=int, default=24)
         sug_p.add_argument("--min-ips", type=int, default=5)
         sug_p.add_argument("--json", action="store_true")
+        auto_p = sub.add_parser("auto")
+        auto_p.add_argument("--hours", type=int, default=24)
+        auto_p.add_argument("--min-ips", type=int, default=5)
+        auto_p.add_argument("--days", type=int, default=30)
+        auto_p.add_argument("--max-add", type=int, default=20)
+        auto_p.add_argument("--dry-run", action="store_true")
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -140,6 +146,7 @@ def main(argv):
             for unit in (
                 "vpskit-whitelist-sync.timer",
                 "vpskit-drop-sync.timer",
+                "vpskit-blacklist-auto.timer",
                 "vpskit-edge-nft.service",
             ):
                 try:
@@ -208,6 +215,14 @@ def main(argv):
         elif action == "bl":
             if args.op == "suggest":
                 edge.bl_suggest(hours=args.hours, min_ips=args.min_ips, as_json=args.json)
+            elif args.op == "auto":
+                edge.bl_auto(
+                    hours=args.hours,
+                    min_ips=args.min_ips,
+                    days=args.days,
+                    max_add=args.max_add,
+                    dry_run=args.dry_run,
+                )
             else:
                 edge.bl(
                     args.op,

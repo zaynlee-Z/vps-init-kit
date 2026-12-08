@@ -130,7 +130,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --site list | add HOST [--role api|sub|status] | del HOST
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|del> ...                     管理手工白名单并自动校验同步生效
-  --bl <list|add|del|sync|suggest> ...        管理手工 IP/CIDR 黑名单与高危 /24 扫段建议（内核 prerouting 静默丢弃）
+  --bl <list|add|del|sync|suggest|auto> ...   管理手工黑名单、高危 /24 建议与每天定时自动拉黑（内核 prerouting 静默丢弃）
   --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
                                               独立运行态审计、按集合查封禁与解封

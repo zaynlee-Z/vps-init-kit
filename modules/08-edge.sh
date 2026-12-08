@@ -710,12 +710,20 @@ _edge_menu_bl() {
     while true; do
         echo ""
         log_step "手工 IP / CIDR 黑名单管理（内核 prerouting 全端口静默丢弃）"
+        local timer_state="${C_YELLOW}未启用${C_RESET}"
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
+            timer_state="${C_GREEN}已启用（每天 04:15 自动执行 --bl auto，封 30 天并自动清过期）${C_RESET}"
+        fi
+        printf '  每天定时自动拉黑 : %b\n' "$timer_state"
+        echo ""
         _edge_run_ui --bl list || true
         echo ""
         echo "  [1] 添加 IP 或网段到黑名单 (支持单 IP 或 /24 等 CIDR)"
         echo "  [2] 从黑名单移除 IP 或网段"
         echo "  [3] 立即同步黑名单至内核 nftables (--bl sync)"
-        echo "  [4] 扫描高危 /24 网段建议并一键确认拉黑 (--bl suggest，自动排除正常访问段)"
+        echo "  [4] 扫描高危 /24 网段建议并手动勾选拉黑 (--bl suggest，自动排除正常访问段)"
+        echo "  [5] 立即执行一次自动拉黑 (--bl auto，高危 /24 封 30 天并清理过期自动项)"
+        echo "  [6] 开启 / 关闭每天定时自动拉黑任务 (vpskit-blacklist-auto.timer)"
         echo "  [0] 返回上一级"
         echo ""
         prompt_input "请选择黑名单操作" "0" op
@@ -790,6 +798,23 @@ _edge_menu_bl() {
                 for cidr_item in "${selected_cidrs[@]}"; do
                     _edge_run_ui --bl add "$cidr_item" --note "高危/24扫段" || true
                 done
+                ;;
+            5|auto)
+                _edge_run_ui --bl auto --hours 24 --min-ips 5 --days 30 && log_ok "自动拉黑执行完成。"
+                ;;
+            6|timer)
+                if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
+                    if prompt_confirm "当前每天定时自动拉黑已启用，是否关闭？" "n"; then
+                        systemctl disable --now vpskit-blacklist-auto.timer 2>/dev/null || true
+                        log_ok "已关闭 vpskit-blacklist-auto.timer。"
+                    fi
+                else
+                    install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/
+                    install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/
+                    systemctl daemon-reload
+                    systemctl enable --now vpskit-blacklist-auto.timer
+                    log_ok "已开启每天 04:15 定时自动拉黑（vpskit-blacklist-auto.timer）。"
+                fi
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${op}" ;;

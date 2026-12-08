@@ -1457,6 +1457,39 @@ main "$@"
         self.assertEqual(ranked[0]["distinct_ips"], 5)
         self.assertEqual(ranked[0]["hits"], 6)
 
+        # 5) bl_auto: adds high-risk /24 with expiry, prunes expired auto- entries, preserves manual entries
+        e = self.edge
+        (e.ops / "source-blacklist.conf").write_text(
+            "198.51.100.7 expires=2020-01-01T00:00:00Z # auto-24h(5ips,10hits)\n"
+            "203.0.113.9 expires=2020-01-01T00:00:00Z # manual keep\n"
+        )
+        (e.state / "enabled").touch()
+        nft_calls = []
+
+        def fake_nft_run(*args, **kw):
+            if args[:4] == ("nft", "-j", "-t", "list"):
+                return json.dumps({"nftables": [{"set": {"name": "manual_block_v4"}}, {"set": {"name": "manual_block_v6"}}]})
+            return ""
+
+        with (
+            patch.object(e, "bl_suggest", return_value=ranked),
+            patch.object(rt, "run", side_effect=fake_nft_run),
+            patch.object(rt, "nft", side_effect=lambda b, check=False: nft_calls.append((check, b))),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            dry = e.bl_auto(days=30, dry_run=True)
+            self.assertEqual(len(dry), 1)
+            self.assertEqual(nft_calls, [])
+            added = e.bl_auto(days=30, dry_run=False)
+            self.assertEqual(len(added), 1)
+        bl_text = (e.ops / "source-blacklist.conf").read_text()
+        self.assertIn("85.217.149.0/24 expires=", bl_text)
+        self.assertIn("# auto-24h(5ips,6hits)", bl_text)
+        self.assertNotIn("198.51.100.7", bl_text)
+        self.assertIn("203.0.113.9", bl_text)
+        self.assertTrue(any("add element inet vpskit_edge manual_block_v4 { 85.217.149.0/24 }" in b for _, b in nft_calls))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

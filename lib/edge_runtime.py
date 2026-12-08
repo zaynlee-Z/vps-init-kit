@@ -516,6 +516,8 @@ class Edge:
                 "vpskit-whitelist-sync.timer",
                 "vpskit-drop-sync.service",
                 "vpskit-drop-sync.timer",
+                "vpskit-blacklist-auto.service",
+                "vpskit-blacklist-auto.timer",
             ):
                 atomic(unit_dst / name, (TPL / "systemd" / name).read_bytes(), 0o644)
             if self.root == Path("/"):
@@ -1218,7 +1220,7 @@ http {
             blocks = self.sync_blacklist()
             print(f"blacklist synced ({len(blocks)} active entries)")
 
-    def bl_suggest(self, *, hours=24, min_ips=5, as_json=False):
+    def bl_suggest(self, *, hours=24, min_ips=5, as_json=False, quiet=False):
         require(hours > 0 and min_ips > 0, "hours and min_ips must be positive")
         c = read_json(self.ops / "edge.json", {})
         protected = self._protected_for_blacklist(c) if c else [
@@ -1324,6 +1326,8 @@ http {
             existing_blacklist=existing_bl,
             min_ips=min_ips,
         )
+        if quiet:
+            return ranked
         if as_json:
             print(json.dumps(ranked, ensure_ascii=False))
             return ranked
@@ -1336,6 +1340,73 @@ http {
             print(f"  [{idx}] {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | 命中 {row['hits']:4d} 次 | 来源: {src_desc}")
         print("提示：确认无误后可执行 sudo vpskit --bl add <CIDR> --note 高危扫段 永久拉黑，或在边缘菜单 [k] -> [4] 批量勾选。")
         return ranked
+
+    def bl_auto(self, *, hours=24, min_ips=5, days=30, max_add=20, dry_run=False):
+        require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")
+        ranked = self.bl_suggest(hours=hours, min_ips=min_ips, quiet=True)[:max_add]
+        path = self.ops / "source-blacklist.conf"
+        raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
+        now = time.time()
+        kept = []
+        pruned = 0
+        existing_sources = set()
+        for line in raw.splitlines():
+            body, _, comment = line.partition("#")
+            body_s = body.strip()
+            if not body_s:
+                kept.append(line)
+                continue
+            rec = blacklist(body_s)[0]
+            if (
+                rec["expiry"] is not None
+                and rec["expiry"] <= now
+                and comment.strip().startswith("auto-")
+            ):
+                pruned += 1
+                continue
+            existing_sources.add(rec["source"])
+            kept.append(line)
+
+        exp_part = ""
+        if days > 0:
+            exp_str = datetime.fromtimestamp(now + days * 86400, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            exp_part = f" expires={exp_str}"
+
+        added = []
+        for row in ranked:
+            cidr = row["cidr"]
+            if cidr in existing_sources:
+                continue
+            entry = f"{cidr}{exp_part} # auto-{hours}h({row['distinct_ips']}ips,{row['hits']}hits)"
+            blacklist(entry)
+            kept.append(entry)
+            existing_sources.add(cidr)
+            added.append(entry)
+
+        if dry_run:
+            print(f"[dry-run] 拟自动新增 {len(added)} 个高危 /24，清理过期自动条目 {pruned} 条。")
+            for item in added:
+                print("  +", item)
+            return added
+
+        if added or pruned:
+            new_content = "\n".join(kept).rstrip() + "\n"
+            recs = blacklist(new_content)
+            if (self.ops / "edge.json").exists():
+                active_blacklist(recs, now, self._protected_for_blacklist(self.conf()))
+            self._write_ops("source-blacklist.conf", new_content)
+            if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
+                blocks = self.sync_blacklist()
+                print(
+                    f"自动黑名单同步完成：新增 {len(added)} 个 /24，清理过期自动项 {pruned} 条，当前内核生效 {len(blocks)} 条。"
+                )
+            else:
+                print(f"自动黑名单已更新文件：新增 {len(added)} 个 /24，清理过期自动项 {pruned} 条。")
+            for item in added:
+                print("  +", item)
+        else:
+            print(f"近 {hours}h 无需新增自动拉黑网段（无新增高危 /24，无过期自动条目）。")
+        return added
 
     def ticket(self, op, kind, addr, seconds=0, start=None):
         require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")
@@ -1701,6 +1772,14 @@ http {
         if not bl_path.exists():
             self._write_ops("source-blacklist.conf", (TPL / "source-blacklist.conf").read_text())
         self._sync_blacklist_best_effort(c)
+        unit_dst = self.etc / "systemd/system"
+        if unit_dst.is_dir():
+            for uname in ("vpskit-blacklist-auto.service", "vpskit-blacklist-auto.timer"):
+                atomic(unit_dst / uname, (TPL / "systemd" / uname).read_bytes(), 0o644)
+            if self.root == Path("/"):
+                with contextlib.suppress(RuntimeError, OSError):
+                    run("systemctl", "daemon-reload")
+                    run("systemctl", "enable", "--now", "vpskit-blacklist-auto.timer")
         atomic(self.nftdir / "edge.nft", rules)
         shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
         self.publish_sites(c, with_site_defaults(c))
@@ -1747,6 +1826,10 @@ http {
             step(lambda: run("systemctl", "disable", "--now", f"vpskit-{name}-sync.timer"))
             if force:
                 step(lambda: run("systemctl", "stop", f"vpskit-{name}-sync.service"))
+        if (self.etc / "systemd/system/vpskit-blacklist-auto.timer").exists():
+            step(lambda: run("systemctl", "disable", "--now", "vpskit-blacklist-auto.timer"))
+            if force:
+                step(lambda: run("systemctl", "stop", "vpskit-blacklist-auto.service"))
         # CLI syncs share publish.lock and check rollback.json after acquiring it.
         if not path.exists():
             rows = step(self.bans)
