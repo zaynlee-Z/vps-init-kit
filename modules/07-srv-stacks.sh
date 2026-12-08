@@ -1309,14 +1309,25 @@ srv_npmplus_repair() {
         docker restart npmplus >/dev/null
     fi
 
-    log_info "等待 nginx 与 /run/npmplus.sock 后端就绪（最多 30 秒）..."
+    local max_attempts=23 wait_secs=45
+    if [[ "$rebuild" == "true" ]]; then
+        max_attempts=45
+        wait_secs=90
+        log_info "等待 nginx 与 /run/npmplus.sock 后端就绪（重建容器需重新安装 certbot DNS 插件并初始化，最多等待 ${wait_secs} 秒）..."
+    else
+        log_info "等待 nginx 与 /run/npmplus.sock 后端就绪（最多等待 ${wait_secs} 秒）..."
+    fi
     local ready="false"
     local attempt
-    for attempt in $(seq 1 15); do
+    for attempt in $(seq 1 "$max_attempts"); do
         if docker exec npmplus sh -c '
             pid="$(cat /usr/local/nginx/logs/nginx.pid 2>/dev/null || true)"
             [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
-            curl -sf --max-time 2 --unix-socket /run/npmplus.sock http://localhost/api >/dev/null 2>&1
+            if command -v healthcheck.sh >/dev/null 2>&1; then
+                healthcheck.sh >/dev/null 2>&1
+            else
+                curl -sfk --max-time 2 https://127.0.0.1:81/api >/dev/null 2>&1
+            fi
         ' >/dev/null 2>&1; then
             ready="true"
             break
@@ -1344,7 +1355,7 @@ srv_npmplus_repair() {
         return 0
     fi
 
-    log_warn "NPMplus 在 30 秒内尚未完全就绪，以下为现场诊断信息："
+    log_warn "NPMplus 在 ${wait_secs} 秒内尚未完全就绪，以下为现场诊断信息："
     echo "--- 容器内进程 (ps aux) ---"
     docker exec npmplus ps aux 2>/dev/null || true
     echo "--- Socket 文件 (/run & /tmp) ---"
