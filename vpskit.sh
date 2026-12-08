@@ -137,6 +137,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --edge-upgrade                              在线运行态无损升级 nftables 封禁集与 Fail2ban 规则 (如接入 Reality 防扫描)
   --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
+  --anomalies [--hours 24] [--top 20]         查看近 24 小时全链路异常访问全景统计（SSH/NPM/TLS/UFW/Reality/高危 /24）
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --backup-srv [output.tar.gz]              脱敏打包 /srv/{stacks,data,ops} 供跨机迁移（强制 0600，支持 --encrypt / --exclude-cpa-archive）
@@ -708,12 +709,18 @@ main() {
             edge_cli --edge-diagnose "$@"
             return
             ;;
+        --anomalies)
+            trap - ERR
+            shift
+            edge_cli --edge-anomalies "$@"
+            return
+            ;;
         --edge-init-from-srv)
             shift
             edge_init_from_srv_wizard "$@"
             return
             ;;
-        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
+        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
             trap - ERR
             edge_cli "$@"
             return

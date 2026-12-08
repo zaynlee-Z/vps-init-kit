@@ -564,6 +564,7 @@ live_inbound_menu() {
         printf '  %b[3]%b 全部来源含扩展容器       %b(--sources all: 额外覆盖 filebrowser/subboost/vaultwarden 等)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[4]%b 按指定 IP / 关键字追踪   %b(--ip <IP>: 实时观测单个客户端命中路径)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[5]%b 自定义监听来源           %b(例如 ssh,npm,sui 或 cpa,cpa-keeper)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[6]%b 查看近 24 小时异常访问统计 %b(--anomalies: 历史 444/TLS/UFW/SSH/Reality 全景汇总)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 返回上一级\n' "$C_RED" "$C_RESET"
         echo ""
         local v_choice="" custom_src="" target_ip=""
@@ -579,6 +580,9 @@ live_inbound_menu() {
             5)
                 prompt_input "请输入逗号分隔的来源 (支持 ssh,npm,sui,f2b,fw,cpa,derp,all 或任意容器名)" "ssh,npm,sui" custom_src
                 [[ -n "$custom_src" ]] && live_inbound_run --sources "$custom_src" || true
+                ;;
+            6)
+                edge_cli --edge-anomalies --hours 24 || true
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${v_choice}" ;;

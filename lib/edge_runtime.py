@@ -1341,6 +1341,196 @@ http {
         print("提示：确认无误后可执行 sudo vpskit --bl add <CIDR> --note 高危扫段 永久拉黑，或在边缘菜单 [k] -> [4] 批量勾选。")
         return ranked
 
+    def anomalies(self, *, hours=24, top=20):
+        require(hours > 0 and top > 0, "hours and top must be positive")
+        c = read_json(self.ops / "edge.json", {})
+        protected = self._protected_for_blacklist(c) if c else [
+            ip.ip_network("127.0.0.0/8"),
+            ip.ip_network("100.64.0.0/10"),
+            ip.ip_network("172.16.0.0/12"),
+        ]
+        safe_ips = set()
+        ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+        if ssh:
+            safe_ips.add(ssh[0].removeprefix("::ffff:"))
+        wl_path = self.ops / "source-whitelist.conf"
+        if wl_path.exists():
+            with contextlib.suppress(ValueError, OSError):
+                gateway = c.get("bridge_gateway", "172.22.0.1") if c else "172.22.0.1"
+                geo_nets, exempt_nets, _ = memberships(
+                    whitelist(wl_path.read_text()), read_json(self.state / "ddns.json", {}), time.time(), gateway
+                )
+                safe_ips.update(geo_nets)
+                safe_ips.update(exempt_nets)
+        existing_bl = []
+        bl_path = self.ops / "source-blacklist.conf"
+        if bl_path.exists():
+            with contextlib.suppress(ValueError, OSError):
+                now = time.time()
+                existing_bl = [
+                    r["source"]
+                    for r in blacklist(bl_path.read_text())
+                    if r["expiry"] is None or r["expiry"] > now
+                ]
+        existing_bl_nets = []
+        for item in existing_bl:
+            with contextlib.suppress(ValueError):
+                existing_bl_nets.append(ip.ip_network(item, strict=False))
+
+        banned_kinds = {}
+        with contextlib.suppress(RuntimeError, OSError, ValueError):
+            for r in self.bans():
+                banned_kinds.setdefault(r["ip"], set()).add(r["kind"])
+
+        since = f"{hours} hours ago"
+        cutoff = time.time() - hours * 3600
+        # Per-IP breakdown and per-category stats
+        by_cat = {}
+        by_ip = {}
+        subnet_events = []
+
+        def record(addr_str, cat, *, for_subnet=False):
+            try:
+                norm = str(ip.ip_address(addr_str))
+            except ValueError:
+                return
+            c_ent = by_cat.setdefault(cat, {"hits": 0, "ips": set()})
+            c_ent["hits"] += 1
+            c_ent["ips"].add(norm)
+            p_ent = by_ip.setdefault(norm, {})
+            p_ent[cat] = p_ent.get(cat, 0) + 1
+            if for_subnet:
+                subnet_events.append((norm, cat))
+
+        # 1) NPMplus access logs (444 / 401-403 / 451 + 2xx/3xx safe_ips)
+        for name in ("access", "fallback_access"):
+            lp = self.root / f"srv/logs/npmplus/{name}.log"
+            if not lp.is_file():
+                continue
+            with contextlib.suppress(OSError):
+                for line in lp.read_text(errors="replace").splitlines()[-50000:]:
+                    m = re.match(
+                        r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)\]\s+peer=(\S+)\s+site=\S+\s+method=\S+\s+reason=(\S+)\s+status=(\d{3})$",
+                        line,
+                    )
+                    if not m:
+                        continue
+                    with contextlib.suppress(ValueError):
+                        if datetime.fromisoformat(m.group(1)).timestamp() < cutoff:
+                            continue
+                    peer, reason, status = m.group(2), m.group(3), int(m.group(4))
+                    if 200 <= status < 400:
+                        safe_ips.add(peer)
+                    elif status == 444 and reason == "guard":
+                        record(peer, "npm444", for_subnet=True)
+                    elif status in (401, 403) and reason == "auth":
+                        record(peer, "npm_auth")
+                    elif status == 451:
+                        record(peer, "npm451")
+
+        # 2) NPMplus error.log 443 TLS reject
+        err_log = self.root / "srv/logs/npmplus/error.log"
+        if err_log.is_file():
+            with contextlib.suppress(OSError):
+                for line in err_log.read_text(errors="replace").splitlines()[-50000:]:
+                    if "handshake rejected while SSL handshaking" not in line and "WRONG_VERSION_NUMBER" not in line:
+                        continue
+                    m_ts = re.match(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)", line)
+                    if m_ts:
+                        with contextlib.suppress(ValueError):
+                            if datetime.strptime(m_ts.group(1), "%Y/%m/%d %H:%M:%S").timestamp() < cutoff:
+                                continue
+                    m_ip = re.search(r"client:\s*([0-9a-fA-F:.]+),\s*server:\s*\S+:443\b", line)
+                    if m_ip:
+                        record(m_ip.group(1), "tls", for_subnet=True)
+
+        # 3) Kernel [UFW BLOCK] (ignoring 80/443/123)
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "-k", "--no-pager", "--since", since, "-o", "cat")
+            for line in out.splitlines():
+                if "[UFW BLOCK]" not in line or re.search(r"\bDPT=(?:80|443|123)\b", line):
+                    continue
+                m = re.search(r"\bSRC=([0-9a-fA-F:.]+)\b", line)
+                if m:
+                    record(m.group(1), "fw", for_subnet=True)
+
+        # 4) SSH failed/probing & accepted safe_ips
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "-t", "sshd", "-t", "sshd-session")
+            for line in out.splitlines():
+                if "Accepted " in line:
+                    m = re.search(r"\bfrom\s+([0-9a-fA-F:.]+)\b", line)
+                    if m:
+                        safe_ips.add(m.group(1))
+                elif re.search(r"Failed |Invalid user|not allowed|Unable to negotiate|Did not receive identification|banner exchange|maximum authentication", line, re.I):
+                    m = re.search(r"\bfrom\s+([0-9a-fA-F:.]+)\b", line)
+                    if m:
+                        record(m.group(1), "ssh", for_subnet=True)
+
+        # 5) s-ui Reality invalid connection scans
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "CONTAINER_NAME=s-ui")
+            for line in out.splitlines():
+                if "REALITY: processed invalid connection" not in line:
+                    continue
+                m = re.search(r"from\s+\[?([0-9a-fA-F:.]+)\]?:\d+", line)
+                if m:
+                    record(m.group(1), "reality", for_subnet=True)
+
+        cat_labels = {
+            "fw": "UFW 随机端口扫段",
+            "tls": "NPM 443 TLS 拒绝",
+            "npm444": "NPM 444 护栏断连",
+            "npm_auth": "NPM 401/403 鉴权失败",
+            "npm451": "NPM 451 地区限制",
+            "ssh": "SSH 探测与失败登录",
+            "reality": "s-ui Reality 扫描",
+        }
+        print(f"=== 近 {hours} 小时全链路异常访问统计（SSH / NPM / TLS / UFW / Reality）===")
+        if not by_cat:
+            print(f"  [正常] 近 {hours} 小时内未发现异常探测或拦截记录。")
+            return {"categories": {}, "top_ips": [], "subnets": []}
+
+        print("  [分类汇总]")
+        for key in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
+            if key in by_cat:
+                info = by_cat[key]
+                print(f"    - {cat_labels[key]:<20}: {info['hits']:6d} 次 | {len(info['ips']):4d} 个独立 IP")
+
+        ranked_ips = sorted(
+            by_ip.items(),
+            key=lambda kv: (-sum(kv[1].values()), kv[0]),
+        )[:top]
+        print(f"\n  [高频异常来源 IP TOP {len(ranked_ips)}]")
+        for idx, (addr, cats) in enumerate(ranked_ips, 1):
+            total = sum(cats.values())
+            detail = ", ".join(f"{k}:{v}" for k, v in sorted(cats.items(), key=lambda x: (-x[1], x[0])))
+            tags = []
+            if addr in banned_kinds:
+                tags.append("已封:" + "/".join(sorted(banned_kinds[addr])))
+            addr_obj = ip.ip_address(addr)
+            if any(addr_obj.version == n.version and addr_obj in n for n in existing_bl_nets):
+                tags.append("黑名单")
+            if addr in safe_ips:
+                tags.append("含正常访问(保护)")
+            state = f"[{' | '.join(tags)}]" if tags else "[未封禁]"
+            print(f"    {idx:2d}. {addr:<18} | {total:5d} 次 | {state:<22} | {detail}")
+
+        subnets = suggest_blacklist_subnets(
+            subnet_events,
+            safe_ips=safe_ips,
+            protected_nets=protected,
+            existing_blacklist=existing_bl,
+            min_ips=5,
+        )
+        if subnets:
+            print(f"\n  [高危 /24 扫描段候选（已自动排除含正常访问/白名单段，共 {len(subnets)} 段）]")
+            for row in subnets[:10]:
+                src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
+                print(f"    - {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
+            print("    -> 一键执行自动拉黑: sudo vpskit --bl auto  |  手动挑选拉黑: 边缘菜单 [e] -> [k] -> [4]")
+        return {"categories": {k: v["hits"] for k, v in by_cat.items()}, "top_ips": [x[0] for x in ranked_ips], "subnets": subnets}
+
     def bl_auto(self, *, hours=24, min_ips=5, days=30, max_add=20, dry_run=False):
         require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")
         ranked = self.bl_suggest(hours=hours, min_ips=min_ips, quiet=True)[:max_add]

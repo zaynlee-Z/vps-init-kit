@@ -39,6 +39,9 @@ def main(argv):
         parser.add_argument("address", nargs="?", default="self")
     elif action == "edge-diagnose":
         parser.add_argument("address", nargs="?")
+    elif action == "edge-anomalies":
+        parser.add_argument("--hours", type=int, default=24)
+        parser.add_argument("--top", type=int, default=20)
     elif action == "site":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -200,6 +203,8 @@ def main(argv):
             edge.audit()
         elif action == "edge-diagnose":
             edge.diagnose(args.address)
+        elif action == "edge-anomalies":
+            edge.anomalies(hours=args.hours, top=args.top)
         elif action == "site":
             edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None))
         elif action == "wl":

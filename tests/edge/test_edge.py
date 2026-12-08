@@ -1490,6 +1490,46 @@ main "$@"
         self.assertIn("203.0.113.9", bl_text)
         self.assertTrue(any("add element inet vpskit_edge manual_block_v4 { 85.217.149.0/24 }" in b for _, b in nft_calls))
 
+        # 6) 24h full-chain anomaly summary (anomalies) + --anomalies help wiring
+        logs_dir = e.root / "srv/logs/npmplus"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        now_err = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+        (logs_dir / "access.log").write_text(
+            f"[{now_iso}] peer=203.0.113.50 site=api method=POST reason=none status=200\n"
+            f"[{now_iso}] peer=45.141.233.18 site=fallback method=GET reason=guard status=444\n"
+            f"[{now_iso}] peer=198.51.100.77 site=sub method=GET reason=none status=451\n"
+        )
+        (logs_dir / "error.log").write_text(
+            f"{now_err} [info] 866#866: *1 handshake rejected while SSL handshaking, client: 3.76.72.143, server: 0.0.0.0:443\n"
+        )
+
+        def fake_anom_run(*args, **kw):
+            if args[:2] == ("journalctl", "-k"):
+                return "[UFW BLOCK] IN=ens7 OUT= SRC=45.141.233.18 DST=1.1.1.1 PROTO=TCP SPT=12345 DPT=30585\n"
+            if "sshd" in args:
+                return "Invalid user root from 45.141.233.18 port 40000\n"
+            if "CONTAINER_NAME=s-ui" in args:
+                return "ERROR - inbound/vless[r] process connection from 3.76.72.143:51111: TLS handshake: REALITY: processed invalid connection\n"
+            return ""
+
+        with (
+            patch.object(rt, "run", side_effect=fake_anom_run),
+            patch.object(e, "bans", return_value=[{"kind": "portscan", "ip": "45.141.233.18", "expiry": -1}]),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            summary = e.anomalies(hours=24, top=10)
+        self.assertEqual(summary["categories"]["npm444"], 1)
+        self.assertEqual(summary["categories"]["tls"], 1)
+        self.assertEqual(summary["categories"]["fw"], 1)
+        self.assertEqual(summary["categories"]["ssh"], 1)
+        self.assertEqual(summary["categories"]["reality"], 1)
+        self.assertEqual(summary["top_ips"][0], "45.141.233.18")
+        self.assertIn("已封:portscan", out.getvalue())
+        help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
+        self.assertIn("--anomalies", help_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

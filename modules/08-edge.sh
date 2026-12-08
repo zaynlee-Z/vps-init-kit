@@ -199,6 +199,11 @@ _edge_print_dashboard() {
     printf '  %-16s : %b\n' "边缘引擎状态" "$phase_str"
     printf '  %-16s : %s\n' "当前地区策略" "$geo_line"
     printf '  %-16s : %s 条 %b(手工白名单优先级高于地区封禁)%b\n' "手工来源白名单" "$wl_cnt" "$C_DIM" "$C_RESET"
+    local auto_bl_desc="未启用定时"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
+        auto_bl_desc="每天 04:15 自动拉黑已启用"
+    fi
+    printf '  %-16s : %s 条 %b(%s | 24h慢扫/端口扫/惯犯自动永封已接入)%b\n' "手工来源黑名单" "$bl_cnt" "$C_DIM" "$auto_bl_desc" "$C_RESET"
     echo "  ----------------------------------------------------------------------"
 }
 
@@ -378,7 +383,7 @@ _edge_menu_bans() {
                 [[ -n "$ip_in" ]] && _edge_run_ui --edge-unban "$ip_in" && log_ok "解封指令执行完毕: ${ip_in}"
                 ;;
             3)
-                if prompt_confirm "确定清空 guard / scan / ssh 全部动态封禁记录吗？" "n"; then
+                if prompt_confirm "确定清空 guard / scan / proxy / portscan / recidive / ssh 全部动态封禁记录吗？" "n"; then
                     _edge_run_ui --edge-unban all && log_ok "已清空全部边缘动态封禁集合！"
                 fi
                 ;;
@@ -404,11 +409,12 @@ edge_menu_troubleshoot() {
         caller_ip="$(firewall_detect_caller_ip)"
     fi
     echo "  [1] 一键扫描近期异常日志 + 诊断我当前 SSH IP (${caller_ip:-未检测到SSH来源})"
-    echo "  [2] 输入指定 IP 进行五层拦截深度诊断 (Fail2ban + DROP + 白名单 + GeoIP 451 + 日志)"
+    echo "  [2] 输入指定 IP 进行五层拦截深度诊断 (Fail2ban + 黑名单 + DROP + 白名单 + GeoIP 451 + 日志)"
+    echo "  [3] 近 24 小时全链路异常访问全景统计 (--anomalies: 444/TLS/401/451/UFW/SSH/Reality + 高危 /24)"
     echo "  [0] 返回上一级"
     echo ""
-    local t_choice="" target_ip=""
-    prompt_input "请选择排障方式" "1" t_choice
+    local t_choice="" target_ip="" hours_in=""
+    prompt_input "请选择排障方式" "3" t_choice
     case "$t_choice" in
         1)
             _edge_run_ui --edge-diagnose || true
@@ -416,6 +422,10 @@ edge_menu_troubleshoot() {
         2)
             prompt_input "请输入要诊断的 IPv4 或 IPv6 地址" "${caller_ip}" target_ip
             [[ -n "$target_ip" ]] && { _edge_run_ui --edge-diagnose "$target_ip" || true; }
+            ;;
+        3)
+            prompt_input "统计近多少小时异常访问" "24" hours_in
+            _edge_run_ui --edge-anomalies --hours "${hours_in:-24}" || true
             ;;
         *)
             return 0
