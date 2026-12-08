@@ -296,21 +296,25 @@ firewall_deny_docker_port() {
 firewall_manage_docker_ports_menu() {
     require_root
     if ! command -v ufw >/dev/null; then
-        log_warn "未安装 UFW，可从主菜单 [6] 配置防火墙。"
+        log_warn "未安装 UFW，可从主菜单 [s] 新机初始化 -> [6] 配置防火墙。"
         return 0
     fi
     local sub_choice spec
     while true; do
-        log_step "端口放行与撤销"
+        ui_screen_header "主菜单 > 域名与端口 > 端口放行与撤销" \
+            "Docker 转发规则按容器内目标端口生效（如 8080->80/tcp 应填 80/tcp）。" \
+            "vpskit --allow-docker-port <port/proto>  |  --deny-docker-port <port/proto>"
         ufw status numbered || { log_warn "无法读取 UFW 状态。"; return 0; }
         if command -v docker >/dev/null; then
+            echo ""
             docker ps --format 'table {{.Names}}\t{{.Ports}}' || log_warn "无法读取运行中容器的端口映射。"
         fi
-        echo "  Docker 转发规则按容器内目标端口生效。例如 8080->80/tcp 应填 80/tcp，同一目标端口的其他容器也受此规则影响。"
-        echo "  [1] 放行宿主机端口    [2] 放行 Docker 目标端口"
+        echo ""
+        echo "  [1] 放行宿主机端口    [2] 放行 Docker 端口"
         echo "  [3] 撤销 Docker 放行   [4] 撤销宿主机放行"
-        echo "  [0] 返回上一级"
-        prompt_input "请选择端口操作" "0" sub_choice
+        echo "  [0] 返回上级"
+        echo ""
+        prompt_input "请选择操作" "0" sub_choice
         case "$sub_choice" in
             1|4)
                 prompt_input "宿主机端口及协议（如 443/tcp，留空取消）" "" spec
@@ -365,7 +369,10 @@ firewall_show_bans() {
         return 0
     fi
     require_root
-    log_step "Fail2ban & UFW 封禁雷达（被封 IP / 触发站点 / 原因溯源）"
+    _EDGE_LAST_BANNED_IPS=()
+    ui_screen_header "主菜单 > 封禁管理" \
+        "展示 Fail2ban 当前封禁列表与拦截记录。" \
+        "vpskit --bans  |  vpskit --unban [self|<IP>|all]"
 
     local caller_ip
     caller_ip="$(firewall_detect_caller_ip)"
@@ -411,12 +418,13 @@ firewall_show_bans() {
             [[ -z "$ip" ]] && continue
             idx=$((idx + 1))
             total_banned=$((total_banned + 1))
+            _EDGE_LAST_BANNED_IPS+=("$ip")
             local self_tag=""
             if [[ -n "$caller_ip" && "$ip" == "$caller_ip" ]]; then
                 self_tag=" ${C_RED}${C_BOLD}<-- ⚠️ 这是你当前的本机 IP！${C_RESET}"
                 caller_banned="true"
             fi
-            printf '  %b[%d] %s%b%b\n' "$C_YELLOW" "$idx" "$ip" "$C_RESET" "$self_tag"
+            printf '  %b[%d] %s%b%b\n' "$C_YELLOW" "$total_banned" "$ip" "$C_RESET" "$self_tag"
 
             if [[ "$j" == "npmplus-scan" ]]; then
                 echo "      └─ 旧 Web jail 命中"
@@ -508,21 +516,22 @@ firewall_unban_ip() {
     fi
 }
 
-# 交互式封禁雷达与解封子菜单
+# 交互式封禁管理子菜单（统一入口，支持按编号解封与升级为永久黑名单）
 firewall_bans_interactive_menu() {
     require_root
     while true; do
         firewall_show_bans
         local caller_ip
         caller_ip="$(firewall_detect_caller_ip)"
-        printf '  [1] 一键解封我自己的当前 IP (%s)\n' "${caller_ip:-未检测到SSH来源}"
-        printf '  [2] 输入指定 IP 进行解封\n'
-        printf '  [3] 清空解封所有被封 IP (all)\n'
-        printf '  [4] 刷新封禁列表\n'
-        printf '  [5] 排查 451 地区限制 / 444 断连 / DROP 超时原因 (--diagnose)\n'
-        printf '  [0] 返回主菜单\n'
+        printf '  [1] 解封当前 SSH IP (%s)\n' "${caller_ip:-未检测到}"
+        echo "  [2] 解封指定 IP（支持编号或 IP）"
+        echo "  [3] 升级为永久黑名单（支持编号多选）"
+        echo "  [4] 清空全部动态封禁 (需输入 YES)"
+        echo "  [5] 刷新列表"
+        echo "  [0] 返回上级"
+        echo ""
 
-        local b_choice="" target_ip=""
+        local b_choice="" target_ip="" pick=""
         prompt_input "请选择操作" "0" b_choice
         case "$b_choice" in
             1)
@@ -533,22 +542,45 @@ firewall_bans_interactive_menu() {
                 fi
                 ;;
             2)
-                prompt_input "请输入要解封的 IPv4 或 IPv6 地址" "" target_ip
-                [[ -n "$target_ip" ]] && firewall_unban_ip "$target_ip"
+                prompt_input "输入上方编号或 IPv4/IPv6 地址（回车取消）" "" target_ip
+                [[ -n "$target_ip" ]] || continue
+                if [[ "$target_ip" =~ ^[0-9]+$ ]] && (( target_ip >= 1 && target_ip <= ${#_EDGE_LAST_BANNED_IPS[@]} )); then
+                    target_ip="${_EDGE_LAST_BANNED_IPS[$((target_ip - 1))]}"
+                fi
+                firewall_unban_ip "$target_ip"
                 ;;
             3)
-                if prompt_confirm "确定要清空当前所有被封禁的恶意 IP 吗？" "n"; then
-                    firewall_unban_ip "all"
+                if ! edge_managed; then
+                    log_warn "当前主机未启用 08-edge 边缘黑名单集合，无法升级永久黑名单。"
+                    continue
                 fi
+                prompt_input "输入上方封禁编号（空格多选如 1 2）或 IP（回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                local tok resolved_ip
+                for tok in $pick; do
+                    if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#_EDGE_LAST_BANNED_IPS[@]} )); then
+                        resolved_ip="${_EDGE_LAST_BANNED_IPS[$((tok - 1))]}"
+                    else
+                        resolved_ip="$tok"
+                    fi
+                    _edge_run_ui --bl add "$resolved_ip" --note "promoted-from-ban" && log_ok "已将 ${resolved_ip} 升级为永久黑名单。"
+                done
                 ;;
             4)
-                continue
+                if prompt_confirm_yes "确认清空全部动态封禁记录"; then
+                    firewall_unban_ip "all"
+                else
+                    log_info "已取消清空动态封禁。"
+                fi
                 ;;
             5)
-                edge_menu_troubleshoot
+                continue
+                ;;
+            0|q|Q)
+                return 0
                 ;;
             *)
-                return 0
+                log_warn "无效选项: ${b_choice}"
                 ;;
         esac
     done

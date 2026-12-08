@@ -567,16 +567,29 @@ ssh_rename_jump_user() (
 
 ssh_manage_users_menu() {
     [[ "${NON_INTERACTIVE:-false}" != true ]] || die "SSH 用户管理菜单需要交互模式。"
-    local choice name
+    local choice name cur_user
     while true; do
-        printf '\n  [1] 重命名 SSH 专用用户\n  [2] 设置/修改/锁定 SSH 专用用户密码\n  [3] 修改 root 密码\n  [4] 查看 SSH/su 日志\n  [0] 返回\n'
-        prompt_input "请选择" 0 choice
+        detect_ssh_state
+        cur_user="$(_ssh_current_jump_user 2>/dev/null || echo "未配置")"
+        ui_screen_header "主菜单 > SSH 与账号" \
+            "管理专用 SSH 登录用户、本地提权密码与近期登录审计日志。" \
+            "vpskit --ssh-user-manage  |  --passwd-root  |  --ssh-logs"
+        printf '  当前 SSH 端口: %b%s%b  |  受管用户: %b%s%b\n\n' \
+            "$C_CYAN" "${CURRENT_SSH_PORT:-22}" "$C_RESET" "$C_CYAN" "${cur_user:-未配置}" "$C_RESET"
+        echo "  [1] 重命名 SSH 专用用户"
+        echo "  [2] 修改或锁定 SSH 用户密码"
+        echo "  [3] 修改 root 密码"
+        echo "  [4] 查看 SSH 登录与提权日志"
+        echo "  [0] 返回上级"
+        echo ""
+        choice="" name=""
+        prompt_input "请选择操作" "0" choice
         case "$choice" in
-            1) prompt_input "新的 SSH 用户名" "" name; ssh_rename_jump_user "$name" ;;
+            1) prompt_input "新的 SSH 用户名（回车取消）" "" name; [[ -n "$name" ]] && ssh_rename_jump_user "$name" ;;
             2) ssh_passwd_jump_user ;;
             3) ssh_change_root_password ;;
             4) ssh_show_connection_logs ;;
-            0) return 0 ;;
+            0|q|Q) return 0 ;;
             *) log_warn "无效选项: $choice" ;;
         esac
     done

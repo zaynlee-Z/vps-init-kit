@@ -127,7 +127,7 @@ komari_uninstall_agent() {
     log_step "卸载被控端 Komari Agent"
     require_root
 
-    if ! prompt_confirm "确认停止并彻底卸载本机的 komari-agent 探针服务？" "n"; then
+    if ! prompt_confirm_yes "确认停止并彻底卸载本机 komari-agent 探针"; then
         log_info "已取消卸载。"
         return 0
     fi
@@ -229,7 +229,9 @@ run_module_komari() {
     fi
 
     while true; do
-        log_step "Komari + Zig Agent 监控探针与主控管理面板"
+        ui_screen_header "主菜单 > 容器与服务 > Komari 探针管理" \
+            "管理轻量 Zig 探针（约 1.2MB 内存）接入、平滑替换与主控端部署。" \
+            "vpskit -m komari"
         local status_line="${C_YELLOW}未安装${C_RESET}"
         if systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
             if systemctl is-active --quiet komari-agent 2>/dev/null; then
@@ -239,15 +241,16 @@ run_module_komari() {
             fi
         fi
         printf '  本机探针状态: %b\n\n' "$status_line"
-        printf '  [1] 安装 / 更新被控端 Komari Zig Agent (luodaoyi/komari-zig-agent)\n'
-        printf '  [2] 将已有原版 Go Agent 平滑替换为 Zig Agent (replace.sh)\n'
-        printf '  [3] 部署主控端 Komari Server 面板 (Docker Compose，仅主控机需要)\n'
-        printf '  [4] 查看本机探针运行状态与最近日志\n'
-        printf '  [5] 卸载本机 Komari Agent 探针\n'
-        printf '  [0] 返回上级菜单\n'
+        echo "  [1] 安装 / 更新 Zig 探针"
+        echo "  [2] Go 探针平滑替换为 Zig"
+        echo "  [3] 部署 Komari 主控面板"
+        echo "  [4] 查看探针状态与日志"
+        echo "  [5] 卸载本机探针 (需输入 YES)"
+        echo "  [0] 返回上级"
+        echo ""
 
         local choice=""
-        prompt_input "请选择操作" "1" choice
+        prompt_input "请选择操作" "0" choice
         case "$choice" in
             1) komari_install_zig_agent ;;
             2) komari_replace_go_with_zig ;;

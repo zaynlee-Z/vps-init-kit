@@ -42,6 +42,7 @@ def main(argv):
     elif action == "edge-anomalies":
         parser.add_argument("--hours", type=int, default=24)
         parser.add_argument("--top", type=int, default=20)
+        parser.add_argument("--json", action="store_true")
     elif action == "site":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -205,7 +206,7 @@ def main(argv):
         elif action == "edge-diagnose":
             edge.diagnose(args.address)
         elif action == "edge-anomalies":
-            edge.anomalies(hours=args.hours, top=args.top)
+            edge.anomalies(hours=args.hours, top=args.top, as_json=args.json)
         elif action == "site":
             edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None))
         elif action == "wl":

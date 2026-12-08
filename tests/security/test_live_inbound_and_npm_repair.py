@@ -373,12 +373,21 @@ srv_npmplus_repair true
         self.assertIn('_confirm_interactive_system_action "一键标准开荒全流程" "true"', text)
         self.assertIn("--self-update", text)
         self.assertIn("clear-auto", text)
-        # Verify V2 menu grouping and order (high-frequency ops first, init moved to [s])
-        self.assertIn("【一、高频攻防与实时监控】", text)
+        # Verify clean V3 menu structure and zero flag clutter on main menu
+        self.assertIn("安全防护", text)
+        self.assertIn("主机与业务", text)
+        self.assertIn("维护与初始化", text)
         self.assertIn("1) firewall_bans_interactive_menu ;;", text)
         self.assertIn("2) edge_menu_troubleshoot ;;", text)
+        self.assertIn("7) ssh_manage_users_menu ;;", text)
+        self.assertIn("8) status_and_audit_menu ;;", text)
+        self.assertIn("9) backup_and_migration_menu ;;", text)
         self.assertIn("s|S) new_server_init_menu ;;", text)
         self.assertIn("u|U) toolbox_update_menu ;;", text)
+        # Verify submenus default to safe 0 instead of 1
+        self.assertIn('prompt_input "请选择操作" "0" choice', (ROOT / "modules/06-komari.sh").read_text())
+        self.assertIn('prompt_input "请选择操作" "0" v_choice', (ROOT / "modules/99-status.sh").read_text())
+        self.assertIn("prompt_confirm_yes", (ROOT / "lib/common.sh").read_text())
         # Verify already-initialized host rejects anything other than exact uppercase YES
         script = text.removesuffix('main "$@"\n')
         res = subprocess.run(

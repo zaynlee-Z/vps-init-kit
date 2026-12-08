@@ -100,19 +100,24 @@ except Exception:
     printf '%b | 地区=%s | 白名单=%s条 | 黑名单=%s条%s' "$nft_state" "$geo_desc" "$wl_cnt" "$bl_cnt" "$drop_desc"
 }
 
-# 可读化展示边缘动态封禁集合（供 --bans 与菜单 [b]/[e] 共用）
+_EDGE_LAST_BANNED_IPS=()
+
+# 可读化展示边缘动态封禁集合（供 --bans 与封禁管理菜单共用）
 edge_show_bans_pretty() {
     require_root
-    log_step "边缘安全封禁雷达 (inet vpskit_edge 动态超时集合)"
+    _EDGE_LAST_BANNED_IPS=()
+    ui_screen_header "主菜单 > 封禁管理" \
+        "展示内核动态封禁集合与剩余时长；HTTP 451 属地区策略而非封禁。" \
+        "vpskit --bans  |  vpskit --unban [self|<IP>|all]"
 
     local caller_ip=""
     if declare -F firewall_detect_caller_ip >/dev/null 2>&1; then
         caller_ip="$(firewall_detect_caller_ip)"
     fi
     if [[ -n "$caller_ip" ]]; then
-        printf '  %b当前你的 SSH 登录来源 IP%b : %b%s%b\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$caller_ip" "$C_RESET"
+        printf '  当前 SSH 来源 IP : %b%s%b\n' "$C_CYAN" "$caller_ip" "$C_RESET"
     else
-        printf '  %b当前你的 SSH 登录来源 IP%b : (本地控制台或非 SSH 会话)\n' "$C_BOLD" "$C_RESET"
+        printf '  当前 SSH 来源 IP : (本地控制台或非 SSH 会话)\n'
     fi
 
     local raw=""
@@ -123,40 +128,40 @@ edge_show_bans_pretty() {
 
     echo ""
     if [[ -z "$raw" ]]; then
-        log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / proxy / portscan / recidive / ssh) 中。"
-        log_info "提示：HTTP 451 属于地区限制（非封禁，不在此列表）；排查 451 / 444 / 连不上请用 [5] 或 vpskit --diagnose"
+        log_ok "当前无活动动态封禁记录。"
         return 0
     fi
 
     local total=0 caller_banned="false"
     local kind ip _ttl_word ttl label self_tag
-    printf '  %-28s %-30s %s\n' "封禁集合 (类型)" "被封禁 IP" "剩余封禁时长"
-    echo "  ----------------------------------------------------------------------"
+    printf '  %-4s %-24s %-22s %s\n' "编号" "来源类型" "被封禁 IP" "剩余时长"
+    echo "  ------------------------------------------------------------------"
     while read -r kind ip _ttl_word ttl; do
         [[ -z "${kind:-}" || -z "${ip:-}" ]] && continue
         total=$((total + 1))
+        _EDGE_LAST_BANNED_IPS+=("$ip")
         case "$kind" in
-            guard)    label="guard    (444/TLS 边界扫描拦截)" ;;
-            scan)     label="scan     (401/403 鉴权探测)" ;;
-            proxy)    label="proxy    (Reality 扫段永久封禁)" ;;
-            portscan) label="portscan (UFW 随机端口扫段封禁)" ;;
-            recidive) label="recidive (惯犯/慢扫永久封禁)" ;;
-            ssh)      label="ssh      (SSH 登录爆破拦截)" ;;
+            guard)    label="guard (444/TLS扫描)" ;;
+            scan)     label="scan (401/403探测)" ;;
+            proxy)    label="proxy (Reality扫描)" ;;
+            portscan) label="portscan (端口扫段)" ;;
+            recidive) label="recidive (惯犯永封)" ;;
+            ssh)      label="ssh (SSH爆破)" ;;
             *)        label="$kind" ;;
         esac
         self_tag=""
         if [[ -n "$caller_ip" && "$ip" == "$caller_ip" ]]; then
-            self_tag=" ${C_RED}${C_BOLD}<-- ⚠️ 你当前的本机 IP！${C_RESET}"
+            self_tag=" ${C_RED}${C_BOLD}<-- 当前本机 IP${C_RESET}"
             caller_banned="true"
         fi
-        printf '  %-28s %b%-30s%b %s%b\n' "$label" "$C_YELLOW" "$ip" "$C_RESET" "$(_edge_format_ttl "$ttl")" "$self_tag"
+        printf '  %-4s %-24s %b%-22s%b %s%b\n' "${total}." "$label" "$C_YELLOW" "$ip" "$C_RESET" "$(_edge_format_ttl "$ttl")" "$self_tag"
     done <<< "$raw"
     echo ""
 
     if [[ "$caller_banned" == "true" ]]; then
-        log_warn "检测到你当前的 IP (${caller_ip}) 处于封禁集合中！可按 [1] 或运行 sudo vpskit --unban self 一键解封。"
+        log_warn "检测到当前 IP (${caller_ip}) 处于封禁列表中，按 [1] 可立即解封。"
     else
-        log_info "共 ${total} 条活动封禁记录（HTTP 451 属地区策略而非封禁，排查异常请运行 vpskit --diagnose）。"
+        log_info "共 ${total} 条活动封禁记录。"
     fi
 }
 
@@ -164,22 +169,22 @@ edge_show_bans_pretty() {
 _edge_print_dashboard() {
     local phase_str="未渲染"
     if [[ -f /srv/ops/edge-runtime/state/rollback.json ]]; then
-        phase_str="${C_YELLOW}受控回滚进行中 (rollback.json)${C_RESET}"
+        phase_str="${C_YELLOW}回滚中${C_RESET}"
     elif edge_managed; then
         local mig_phase="unknown"
         if [[ -f /srv/ops/edge-runtime/state/migration.json ]]; then
             mig_phase="$(python3 -c 'import json; print(json.load(open("/srv/ops/edge-runtime/state/migration.json")).get("phase","unknown"))' 2>/dev/null || echo "unknown")"
         fi
         if command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1; then
-            phase_str="${C_GREEN}运行中 (phase=${mig_phase}, inet vpskit_edge 已加载)${C_RESET}"
+            phase_str="${C_GREEN}运行中 (${mig_phase})${C_RESET}"
         else
-            phase_str="${C_YELLOW}已启用但内核表未加载 (phase=${mig_phase})${C_RESET}"
+            phase_str="${C_YELLOW}已启用但内核表未加载 (${mig_phase})${C_RESET}"
         fi
     elif [[ -d /srv/ops/edge-runtime ]]; then
-        phase_str="${C_YELLOW}已渲染候选配置，尚未启用切流${C_RESET}"
+        phase_str="${C_YELLOW}已渲染待启用${C_RESET}"
     fi
 
-    local geo_line="(尚未初始化 /srv/ops/geo-deny-countries.conf)"
+    local geo_line="(未初始化)"
     if [[ -f /srv/ops/geo-deny-countries.conf ]]; then
         geo_line="$(edge_cli --geo list 2>/dev/null || echo "读取异常")"
     fi
@@ -192,71 +197,70 @@ _edge_print_dashboard() {
         bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
     fi
 
-    echo ""
-    printf '%b┌──────────────────────────────────────────────────────────────────────┐%b\n' "$C_CYAN" "$C_RESET"
-    printf '%b│       08-edge 公网边缘安全控制台 (GeoIP 451 / 白名单 / DROP)         │%b\n' "$C_CYAN" "$C_RESET"
-    printf '%b└──────────────────────────────────────────────────────────────────────┘%b\n' "$C_CYAN" "$C_RESET"
-    printf '  %-16s : %b\n' "边缘引擎状态" "$phase_str"
-    printf '  %-16s : %s\n' "当前地区策略" "$geo_line"
-    printf '  %-16s : %s 条 %b(手工白名单优先级高于地区封禁)%b\n' "手工来源白名单" "$wl_cnt" "$C_DIM" "$C_RESET"
-    local auto_bl_desc="未启用定时"
+    local auto_bl_desc="定时关"
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-        auto_bl_desc="每天 04:15 自动拉黑已启用"
+        auto_bl_desc="每天04:15自动拉黑"
     fi
-    printf '  %-16s : %s 条 %b(%s | 24h慢扫/端口扫/惯犯自动永封已接入)%b\n' "手工来源黑名单" "$bl_cnt" "$C_DIM" "$auto_bl_desc" "$C_RESET"
-    echo "  ----------------------------------------------------------------------"
+
+    ui_screen_header "主菜单 > 访问控制" \
+        "管理公网入口的黑名单、白名单、地区访问策略与边缘防护引擎。"
+    printf '  引擎状态 : %b  |  地区策略: %s\n' "$phase_str" "$geo_line"
+    printf '  黑名单   : %s 条 (%s)  |  白名单: %s 条\n' "$bl_cnt" "$auto_bl_desc" "$wl_cnt"
+    echo "  ------------------------------------------------------------------"
 }
 
-# 子面板 [3]: 地区策略管理（独立，进入即展示当前策略并循环操作）
+# 子面板 [3]: 地区访问策略（独立，进入即展示当前策略并循环操作）
 _edge_menu_geo() {
     local g_choice="" codes_raw=""
     local codes_arr=()
     while true; do
-        echo ""
-        log_step "地区访问策略管理 (GeoIP 451，普通公开站点生效)"
+        ui_screen_header "主菜单 > 访问控制 > 地区访问策略" \
+            "基于 GeoIP 对公开站点生效；未知地区默认拦截，手工白名单始终优先放行。" \
+            "vpskit --geo <list|allow-only|deny|allow|reset>"
         _edge_run_ui --geo list || true
         echo ""
-        log_info "说明：手工白名单优先级始终高于地区黑名单；未知地区始终返回 451。"
-        echo "  [1] 一键设为「仅开放中国大陆 CN + 白名单」 (--geo allow-only CN)"
-        echo "  [2] 自定义「仅开放指定国家/地区」          (如输入: CN HK)"
-        echo "  [3] 拉黑/封禁指定国家/地区                 (如输入: JP SG US)"
-        echo "  [4] 解封/放行指定国家/地区                 (如输入: JP)"
-        echo "  [5] 重置为空黑名单 (开放所有已知国家，仅拦截未知地区)"
-        echo "  [0] 返回上一级"
+        echo "  [1] 仅开放中国大陆 (CN)"
+        echo "  [2] 自定义仅开放国家/地区"
+        echo "  [3] 封禁指定国家/地区"
+        echo "  [4] 放行指定国家/地区"
+        echo "  [5] 重置为空黑名单 (需输入 YES)"
+        echo "  [0] 返回上级"
         echo ""
 
         g_choice=""
         codes_raw=""
         codes_arr=()
-        prompt_input "请选择地区策略操作" "0" g_choice
+        prompt_input "请选择操作" "0" g_choice
         case "$g_choice" in
             1)
-                _edge_run_ui --geo allow-only CN && log_ok "已切换为「仅开放 CN + 手工白名单」模式！"
+                _edge_run_ui --geo allow-only CN && log_ok "已切换为仅开放 CN + 白名单。"
                 ;;
             2)
-                prompt_input "请输入仅允许开放的 2 位大写国家码（多个用空格分隔，如 CN HK）" "CN" codes_raw
+                prompt_input "输入仅允许开放的国家码（空格分隔，如 CN HK）" "CN" codes_raw
                 read -r -a codes_arr <<< "$codes_raw"
                 if [[ "${#codes_arr[@]}" -gt 0 ]]; then
-                    _edge_run_ui --geo allow-only "${codes_arr[@]}" && log_ok "仅开放地区策略已更新生效！"
+                    _edge_run_ui --geo allow-only "${codes_arr[@]}" && log_ok "地区策略已更新生效。"
                 fi
                 ;;
             3)
-                prompt_input "请输入要拉黑封禁的 2 位国家码（多个用空格分隔，如 JP SG）" "" codes_raw
+                prompt_input "输入要封禁的国家码（空格分隔，如 JP SG）" "" codes_raw
                 read -r -a codes_arr <<< "$codes_raw"
                 if [[ "${#codes_arr[@]}" -gt 0 ]]; then
-                    _edge_run_ui --geo deny "${codes_arr[@]}" && log_ok "地区封禁策略已更新生效！"
+                    _edge_run_ui --geo deny "${codes_arr[@]}" && log_ok "地区封禁策略已更新生效。"
                 fi
                 ;;
             4)
-                prompt_input "请输入要解除封禁/追加放行的 2 位国家码（多个用空格分隔，如 JP）" "" codes_raw
+                prompt_input "输入要放行的国家码（空格分隔，如 JP）" "" codes_raw
                 read -r -a codes_arr <<< "$codes_raw"
                 if [[ "${#codes_arr[@]}" -gt 0 ]]; then
-                    _edge_run_ui --geo allow "${codes_arr[@]}" && log_ok "地区放行策略已更新生效！"
+                    _edge_run_ui --geo allow "${codes_arr[@]}" && log_ok "地区放行策略已更新生效。"
                 fi
                 ;;
             5)
-                if prompt_confirm "确认重置地区策略为空黑名单（开放所有已知国家，仅拦截未知地区）吗？" "n"; then
-                    _edge_run_ui --geo reset && log_ok "已重置地区策略为空黑名单！"
+                if prompt_confirm_yes "确认重置为空黑名单（开放全部已知国家，仅拦未知地区）"; then
+                    _edge_run_ui --geo reset && log_ok "已重置地区策略为空黑名单。"
+                else
+                    log_info "已取消重置。"
                 fi
                 ;;
             0|q|Q)
@@ -269,26 +273,27 @@ _edge_menu_geo() {
     done
 }
 
-# 子面板 [5]: 白名单管理（独立，进入即展示列表并支持增删与同步）
+# 子面板 [2]: 白名单管理（独立，进入即展示列表并支持增删与同步）
 _edge_menu_wl() {
     local w_choice=""
     while true; do
-        echo ""
-        log_step "手工来源白名单管理（优先级高于地区 451 封禁，可选豁免 DROP）"
+        ui_screen_header "主菜单 > 访问控制 > 白名单管理" \
+            "手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。" \
+            "vpskit --wl <list|add|del>  |  vpskit --sync-whitelist"
         _edge_run_ui --wl list || true
         echo ""
-        echo "  [1] 添加白名单条目 (IP / CIDR / DDNS)"
-        echo "  [2] 删除白名单条目 (按序号或原始来源)"
-        echo "  [3] 立即同步白名单与地区策略 (--sync-whitelist)"
-        echo "  [0] 返回上一级"
+        echo "  [1] 添加白名单"
+        echo "  [2] 删除白名单"
+        echo "  [3] 立即同步生效"
+        echo "  [0] 返回上级"
         echo ""
         w_choice=""
-        prompt_input "请选择白名单操作" "0" w_choice
+        prompt_input "请选择操作" "0" w_choice
         case "$w_choice" in
             1|add) _edge_menu_wl_add || true ;;
             2|del) _edge_menu_wl_del || true ;;
             3|sync)
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成探针校验与热切换！"
+                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已同步生效。"
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${w_choice}" ;;
@@ -366,33 +371,34 @@ _edge_menu_wl_del() {
     fi
 }
 
-# 子面板 [6]: 边缘升级与情报同步
+# 子面板 [4]: 规则升级与情报同步
 _edge_menu_upgrade_and_sync() {
     local s_choice=""
     while true; do
-        echo ""
-        log_step "边缘规则在线升级与白名单/DROP 情报同步"
-        echo "  [1] 在线无损升级边缘防护规则 (--edge-upgrade：更新 nft 集合与 Fail2ban 规则)"
-        echo "  [2] 立即校验并同步白名单 / DDNS / 地区策略 (--sync-whitelist)"
-        echo "  [3] 立即拉取并更新 Spamhaus DROP/v6 情报集 (--sync-drop)"
-        echo "  [4] 两项情报全部同步 (先更新 DROP 情报，再同步白名单与地区策略)"
-        echo "  [0] 返回上一级"
+        ui_screen_header "主菜单 > 访问控制 > 规则升级与情报同步" \
+            "在线无损升级 Fail2ban/nftables 规则，或手动同步白名单与 Spamhaus DROP 情报。" \
+            "vpskit --edge-upgrade  |  vpskit --sync-whitelist  |  vpskit --sync-drop"
+        echo "  [1] 在线升级边缘规则"
+        echo "  [2] 同步白名单与地区策略"
+        echo "  [3] 更新 Spamhaus DROP 情报"
+        echo "  [4] 一键全部同步"
+        echo "  [0] 返回上级"
         echo ""
         s_choice=""
-        prompt_input "请选择升级或同步动作" "0" s_choice
+        prompt_input "请选择操作" "0" s_choice
         case "$s_choice" in
             1)
-                _edge_run_ui --edge-upgrade && log_ok "边缘防护运行态规则已无损升级完成！"
+                _edge_run_ui --edge-upgrade && log_ok "边缘防护运行态规则已无损升级完成。"
                 ;;
             2)
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成探针校验与热切换！"
+                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
                 ;;
             3)
-                _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已原子更新！"
+                _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已更新。"
                 ;;
             4)
-                _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已原子更新！"
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成探针校验与热切换！"
+                _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已更新。"
+                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
                 ;;
             0|q|Q)
                 return 0
@@ -409,82 +415,168 @@ _edge_menu_sync() {
     _edge_menu_upgrade_and_sync
 }
 
-# 子面板 [6]: 边缘集合查封禁与解封
+# 统一复用封禁管理菜单
 _edge_menu_bans() {
-    while true; do
-        edge_show_bans_pretty || true
-        local caller_ip=""
-        if declare -F firewall_detect_caller_ip >/dev/null 2>&1; then
-            caller_ip="$(firewall_detect_caller_ip)"
-        fi
-        echo "  [1] 一键解封我自己的当前 IP (${caller_ip:-未检测到SSH来源})"
-        echo "  [2] 输入指定 IPv4 / IPv6 进行解封"
-        echo "  [3] 清空全部边缘动态封禁记录 (all)"
-        echo "  [4] 刷新列表"
-        echo "  [5] 排查 451 地区拦截 / 444 断连 / DROP 超时原因 (--diagnose)"
-        echo "  [0] 返回上一级"
-        echo ""
-        local b_choice="" ip_in=""
-        prompt_input "请选择操作" "0" b_choice
-        case "$b_choice" in
-            1)
-                _edge_run_ui --edge-unban self && log_ok "已解封当前 SSH 客户端 IP！"
-                ;;
-            2)
-                prompt_input "请输入要解封的 IPv4 或 IPv6 地址" "" ip_in
-                [[ -n "$ip_in" ]] && _edge_run_ui --edge-unban "$ip_in" && log_ok "解封指令执行完毕: ${ip_in}"
-                ;;
-            3)
-                if prompt_confirm "确定清空 guard / scan / proxy / portscan / recidive / ssh 全部动态封禁记录吗？" "n"; then
-                    _edge_run_ui --edge-unban all && log_ok "已清空全部边缘动态封禁集合！"
-                fi
-                ;;
-            4)
-                continue
-                ;;
-            5)
-                edge_menu_troubleshoot
-                ;;
-            *)
-                return 0
-                ;;
-        esac
-    done
+    firewall_bans_interactive_menu
 }
 
-# 独立可复用的 24h 异常访问统计与五层 IP 诊断面板
+# 主菜单 [2]: 异常处置中心（直出异常排行 + 按编号强制拉黑 + 深度诊断）
 edge_menu_troubleshoot() {
     require_root
     local caller_ip=""
     if declare -F firewall_detect_caller_ip >/dev/null 2>&1; then
         caller_ip="$(firewall_detect_caller_ip)"
     fi
-    local t_choice="" target_ip="" hours_in=""
+    local hours="24"
+    local t_choice="" pick="" days="" target_ip="" hours_in=""
     while true; do
+        ui_screen_header "主菜单 > 异常处置" \
+            "汇总 SSH / NPM / TLS / UFW / Reality 异常来源，支持对未封禁慢扫 IP 按编号强制拉黑。" \
+            "vpskit --anomalies --hours ${hours}  |  vpskit --diagnose <IP>"
+
+        local anom_json=""
+        local -a anom_ips=() anom_prot=() anom_cidrs=()
+        anom_json="$(edge_cli --edge-anomalies --hours "$hours" --json 2>&1 || true)"
+        if [[ "$anom_json" == \{* ]]; then
+            # 原子化渲染本次快照并提取编号索引，确保展示编号与拉黑目标 100% 一致
+            python3 - "$anom_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+hours = data.get("hours", 24)
+cats = data.get("categories") or {}
+ip_rows = data.get("ip_rows") or []
+subnets = data.get("subnets") or []
+cat_labels = {
+    "fw": "UFW 随机端口扫段",
+    "tls": "NPM 443 TLS 拒绝",
+    "npm444": "NPM 444 护栏断连",
+    "npm_auth": "NPM 401/403 鉴权失败",
+    "npm451": "NPM 451 地区限制",
+    "ssh": "SSH 探测与失败登录",
+    "reality": "s-ui Reality 扫描",
+}
+if not cats:
+    print(f"  [正常] 近 {hours} 小时内未发现异常探测或拦截记录。")
+else:
+    print(f"  [分类汇总 - 近 {hours} 小时]")
+    for k in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
+        if k in cats:
+            print(f"    - {cat_labels[k]:<20}: {cats[k]:6d} 次")
+    if ip_rows:
+        print(f"\n  [高频异常 IP 排行 TOP {len(ip_rows)}]")
+        for idx, row in enumerate(ip_rows, 1):
+            detail = ", ".join(f"{k}:{v}" for k, v in row["categories"].items())
+            tags = []
+            if row.get("banned"):
+                tags.append("已封:" + "/".join(row["banned"]))
+            if row.get("blacklisted"):
+                tags.append("黑名单")
+            if row.get("protected"):
+                tags.append("含正常访问(保护)")
+            state = f"[{' | '.join(tags)}]" if tags else "[未封禁]"
+            print(f"    {idx:2d}. {row['ip']:<18} | {row['hits']:5d} 次 | {state:<22} | {detail}")
+    if subnets:
+        print(f"\n  [高危 /24 网段候选（已排除正常访问与 s-ui 客户端，共 {len(subnets)} 段）]")
+        for s_idx, row in enumerate(subnets[:10], 1):
+            src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
+            tag = f"S{s_idx}."
+            print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
+PY
+            local row_ip row_p
+            while IFS=$'\t' read -r row_ip row_p; do
+                [[ -n "$row_ip" ]] || continue
+                anom_ips+=("$row_ip")
+                anom_prot+=("$row_p")
+            done < <(python3 -c 'import json,sys
+for r in json.loads(sys.argv[1]).get("ip_rows", []):
+    print(r["ip"], 1 if r.get("protected") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
+            mapfile -t anom_cidrs < <(python3 -c 'import json,sys
+for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
+    print(r["cidr"])' "$anom_json" 2>/dev/null || true)
+        elif [[ -n "$anom_json" ]]; then
+            printf '%s\n' "$anom_json"
+        fi
+
         echo ""
-        log_step "24h 异常访问统计与五层 IP 拦截诊断 (451 / 444 / 401 / 黑名单 / DROP)"
-        echo "  [1] 近 24 小时全链路异常访问全景统计 (--anomalies: 444/TLS/401/451/UFW/SSH/Reality + 高危 /24)"
-        echo "  [2] 输入指定 IP 进行五层拦截深度诊断 (Fail2ban + 黑名单 + DROP + 白名单 + GeoIP 451 + 日志)"
-        echo "  [3] 诊断我当前 SSH IP (${caller_ip:-未检测到SSH来源}) + 扫描近期异常日志"
-        echo "  [4] 进入实时入站请求监控 (--live)"
-        echo "  [0] 返回上一级"
+        echo "  [1] 强制拉黑异常 IP"
+        echo "  [2] 拉黑高危 /24 网段"
+        echo "  [3] 深度诊断指定 IP"
+        echo "  [4] 诊断当前 SSH IP"
+        printf '  [5] 切换统计窗口 (当前 %sh)\n' "$hours"
+        echo "  [6] 刷新统计"
+        echo "  [0] 返回上级"
         echo ""
-        t_choice="" target_ip="" hours_in=""
-        prompt_input "请选择诊断项" "0" t_choice
+        t_choice="" pick="" days="" target_ip="" hours_in=""
+        prompt_input "请选择操作" "0" t_choice
         case "$t_choice" in
             1)
-                prompt_input "统计近多少小时异常访问" "24" hours_in
-                _edge_run_ui --edge-anomalies --hours "${hours_in:-24}" || true
+                prompt_input "输入异常 IP 编号（空格多选如 1 3）或直接输入 IP（回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                prompt_input "封禁天数（直接回车为永久拉黑）" "" days
+                local tok resolved_ip is_prot
+                for tok in $pick; do
+                    resolved_ip=""
+                    is_prot="0"
+                    if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#anom_ips[@]} )); then
+                        resolved_ip="${anom_ips[$((tok - 1))]}"
+                        is_prot="${anom_prot[$((tok - 1))]}"
+                    else
+                        resolved_ip="$tok"
+                    fi
+                    if [[ "$is_prot" == "1" ]]; then
+                        log_warn "IP ${resolved_ip} 存在正常访问记录（保护标记），强制拉黑可能导致正常访问中断！"
+                        if ! prompt_confirm_yes "确认仍要强制拉黑 ${resolved_ip}"; then
+                            log_info "已跳过受保护 IP: ${resolved_ip}"
+                            continue
+                        fi
+                    fi
+                    local -a bl_args=(--bl add "$resolved_ip" --note "manual-anomaly")
+                    if [[ -n "$days" && "$days" != "0" ]]; then
+                        bl_args+=(--days "$days")
+                    fi
+                    _edge_run_ui "${bl_args[@]}" && log_ok "已强制拉黑 ${resolved_ip} 并同步内核。"
+                done
                 ;;
             2)
-                prompt_input "请输入要诊断的 IPv4 或 IPv6 地址" "${caller_ip}" target_ip
-                [[ -n "$target_ip" ]] && { _edge_run_ui --edge-diagnose "$target_ip" || true; }
+                prompt_input "输入 /24 编号（如 1 2 或 S1 S2）或直接输入 CIDR（回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                prompt_input "封禁天数（填 0 为永久拉黑）" "30" days
+                local tok num resolved_cidr
+                for tok in $pick; do
+                    num="${tok#[Ss]}"
+                    if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#anom_cidrs[@]} )); then
+                        resolved_cidr="${anom_cidrs[$((num - 1))]}"
+                    else
+                        resolved_cidr="$tok"
+                    fi
+                    local -a bl_args=(--bl add "$resolved_cidr" --note "manual-anomaly-subnet")
+                    if [[ -n "$days" && "$days" != "0" ]]; then
+                        bl_args+=(--days "$days")
+                    fi
+                    _edge_run_ui "${bl_args[@]}" && log_ok "已拉黑网段 ${resolved_cidr} 并同步内核。"
+                done
                 ;;
             3)
-                _edge_run_ui --edge-diagnose || true
+                prompt_input "输入异常编号或 IPv4/IPv6 地址" "${caller_ip}" target_ip
+                [[ -n "$target_ip" ]] || continue
+                if [[ "$target_ip" =~ ^[0-9]+$ ]] && (( target_ip >= 1 && target_ip <= ${#anom_ips[@]} )); then
+                    target_ip="${anom_ips[$((target_ip - 1))]}"
+                fi
+                _edge_run_ui --edge-diagnose "$target_ip" || true
                 ;;
             4)
-                live_inbound_menu || true
+                _edge_run_ui --edge-diagnose || true
+                ;;
+            5)
+                prompt_input "统计近多少小时（如 6 / 24 / 72 / 168）" "$hours" hours_in
+                if [[ "$hours_in" =~ ^[0-9]+$ ]] && (( hours_in > 0 )); then
+                    hours="$hours_in"
+                else
+                    log_warn "小时数须为正整数，保持 ${hours}h。"
+                fi
+                ;;
+            6)
+                continue
                 ;;
             0|q|Q)
                 return 0
@@ -496,34 +588,42 @@ edge_menu_troubleshoot() {
     done
 }
 
-# 子面板 [7]: 边缘审计、探针与端口/日志核验
+# 子面板 [5]: 边缘审计与探针（循环操作）
 _edge_menu_diagnostics() {
-    log_step "边缘运行态深度审计、三点探针与端口/日志核验"
-    echo "  [1] 运行边缘运行态深度审计 (--edge-audit：核查内核表/挂载隔离/网关洗白/探针/动作归属)"
-    echo "  [2] 运行候选策略容器内三点探针 (--edge-probe：离线测试 Country.mmdb + allow/deny/unknown)"
-    echo "  [3] 核验运行中容器端口发布矩阵 (--edge-check-ports)"
-    echo "  [4] 核验五类站点安全日志脱敏全覆盖 (--edge-check-logs，供 C2 切流前专项验收)"
-    echo "  [0] 返回上一级"
-    echo ""
     local d_choice=""
-    prompt_input "请选择核验项" "1" d_choice
-    case "$d_choice" in
-        1)
-            _edge_run_ui --edge-audit && log_ok "边缘运行态审计全部通过！"
-            ;;
-        2)
-            _edge_run_ui --edge-probe && log_ok "候选策略三点探针校验通过！"
-            ;;
-        3)
-            _edge_run_ui --edge-check-ports && log_ok "容器端口发布矩阵核验完成。"
-            ;;
-        4)
-            _edge_run_ui --edge-check-logs && log_ok "五类站点安全日志覆盖与防网关洗白核验通过！"
-            ;;
-        *)
-            return 0
-            ;;
-    esac
+    while true; do
+        ui_screen_header "主菜单 > 访问控制 > 边缘审计与探针" \
+            "核查边缘防护内核表、隔离挂载、GeoIP 探针、端口矩阵与日志脱敏覆盖。" \
+            "vpskit --edge-audit  |  --edge-probe  |  --edge-check-ports  |  --edge-check-logs"
+        echo "  [1] 边缘运行态审计"
+        echo "  [2] 三点探针校验"
+        echo "  [3] 容器端口发布检查"
+        echo "  [4] 日志脱敏覆盖检查"
+        echo "  [0] 返回上级"
+        echo ""
+        d_choice=""
+        prompt_input "请选择操作" "0" d_choice
+        case "$d_choice" in
+            1)
+                _edge_run_ui --edge-audit && log_ok "边缘运行态审计全部通过。"
+                ;;
+            2)
+                _edge_run_ui --edge-probe && log_ok "三点探针校验通过。"
+                ;;
+            3)
+                _edge_run_ui --edge-check-ports && log_ok "容器端口发布矩阵检查完成。"
+                ;;
+            4)
+                _edge_run_ui --edge-check-logs && log_ok "五类站点日志覆盖与防网关洗白核验通过。"
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                log_warn "无效选项: ${d_choice}"
+                ;;
+        esac
+    done
 }
 
 # 新机向导：自动探测 /srv 与主机网卡/IP，生成 edge.json、渲染配置并安装 systemd 单元
@@ -678,81 +778,95 @@ PY
     echo "       sudo systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer"
 }
 
-# 子面板 [8]: C1-C3 存量迁移、渲染与受控回滚面板
+# 子面板 [6]: 迁移与受控回滚（循环操作，高危操作需 YES / FORCE）
 _edge_menu_lifecycle() {
-    log_step "C1–C3 存量迁移、配置渲染与受控回滚面板"
-    log_info "完整操作规范与避坑说明见: ${VPSKIT_ROOT}/docs/edge-manual-migration.md"
-    log_info "提示：新机首次生成 edge.json 请前往主菜单 [s] 新机开荒与基础初始化 -> [9]。"
-    echo ""
-    echo "  [1] 渲染边缘运行时配置 (--edge-render --config <edge.json>)"
-    echo "  [2] C3 预交接：迁移旧票据至新表并保持双轨观察 (--edge-migrate)"
-    echo "  [3] C3 正式提交：切换 Fail2ban 新动作并清理旧归属 UFW 规则 (--edge-migrate --commit)"
-    echo "  [4] 受控回滚阶段一：切回 observation + 恢复旧 Fail2ban，保留新表兜底 (--edge-rollback)"
-    echo "  [5] 受控回滚收尾：确认旧侧接管后卸载自有 inet vpskit_edge 表 (--edge-rollback --finish)"
-    echo "  [6] ⚠️ 应急强制卸表 (--edge-rollback --force，仅限紧急故障恢复)"
-    echo "  [0] 返回上一级"
-    echo ""
-    local m_choice="" cfg_path="" confirm_word=""
-    prompt_input "请选择迁移/回滚操作" "0" m_choice
-    case "$m_choice" in
-        1)
-            prompt_input "请输入本机 edge.json 配置文件路径" "/srv/ops/edge.json" cfg_path
-            if [[ ! -f "$cfg_path" ]]; then
-                log_warn "未找到配置文件: ${cfg_path}（可参考 ${VPSKIT_ROOT}/templates/edge/edge.example.json 创建）"
-                return 1
-            fi
-            _edge_run_ui --edge-render --config "$cfg_path" && log_ok "边缘运行时配置已渲染至 /srv/ops/edge-runtime！"
-            ;;
-        2)
-            if prompt_confirm "确认执行 C3 预交接 (--edge-migrate) 吗？" "n"; then
-                _edge_run_ui --edge-migrate && log_ok "预交接完成！请核验新表计数后再执行 [3] --commit。"
-            fi
-            ;;
-        3)
-            if prompt_confirm "确认已核验新表接管计数，立即执行正式切流 (--edge-migrate --commit) 吗？" "n"; then
-                _edge_run_ui --edge-migrate --commit && log_ok "正式切流完成 (phase=active)！"
-            fi
-            ;;
-        4)
-            if prompt_confirm "确认启动受控回滚第一阶段 (--edge-rollback) 吗？" "n"; then
-                _edge_run_ui --edge-rollback && log_ok "已切回 observation 并恢复旧 Fail2ban 配置；核验旧侧接管后可执行 [5] --finish。"
-            fi
-            ;;
-        5)
-            if prompt_confirm "确认旧侧 Fail2ban 与 UFW 已接管，立即执行回滚收尾卸表 (--edge-rollback --finish) 吗？" "n"; then
-                _edge_run_ui --edge-rollback --finish && log_ok "受控回滚收尾完成，已安全卸载 inet vpskit_edge 表。"
-            fi
-            ;;
-        6)
-            log_warn "应急强制卸表会直接移除 inet vpskit_edge（含 WAN 后台高位端口拦截与未迁回封禁），请务必确认云安全组或 UFW 已兜底！"
-            prompt_input "如确认执行应急卸表，请输入大写 FORCE" "" confirm_word
-            if [[ "$confirm_word" == "FORCE" ]]; then
-                _edge_run_ui --edge-rollback --force && log_ok "已完成应急强制卸表，请立即核查 SSH、双救援后台与 /srv/ops/edge-runtime/state/last-rollback.json。"
-            else
-                log_info "输入不匹配，已取消应急强制卸表。"
-            fi
-            ;;
-        *)
-            return 0
-            ;;
-    esac
+    local m_choice="" cfg_path=""
+    while true; do
+        ui_screen_header "主菜单 > 访问控制 > 迁移与回滚" \
+            "用于配置渲染、双轨切流与受控回滚；新机首次生成配置请走主菜单 [s] -> [8]。" \
+            "文档: ${VPSKIT_ROOT}/docs/edge-manual-migration.md"
+        echo "  [1] 渲染边缘配置"
+        echo "  [2] 预交接（双轨观察）"
+        echo "  [3] 正式切流生效 (需输入 YES)"
+        echo "  [4] 受控回滚第一阶段 (需输入 YES)"
+        echo "  [5] 回滚收尾卸表 (需输入 YES)"
+        echo "  [6] 应急强制卸表 (需输入 FORCE)"
+        echo "  [0] 返回上级"
+        echo ""
+        m_choice="" cfg_path=""
+        prompt_input "请选择操作" "0" m_choice
+        case "$m_choice" in
+            1)
+                prompt_input "本机 edge.json 路径" "/srv/ops/edge.json" cfg_path
+                if [[ ! -f "$cfg_path" ]]; then
+                    log_warn "未找到配置文件: ${cfg_path}"
+                    continue
+                fi
+                _edge_run_ui --edge-render --config "$cfg_path" && log_ok "边缘运行时配置已渲染至 /srv/ops/edge-runtime。"
+                ;;
+            2)
+                if prompt_confirm "确认执行 C3 预交接（双轨观察）？" "n"; then
+                    _edge_run_ui --edge-migrate && log_ok "预交接完成，核验新表计数后可执行 [3] 正式切流。"
+                fi
+                ;;
+            3)
+                if prompt_confirm_yes "确认已核验新表计数并正式切流生效"; then
+                    _edge_run_ui --edge-migrate --commit && log_ok "正式切流完成 (phase=active)。"
+                else
+                    log_info "已取消正式切流。"
+                fi
+                ;;
+            4)
+                if prompt_confirm_yes "确认启动受控回滚第一阶段（切回 observation 并恢复旧 Fail2ban）"; then
+                    _edge_run_ui --edge-rollback && log_ok "已切回 observation；确认旧侧接管后可执行 [5] 收尾卸表。"
+                else
+                    log_info "已取消受控回滚。"
+                fi
+                ;;
+            5)
+                if prompt_confirm_yes "确认旧侧已接管并卸载 inet vpskit_edge 表"; then
+                    _edge_run_ui --edge-rollback --finish && log_ok "受控回滚收尾完成，已安全卸载内核表。"
+                else
+                    log_info "已取消收尾卸表。"
+                fi
+                ;;
+            6)
+                log_warn "应急强制卸表会直接移除 inet vpskit_edge，请务必确认云安全组或 UFW 已兜底！"
+                if prompt_confirm_yes "确认执行应急强制卸表" "FORCE"; then
+                    _edge_run_ui --edge-rollback --force && log_ok "已完成应急强制卸表，请立即核查 SSH 与后台端口。"
+                else
+                    log_info "输入不匹配，已取消应急强制卸表。"
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                log_warn "无效选项: ${m_choice}"
+                ;;
+        esac
+    done
 }
 
 edge_menu_sites() {
     local op host role
     while true; do
-        log_step "网站域名防护"
+        ui_screen_header "主菜单 > 域名与端口 > 网站域名防护" \
+            "管理 NPMplus 站点日志分类与防护角色（普通站点 / API / 订阅）。" \
+            "vpskit --site <list|add|del>"
         if ! _edge_run_ui --site list; then
-            log_warn "请检查 /srv/ops/edge.json；首次配置可从主菜单 [s] 新机开荒 -> [9] 进入边缘初始化向导。"
+            log_warn "请检查 /srv/ops/edge.json；首次配置可从主菜单 [s] 新机初始化 -> [8] 运行边缘向导。"
             return 0
         fi
-        echo "  [1] 添加域名    [2] 移除域名    [0] 返回上一级"
-        prompt_input "请选择域名操作" "0" op
+        echo ""
+        echo "  [1] 添加站点    [2] 移除站点    [0] 返回上级"
+        echo ""
+        prompt_input "请选择操作" "0" op
         case "$op" in
             1|add)
                 prompt_input "NPMplus 域名或子域名前缀（如 pan）" "" host
                 [[ -n "$host" ]] || continue
-                echo "  [1] 普通站点（444）    [2] API（444、401/403）    [3] 订阅（444、401/403）"
+                echo "  [1] 普通站点（444）    [2] API（444/401/403）    [3] 订阅（444/401/403）"
                 prompt_input "请选择站点类型" "1" role
                 case "$role" in
                     1|status) role=status ;;
@@ -774,37 +888,37 @@ edge_menu_sites() {
     done
 }
 
-# 手工 IP / CIDR 黑名单交互子菜单 (--bl)
+# 子面板 [1]: 黑名单管理（独立，进入直出列表与定时任务状态）
 _edge_menu_bl() {
-    local op target days note idx confirm_word
+    local op target days note idx
     while true; do
-        echo ""
-        log_step "黑名单管理（内核 prerouting 全端口静默丢弃，自动排除正常访问与 s-ui 活跃客户端段）"
+        ui_screen_header "主菜单 > 访问控制 > 黑名单管理" \
+            "内核 prerouting 全端口静默丢弃；自动拉黑已排除正常访问与 s-ui 活跃客户端段。" \
+            "vpskit --bl <list|add|del|suggest|auto|clear-auto|sync>"
         local timer_state="${C_YELLOW}未启用${C_RESET}"
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-            timer_state="${C_GREEN}已启用（每天 04:15 自动执行 --bl auto，封 30 天并自动清过期）${C_RESET}"
+            timer_state="${C_GREEN}已启用（每天 04:15 自动拉黑，封 30 天并清过期）${C_RESET}"
         fi
-        printf '  每天定时自动拉黑 : %b\n' "$timer_state"
-        echo ""
+        printf '  定时自动拉黑 : %b\n\n' "$timer_state"
         _edge_run_ui --bl list || true
         echo ""
-        echo "  [1] 一键拉黑 IP 或网段 (支持单 IP 或 /24 等 CIDR)"
-        echo "  [2] 一键自动拉黑高危 /24 (--bl auto，先预览并需手动输入大写 YES 才生效)"
-        echo "  [3] 查看高危 /24 建议并编号挑选拉黑 (--bl suggest，自动排除正常访问/s-ui 客户端段)"
-        echo "  [4] 移除指定黑名单条目 (--bl del)"
-        echo "  [5] 一键清空全部自动拉黑条目 (--bl clear-auto，保留手工条目，需输入大写 YES)"
-        echo "  [6] 开启 / 关闭每天定时自动拉黑任务 (vpskit-blacklist-auto.timer)"
-        echo "  [7] 立即同步黑名单至内核 nftables (--bl sync)"
-        echo "  [0] 返回上一级"
+        echo "  [1] 手工拉黑 IP / 网段"
+        echo "  [2] 自动拉黑高危 /24 (先预览，需输入 YES)"
+        echo "  [3] 挑选高危 /24 网段"
+        echo "  [4] 移除黑名单条目"
+        echo "  [5] 清空全部自动项 (需输入 YES)"
+        echo "  [6] 开关每日定时自动拉黑"
+        echo "  [7] 立即同步至内核"
+        echo "  [0] 返回上级"
         echo ""
-        op="" target="" days="" note="" idx="" confirm_word=""
-        prompt_input "请选择黑名单操作" "0" op
+        op="" target="" days="" note="" idx=""
+        prompt_input "请选择操作" "0" op
         case "$op" in
             1|add)
-                prompt_input "请输入要永久/临时拉黑的 IP 或 CIDR (如 45.141.233.0/24 或 3.76.72.143)" "" target
+                prompt_input "输入要拉黑的 IP 或 CIDR (如 45.141.233.0/24)" "" target
                 [[ -n "$target" ]] || continue
                 prompt_input "拉黑天数 (直接回车为永久拉黑)" "" days
-                prompt_input "备注 (可选，如 高频扫段/TLS扫描)" "" note
+                prompt_input "备注 (可选)" "" note
                 local -a args=(--bl add "$target")
                 if [[ -n "$days" ]]; then
                     args+=(--days "$days")
@@ -812,15 +926,14 @@ _edge_menu_bl() {
                 if [[ -n "$note" ]]; then
                     args+=(--note "$note")
                 fi
-                _edge_run_ui "${args[@]}" && log_ok "已加入手工黑名单并生效。"
+                _edge_run_ui "${args[@]}" && log_ok "已加入黑名单并生效。"
                 ;;
             2|auto)
-                log_info "正在预览将要自动拉黑的高危 /24 网段 (--dry-run)..."
+                log_info "正在预览拟自动拉黑的高危 /24 网段..."
                 _edge_run_ui --bl auto --hours 24 --min-ips 5 --days 30 --dry-run || continue
                 echo ""
-                log_warn "注意：批量拉黑 /24 属于高影响操作（一般优先使用 [1] 单条拉黑或 [3] 人工挑选）。"
-                prompt_input "如确认执行以上自动拉黑，请输入大写 YES（直接回车取消）" "" confirm_word
-                if [[ "$confirm_word" == "YES" ]]; then
+                log_warn "批量拉黑 /24 属高影响操作，日常优先用 [1] 单条拉黑或 [3] 人工挑选。"
+                if prompt_confirm_yes "确认执行以上自动拉黑"; then
                     _edge_run_ui --bl auto --hours 24 --min-ips 5 --days 30 && log_ok "自动拉黑执行完成。"
                 else
                     log_info "已取消自动拉黑。"
@@ -838,7 +951,7 @@ _edge_menu_bl() {
                     continue
                 fi
                 echo ""
-                prompt_input "输入要拉黑的编号（空格分隔如 '1 2'，输入 all 全部拉黑，回车取消）" "" pick
+                prompt_input "输入要拉黑的编号（空格分隔如 1 2，输入 all 全选，回车取消）" "" pick
                 [[ -n "$pick" ]] || continue
                 local -a selected_cidrs=()
                 if [[ "$pick" == "all" || "$pick" == "ALL" ]]; then
@@ -871,7 +984,7 @@ _edge_menu_bl() {
                 for i in "${!bl_items[@]}"; do
                     printf '    [%d] %s\n' "$((i + 1))" "${bl_items[$i]}"
                 done
-                prompt_input "请输入要移除的序号或 IP/CIDR" "" idx
+                prompt_input "输入要移除的序号或 IP/CIDR（回车取消）" "" idx
                 [[ -n "$idx" ]] || continue
                 if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#bl_items[@]} )); then
                     target="${bl_items[$((idx - 1))]}"
@@ -881,9 +994,8 @@ _edge_menu_bl() {
                 _edge_run_ui --bl del "$target" && log_ok "已从黑名单移除 ${target}。"
                 ;;
             5|clear-auto)
-                log_warn "此操作将清空所有由自动拉黑产生的条目（# auto-），保留你手工添加的黑名单条目。"
-                prompt_input "确认清空全部自动拉黑条目吗？请输入大写 YES（直接回车取消）" "" confirm_word
-                if [[ "$confirm_word" == "YES" ]]; then
+                log_warn "此操作将清空所有自动拉黑条目（# auto-），保留你手工添加的黑名单条目。"
+                if prompt_confirm_yes "确认清空全部自动拉黑条目"; then
                     _edge_run_ui --bl clear-auto && log_ok "已清空全部自动拉黑条目并同步内核。"
                 else
                     log_info "已取消清空自动拉黑条目。"
@@ -891,7 +1003,7 @@ _edge_menu_bl() {
                 ;;
             6|timer)
                 if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-                    if prompt_confirm "当前每天定时自动拉黑已启用，是否关闭？" "n"; then
+                    if prompt_confirm "当前每日定时自动拉黑已启用，是否关闭？" "n"; then
                         systemctl disable --now vpskit-blacklist-auto.timer 2>/dev/null || true
                         log_ok "已关闭 vpskit-blacklist-auto.timer。"
                     fi
@@ -904,7 +1016,7 @@ _edge_menu_bl() {
                 fi
                 ;;
             7|sync)
-                _edge_run_ui --bl sync && log_ok "手工黑名单已同步至内核。"
+                _edge_run_ui --bl sync && log_ok "黑名单已同步至内核。"
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${op}" ;;
@@ -912,33 +1024,29 @@ _edge_menu_bl() {
     done
 }
 
-# 模块 08 交互式总入口
+# 模块 08 交互式总入口（主菜单 [4] 访问控制）
 run_module_edge_menu() {
     require_root
     while true; do
         _edge_print_dashboard
-        printf '  %b[1]%b 封禁雷达与一键解封         %b(查 guard/scan/proxy/portscan/recidive/ssh + 解封)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b 24h 异常访问与 IP 诊断     %b(--anomalies / --diagnose / --live 实时监控)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[3]%b 地区访问策略管理           %b(--geo: 查看与修改仅开 CN / 拉黑或放行国家)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[4]%b 黑名单管理                 %b(--bl: 列表 / 一键拉黑 / 建议挑选 / 清空自动项)%b\n' "$C_RED" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[5]%b 白名单管理                 %b(--wl: 列表 / 添加与删除 IP·CIDR·DDNS / 同步)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[6]%b 边缘升级与情报同步         %b(--edge-upgrade / --sync-whitelist / --sync-drop)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[7]%b 边缘审计、探针与端口/日志核验 %b(--edge-audit / --edge-probe / 端口与日志检查)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[8]%b C1–C3 迁移、渲染与受控回滚 %b(--edge-render / --edge-migrate / --edge-rollback)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[0]%b 返回工具箱主菜单\n' "$C_RED" "$C_RESET"
+        printf '  %b[1]%b 黑名单管理\n' "$C_RED" "$C_RESET"
+        printf '  %b[2]%b 白名单管理\n' "$C_GREEN" "$C_RESET"
+        printf '  %b[3]%b 地区访问策略\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[4]%b 规则升级与情报同步\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[5]%b 边缘审计与探针\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[6]%b 迁移与回滚\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
 
         local e_choice=""
-        prompt_input "请选择边缘安全操作" "0" e_choice
+        prompt_input "请选择操作" "0" e_choice
         case "$e_choice" in
-            1) _edge_menu_bans ;;
-            2) edge_menu_troubleshoot ;;
+            1) _edge_menu_bl ;;
+            2) _edge_menu_wl ;;
             3) _edge_menu_geo ;;
-            4) _edge_menu_bl ;;
-            5) _edge_menu_wl ;;
-            6) _edge_menu_upgrade_and_sync ;;
-            7) _edge_menu_diagnostics ;;
-            8) _edge_menu_lifecycle ;;
+            4) _edge_menu_upgrade_and_sync ;;
+            5) _edge_menu_diagnostics ;;
+            6) _edge_menu_lifecycle ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
         esac

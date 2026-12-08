@@ -146,6 +146,34 @@ prompt_confirm() {
     esac
 }
 
+# 高危操作确认：必须显式输入指定大写确认词（默认 YES，直接回车取消）
+prompt_confirm_yes() {
+    local prompt_text="$1"
+    local confirm_word="${2:-YES}"
+    if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
+        return 1
+    fi
+    local ans=""
+    prompt_input "${prompt_text}（输入大写 ${confirm_word} 确认，回车取消）" "" ans
+    [[ "$ans" == "$confirm_word" ]]
+}
+
+# 统一功能页头部（面包屑 + 首行说明注释 + 可选 CLI 提示）
+ui_screen_header() {
+    local breadcrumb="$1"
+    local note="${2:-}"
+    local cli_hint="${3:-}"
+    echo ""
+    printf '%b==> %s%b\n' "${C_BOLD}${C_CYAN}" "$breadcrumb" "$C_RESET"
+    if [[ -n "$note" ]]; then
+        printf '  %b说明: %s%b\n' "$C_DIM" "$note" "$C_RESET"
+    fi
+    if [[ -n "$cli_hint" ]]; then
+        printf '  %b命令: %s%b\n' "$C_DIM" "$cli_hint" "$C_RESET"
+    fi
+    echo "  ------------------------------------------------------------------"
+}
+
 # 带锁等待与非交互参数的 APT 封装
 apt_update_safe() {
     log_info "正在更新 APT 软件包索引..."

@@ -901,7 +901,18 @@ detect_os() { :; }
 detect_virt() { :; }
 detect_ssh_state() { CURRENT_SSH_PORT=22; }
 _edge_print_dashboard() { :; }
-edge_cli() { echo "EDGE $*"; }
+edge_managed() { return 0; }
+edge_cli() {
+    if [[ "$1" == "--edge-anomalies" && "$*" == *"--json"* ]]; then
+        printf '%s\n' '{"hours":24,"categories":{"fw":38,"reality":18,"npm451":15},"ip_rows":[{"ip":"45.141.233.18","hits":38,"categories":{"fw":38},"banned":[],"blacklisted":false,"protected":false},{"ip":"111.222.33.44","hits":15,"categories":{"npm451":15},"banned":[],"blacklisted":false,"protected":true}],"top_ips":["45.141.233.18","111.222.33.44"],"subnets":[{"cidr":"69.5.169.0/24","distinct_ips":69,"hits":79,"sources":{"fw":79}}]}'
+        return 0
+    fi
+    if [[ "$1" == "--edge-bans" ]]; then
+        printf '%s\n' 'portscan 85.217.149.6 ttl 1000'
+        return 0
+    fi
+    echo "EDGE $*"
+}
 ufw() {
     echo "UFW $*"
     [[ "$*" != "route allow proto tcp from any to any port 9999 comment VPSKit Docker 9999/tcp" ]]
@@ -917,18 +928,29 @@ main "$@"
         script = self.root / "vpskit.sh"
         script.write_text(before + "\n" + stubs)
         selections = [
-            # [5] 网站域名与端口管控 -> [1] 域名防护 -> [2] 端口管控 -> [0] 返回
+            # [5] 域名与端口 -> [1] 域名防护 -> [2] 端口放行 -> [0] 返回
             "5",
             "1", "1", "pan", "", "1", "feed", "3", "2", "feed", "1", "api2", "2", "0",
             "2", "2", "443/icmp", "2", "9999", "2", "3478/udp", "3", "3478/udp",
             "1", "443/tcp", "4", "443/tcp", "0",
             "0",
-            # [4] 边缘防护中心 -> [6] 升级与同步 -> [3] 地区策略 -> [4] 黑名单(验证 YES 门禁) -> [5] 白名单 -> [0] 返回
+            # [4] 访问控制 -> [4] 升级与同步 -> [1] 黑名单(YES门禁) -> [2] 白名单 -> [3] 地区策略(YES门禁) -> [0] 返回
             "4",
-            "6", "1", "0",
-            "3", "0",
-            "4", "2", "", "5", "", "5", "YES", "0",
-            "5", "0",
+            "4", "1", "0",
+            "1", "2", "", "5", "", "5", "YES", "0",
+            "2", "0",
+            "3", "5", "", "5", "YES", "0",
+            "0",
+            # [2] 异常处置 -> [1] 强拉黑异常IP(1成功,2受保护回车取消) -> [2] 拉黑/24(S1,默认30天) -> [3] 按编号诊断1 -> [0] 返回
+            "2",
+            "1", "1 2", "", "",
+            "2", "S1", "",
+            "3", "1",
+            "0",
+            # [1] 封禁管理 -> [3] 升级为永久黑名单(1) -> [4] 清空动态封禁(回车取消) -> [0] 返回
+            "1",
+            "3", "1",
+            "4", "",
             "0",
             "0",
         ]
@@ -938,15 +960,21 @@ main "$@"
         for line in (
             "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
             "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
-            "EDGE --geo list", "EDGE --wl list", "EDGE --bl list",
+            "EDGE --geo list", "EDGE --geo reset", "EDGE --wl list", "EDGE --bl list",
             "EDGE --bl auto --hours 24 --min-ips 5 --days 30 --dry-run",
             "EDGE --bl clear-auto",
+            "EDGE --bl add 45.141.233.18 --note manual-anomaly",
+            "EDGE --bl add 69.5.169.0/24 --note manual-anomaly-subnet --days 30",
+            "EDGE --edge-diagnose 45.141.233.18",
+            "EDGE --bl add 85.217.149.6 --note promoted-from-ban",
             "UFW route allow proto udp from any to any port 3478 comment VPSKit Docker 3478/udp",
             "UFW route delete allow proto udp from any to any port 3478",
             "UFW allow 443/tcp", "UFW delete allow 443/tcp", "test-proxy 8080->80/tcp",
         ):
             self.assertIn(line, lines)
         self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 5 --days 30", lines)
+        self.assertNotIn("EDGE --bl add 111.222.33.44 --note manual-anomaly", lines)
+        self.assertNotIn("EDGE --edge-unban all", lines)
         self.assertIn("无效的容器端口", result.stderr)
         self.assertNotIn("已放行 Docker 容器公网转发规则 9999/tcp", result.stdout)
 
@@ -1582,6 +1610,17 @@ main "$@"
         self.assertEqual(summary["categories"]["reality"], 1)
         self.assertEqual(summary["top_ips"][0], "45.141.233.18")
         self.assertIn("已封:portscan", out.getvalue())
+        with (
+            patch.object(rt, "run", side_effect=fake_anom_run),
+            patch.object(e, "bans", return_value=[{"kind": "portscan", "ip": "45.141.233.18", "expiry": -1}]),
+            patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
+            contextlib.redirect_stdout(io.StringIO()) as jout,
+        ):
+            e.anomalies(hours=24, top=10, as_json=True)
+        jdata = json.loads(jout.getvalue())
+        self.assertEqual(jdata["ip_rows"][0]["ip"], "45.141.233.18")
+        self.assertEqual(jdata["ip_rows"][0]["banned"], ["portscan"])
+        self.assertFalse(jdata["ip_rows"][0]["protected"])
         help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
         self.assertIn("--anomalies", help_out)
 

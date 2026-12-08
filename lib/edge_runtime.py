@@ -1351,7 +1351,7 @@ http {
         print("提示：确认无误后可执行 sudo vpskit --bl add <CIDR> --note 高危扫段 永久拉黑，或在边缘菜单 [k] -> [4] 批量勾选。")
         return ranked
 
-    def anomalies(self, *, hours=24, top=20):
+    def anomalies(self, *, hours=24, top=20, as_json=False):
         require(hours > 0 and top > 0, "hours and top must be positive")
         c = read_json(self.ops / "edge.json", {})
         protected = self._protected_for_blacklist(c) if c else [
@@ -1503,36 +1503,25 @@ http {
             "ssh": "SSH 探测与失败登录",
             "reality": "s-ui Reality 扫描",
         }
-        print(f"=== 近 {hours} 小时全链路异常访问统计（SSH / NPM / TLS / UFW / Reality）===")
-        if not by_cat:
-            print(f"  [正常] 近 {hours} 小时内未发现异常探测或拦截记录。")
-            return {"categories": {}, "top_ips": [], "subnets": []}
-
-        print("  [分类汇总]")
-        for key in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
-            if key in by_cat:
-                info = by_cat[key]
-                print(f"    - {cat_labels[key]:<20}: {info['hits']:6d} 次 | {len(info['ips']):4d} 个独立 IP")
-
         ranked_ips = sorted(
             by_ip.items(),
             key=lambda kv: (-sum(kv[1].values()), kv[0]),
         )[:top]
-        print(f"\n  [高频异常来源 IP TOP {len(ranked_ips)}]")
-        for idx, (addr, cats) in enumerate(ranked_ips, 1):
+        ip_rows = []
+        for addr, cats in ranked_ips:
             total = sum(cats.values())
-            detail = ", ".join(f"{k}:{v}" for k, v in sorted(cats.items(), key=lambda x: (-x[1], x[0])))
-            tags = []
-            if addr in banned_kinds:
-                tags.append("已封:" + "/".join(sorted(banned_kinds[addr])))
             addr_obj = ip.ip_address(addr)
-            if any(addr_obj.version == n.version and addr_obj in n for n in existing_bl_nets):
-                tags.append("黑名单")
-            if addr in safe_ips:
-                tags.append("含正常访问(保护)")
-            state = f"[{' | '.join(tags)}]" if tags else "[未封禁]"
-            print(f"    {idx:2d}. {addr:<18} | {total:5d} 次 | {state:<22} | {detail}")
-
+            is_bl = any(addr_obj.version == n.version and addr_obj in n for n in existing_bl_nets)
+            ip_rows.append(
+                {
+                    "ip": addr,
+                    "hits": total,
+                    "categories": dict(sorted(cats.items(), key=lambda x: (-x[1], x[0]))),
+                    "banned": sorted(banned_kinds.get(addr, set())),
+                    "blacklisted": is_bl,
+                    "protected": addr in safe_ips,
+                }
+            )
         subnets = suggest_blacklist_subnets(
             subnet_events,
             safe_ips=safe_ips,
@@ -1540,13 +1529,48 @@ http {
             existing_blacklist=existing_bl,
             min_ips=5,
         )
+        result = {
+            "hours": hours,
+            "categories": {k: v["hits"] for k, v in by_cat.items()},
+            "ip_rows": ip_rows,
+            "top_ips": [x["ip"] for x in ip_rows],
+            "subnets": subnets,
+        }
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False))
+            return result
+
+        print(f"=== 近 {hours} 小时异常访问统计 ===")
+        if not by_cat:
+            print(f"  [正常] 近 {hours} 小时内未发现异常探测或拦截记录。")
+            return result
+
+        print("  [分类汇总]")
+        for key in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
+            if key in by_cat:
+                info = by_cat[key]
+                print(f"    - {cat_labels[key]:<20}: {info['hits']:6d} 次 | {len(info['ips']):4d} 个独立 IP")
+
+        print(f"\n  [高频异常来源 IP TOP {len(ip_rows)}]")
+        for idx, row in enumerate(ip_rows, 1):
+            detail = ", ".join(f"{k}:{v}" for k, v in row["categories"].items())
+            tags = []
+            if row["banned"]:
+                tags.append("已封:" + "/".join(row["banned"]))
+            if row["blacklisted"]:
+                tags.append("黑名单")
+            if row["protected"]:
+                tags.append("含正常访问(保护)")
+            state = f"[{' | '.join(tags)}]" if tags else "[未封禁]"
+            print(f"    {idx:2d}. {row['ip']:<18} | {row['hits']:5d} 次 | {state:<22} | {detail}")
+
         if subnets:
-            print(f"\n  [高危 /24 扫描段候选（已自动排除含正常访问/白名单段，共 {len(subnets)} 段）]")
-            for row in subnets[:10]:
+            print(f"\n  [高危 /24 网段候选（已排除含正常访问与白名单段，共 {len(subnets)} 段）]")
+            for s_idx, row in enumerate(subnets[:10], 1):
                 src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
-                print(f"    - {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
-            print("    -> 一键执行自动拉黑: sudo vpskit --bl auto  |  手动挑选拉黑: 边缘菜单 [e] -> [k] -> [4]")
-        return {"categories": {k: v["hits"] for k, v in by_cat.items()}, "top_ips": [x[0] for x in ranked_ips], "subnets": subnets}
+                tag = f"S{s_idx}."
+                print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
+        return result
 
     def bl_auto(self, *, hours=24, min_ips=5, days=30, max_add=20, dry_run=False):
         require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")

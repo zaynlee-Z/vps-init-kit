@@ -1368,15 +1368,16 @@ srv_npmplus_repair() {
 srv_npmplus_menu() {
     require_root
     while true; do
-        echo ""
-        log_step "NPMplus 维护、自愈与账号管理"
-        printf '  %b[1]%b 异常自愈：清理残留 Socket 并干净重启 %b(--npm-repair)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b 重建边缘加固镜像并同步策略           %b(--npm-repair --rebuild)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[3]%b 管理员账号查询与无损密码重置         %b(--npm-reset-pw)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[0]%b 返回上一级\n' "$C_RED" "$C_RESET"
+        ui_screen_header "主菜单 > 容器与服务 > NPMplus 维护与改密" \
+            "清理残留 Socket 自愈重启、重建边缘加固镜像或无损重置管理员密码。" \
+            "vpskit --npm-repair [--rebuild]  |  vpskit --npm-reset-pw"
+        printf '  %b[1]%b 清理残留 Socket 并重启\n' "$C_GREEN" "$C_RESET"
+        printf '  %b[2]%b 重建加固镜像并同步策略\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[3]%b 重置管理员密码\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[0]%b 返回上级\n' "$C_RED" "$C_RESET"
         echo ""
         local n_choice=""
-        prompt_input "请选择 NPMplus 操作" "0" n_choice
+        prompt_input "请选择操作" "0" n_choice
         case "$n_choice" in
             1) srv_npmplus_repair "false" || true ;;
             2) srv_npmplus_repair "true" || true ;;
@@ -1395,10 +1396,10 @@ srv_containers_control_menu() {
         return 0
     fi
     while true; do
-        echo ""
-        log_step "容器运行状态总览与安全重启"
+        ui_screen_header "主菜单 > 容器与服务 > 容器总览与重启" \
+            "查看全部容器状态与最近日志；重启 npmplus 时自动清理残留 Socket 并做健康检查。"
         local -a cnames=()
-        local line cname
+        local line
         docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || true
         while IFS= read -r line; do
             [[ -n "$line" ]] && cnames+=("$line")
@@ -1413,16 +1414,16 @@ srv_containers_control_menu() {
             printf '    %b[%d]%b %s\n' "$C_CYAN" "$((i + 1))" "$C_RESET" "${cnames[$i]}"
         done
         echo ""
-        echo "  [1] 安全重启指定容器 (若选 npmplus 自动清理残留 Socket 并健康校验)"
-        echo "  [2] 查看指定容器最近 30 行日志"
-        echo "  [3] 刷新容器列表"
-        echo "  [0] 返回上一级"
+        echo "  [1] 安全重启指定容器"
+        echo "  [2] 查看最近 30 行日志"
+        echo "  [3] 刷新列表"
+        echo "  [0] 返回上级"
         echo ""
         local c_op="" pick="" target=""
-        prompt_input "请选择容器操作" "0" c_op
+        prompt_input "请选择操作" "0" c_op
         case "$c_op" in
             1)
-                prompt_input "请输入要重启的容器序号或名称 (回车取消)" "" pick
+                prompt_input "输入要重启的容器编号或名称（回车取消）" "" pick
                 [[ -n "$pick" ]] || continue
                 if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#cnames[@]} )); then
                     target="${cnames[$((pick - 1))]}"
@@ -1433,7 +1434,7 @@ srv_containers_control_menu() {
                     log_info "检测到目标为 npmplus，自动调用安全自愈通道 (--npm-repair)..."
                     srv_npmplus_repair "false" || true
                 else
-                    if prompt_confirm "确认重启容器 ${target} 吗？" "y"; then
+                    if prompt_confirm "确认重启容器 ${target}？" "y"; then
                         if docker restart "$target" >/dev/null 2>&1; then
                             log_ok "容器 ${target} 已重启。"
                             docker ps -a --filter "name=^/${target}$" --format '  状态: {{.Names}} | {{.Status}}' 2>/dev/null || true
@@ -1444,7 +1445,7 @@ srv_containers_control_menu() {
                 fi
                 ;;
             2)
-                prompt_input "请输入要查看日志的容器序号或名称 (回车取消)" "" pick
+                prompt_input "输入要查看日志的容器编号或名称（回车取消）" "" pick
                 [[ -n "$pick" ]] || continue
                 if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#cnames[@]} )); then
                     target="${cnames[$((pick - 1))]}"
@@ -1467,24 +1468,24 @@ srv_containers_control_menu() {
     done
 }
 
-# 主菜单 [6]: 服务维护与容器总控
+# 主菜单 [6]: 容器与服务
 srv_services_menu() {
     require_root
     while true; do
-        echo ""
-        log_step "服务维护与容器总控"
-        printf '  %b[1]%b NPMplus 维护、自愈与密码重置 %b(--npm-repair / --npm-reset-pw)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b CPA 只读插件同步与校验       %b(--cpa-plugins: SHA256 强校验并锁权)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[3]%b 容器运行状态总览与安全重启   %b(查看全部容器 / 日志 / npmplus 自动走自愈通道)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[4]%b Komari + Zig Agent 探针管理  %b(06-komari: 探针接入 / 状态 / 主控部署)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        ui_screen_header "主菜单 > 容器与服务" \
+            "集中管理业务容器、NPMplus 反代维护、CPA 原生插件校验与 Komari 探针。"
+        printf '  %b[1]%b 容器总览与重启\n' "$C_GREEN" "$C_RESET"
+        printf '  %b[2]%b NPMplus 维护与改密\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         local s_choice=""
-        prompt_input "请选择服务维护项" "0" s_choice
+        prompt_input "请选择操作" "0" s_choice
         case "$s_choice" in
-            1) srv_npmplus_menu || true ;;
-            2) srv_cpa_sync_plugins || true ;;
-            3) srv_containers_control_menu || true ;;
+            1) srv_containers_control_menu || true ;;
+            2) srv_npmplus_menu || true ;;
+            3) srv_cpa_sync_plugins || true ;;
             4) run_module_komari || true ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${s_choice}" ;;

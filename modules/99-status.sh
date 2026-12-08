@@ -557,32 +557,29 @@ live_inbound_menu() {
     require_root
     command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
     while true; do
-        echo ""
-        log_step "实时入站请求监控（从进入时刻起捕获新事件 | Ctrl+C 返回）"
-        printf '  %b[1]%b 全部核心入站实时监控     %b(ssh / npm / sui / f2b / fw / cpa / derp)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b 仅看拦截 / 扫描 / 异常   %b(--deny-only: 444/451/401/403/SSH失败/Reality扫描/Ban/UFW)%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[3]%b 全部来源含扩展容器       %b(--sources all: 额外覆盖 filebrowser/subboost/vaultwarden 等)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[4]%b 按指定 IP / 关键字追踪   %b(--ip <IP>: 实时观测单个客户端命中路径)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[5]%b 自定义监听来源           %b(例如 ssh,npm,sui 或 cpa,cpa-keeper)%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[6]%b 查看近 24 小时异常访问统计 %b(--anomalies: 历史 444/TLS/UFW/SSH/Reality 全景汇总)%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[0]%b 返回上一级\n' "$C_RED" "$C_RESET"
+        ui_screen_header "主菜单 > 实时监控" \
+            "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \
+            "vpskit --live [sources] [--deny-only] [--ip <IP>]"
+        printf '  %b[1]%b 核心入站实时流\n' "$C_GREEN" "$C_RESET"
+        printf '  %b[2]%b 仅看拦截与异常\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[3]%b Web 与全部容器实时流\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[4]%b 追踪指定 IP / 关键字\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[5]%b 自定义监听来源\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[0]%b 返回上级\n' "$C_RED" "$C_RESET"
         echo ""
         local v_choice="" custom_src="" target_ip=""
-        prompt_input "请选择实时监控模式" "1" v_choice
+        prompt_input "请选择操作" "0" v_choice
         case "$v_choice" in
             1) live_inbound_run || true ;;
             2) live_inbound_run --deny-only || true ;;
             3) live_inbound_run --sources all || true ;;
             4)
-                prompt_input "请输入要实时追踪的 IP 或关键字" "" target_ip
+                prompt_input "输入要实时追踪的 IP 或关键字（回车取消）" "" target_ip
                 [[ -n "$target_ip" ]] && live_inbound_run --sources all --ip "$target_ip" || true
                 ;;
             5)
-                prompt_input "请输入逗号分隔的来源 (支持 ssh,npm,sui,f2b,fw,cpa,derp,all 或任意容器名)" "ssh,npm,sui" custom_src
+                prompt_input "输入逗号分隔来源 (支持 ssh,npm,sui,f2b,fw,cpa,derp,all 或容器名)" "ssh,npm,sui" custom_src
                 [[ -n "$custom_src" ]] && live_inbound_run --sources "$custom_src" || true
-                ;;
-            6)
-                edge_cli --edge-anomalies --hours 24 || true
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${v_choice}" ;;
