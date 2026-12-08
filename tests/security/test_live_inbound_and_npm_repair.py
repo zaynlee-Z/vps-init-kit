@@ -138,6 +138,20 @@ class LiveInboundTests(unittest.TestCase):
         self.assertNotIn("sk-proj1234567890abcdef", cpa_ev.summary)
         self.assertIn("[REDACTED]", cpa_ev.summary)
 
+        # Go source file:line like [host.go:429] must NOT trigger false 429 ERR
+        cpa_info = li.format_event(
+            "cpa",
+            "[2026-12-08 01:52:12] [--------] [info ] [host.go:429] pluginhost: plugin loaded plugin_id=keeper path=/CLIProxyAPI/plugins/linux/amd64/keeper.so",
+        )
+        self.assertIsNone(cpa_info)
+        cpa_gin_429 = li.format_event(
+            "cpa",
+            '[GIN] 2026/12/08 - 01:53:00 | 429 |   1.2ms |    203.0.113.5 | POST     "/v1/responses"',
+        )
+        self.assertIsNotNone(cpa_gin_429)
+        self.assertTrue(cpa_gin_429.is_deny)
+        self.assertEqual(cpa_gin_429.badge, "ERR ")
+
     def test_live_tail_ignores_old_lines_and_captures_new_lines_only(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

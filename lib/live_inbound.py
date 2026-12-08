@@ -75,16 +75,22 @@ SUI_DENY_RE = re.compile(
     r"(?:ERROR|REALITY:\s+processed invalid connection|\breject(?:ed)?\b|handshake.*(?:fail|invalid|eof)|unauthorized|forbidden)",
     re.IGNORECASE,
 )
+HTTP_ERR_STATUS_RE = (
+    r"(?:\bstatus=(?:401|403|404|429|444|451|5\d\d)\b|"
+    r"\|\s*(?:401|403|404|429|5\d\d)\s*\||"
+    r'"\s+(?:401|403|404|429|444|451|5\d\d)\b|'
+    r"\bHTTP/[0-9.]+\s+(?:401|403|404|429|444|451|5\d\d)\b)"
+)
 CPA_KEEP_RE = re.compile(
-    r"(?:\[GIN\]|\b(?:GET|POST|PUT|DELETE|PATCH|OPTIONS)\s+/|\bstatus=[0-9]{3}\b|"
-    r"\b(?:401|403|404|429|500|502|503|504)\b|\b(?:ERROR|WARN|error|warn)\b|inbound|connection refused)",
+    rf"(?:\[GIN\]|\b(?:GET|POST|PUT|DELETE|PATCH|OPTIONS)\s+/|\bstatus=[0-9]{{3}}\b|"
+    rf"{HTTP_ERR_STATUS_RE}|\[\s*(?:error|warn)\s*\]|\blevel=(?:error|warn)\b|\b(?:ERROR|WARN)\b|inbound|connection refused)",
 )
 CPA_DENY_RE = re.compile(
-    r"(?:\b(?:401|403|429|500|502|503|504)\b|\b(?:ERROR|WARN|error|warn)\b|connection refused|unauthorized|forbidden)",
+    rf"(?:{HTTP_ERR_STATUS_RE}|\[\s*(?:error|warn)\s*\]|\blevel=(?:error|warn)\b|\b(?:ERROR|WARN)\b|connection refused|unauthorized|forbidden)",
 )
 NPM_ERR_KEEP_RE = re.compile(r"\[(?:emerg|alert|crit|error|warn)\]")
 GENERIC_DENY_RE = re.compile(
-    r"(?:\b(?:401|403|404|429|444|451|500|502|503|504)\b|\b(?:ERROR|CRIT|EMERG|DENY|REJECT|BLOCK|FAIL|FAILED|BAN)\b|connection refused|unauthorized|forbidden)",
+    rf"(?:{HTTP_ERR_STATUS_RE}|\[\s*(?:error|warn|crit|emerg)\s*\]|\b(?:ERROR|CRIT|EMERG|DENY|REJECT|BLOCK|FAIL|FAILED|BAN)\b|connection refused|unauthorized|forbidden)",
     re.IGNORECASE,
 )
 
