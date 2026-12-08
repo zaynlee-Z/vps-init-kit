@@ -194,9 +194,11 @@ class PolicyTests(unittest.TestCase):
         cfg = p.firewall(self.c)
         self.assertRegex(cfg, r"set intel_exempt_web_udp_v4 \{[^}]+; \}")
         self.assertNotRegex(cfg, r"set intel_exempt_web_udp_v4 [^}]*elements")
-        self.assertEqual(len(re.findall(r"set f2b_\w+ \{ type ipv[46]_addr; flags timeout; \}", cfg)), 8)
+        self.assertEqual(len(re.findall(r"set f2b_\w+ \{ type ipv[46]_addr; flags timeout; \}", cfg)), 12)
         self.assertIn("tcp dport != @ssh_ports ip saddr @f2b_proxy_v4 counter drop", cfg)
         self.assertIn("meta l4proto udp ip6 saddr @f2b_proxy_v6 counter drop", cfg)
+        self.assertIn("tcp dport != @ssh_ports ip saddr @f2b_portscan_v4 counter drop", cfg)
+        self.assertIn("ip saddr @f2b_recidive_v4 counter drop", cfg)
 
     def test_t05_t08_routing_and_admin_guards(self):
         routing = json.loads((REPO / "templates/srv/s-ui-snippets/routing-and-warp.json").read_text())[
@@ -1243,10 +1245,10 @@ main "$@"
         e = self.edge
         snapshot = e.nftdir / "edge.nft"
         current = snapshot.read_text()
-        # The previous release had neither proxy nor manual_block sets/rules.
+        # The previous release had neither proxy, extended bans, nor manual_block sets/rules.
         legacy = "".join(
             line for line in current.splitlines(True)
-            if "f2b_proxy_" not in line and "manual_block_" not in line
+            if not any(tok in line for tok in ("f2b_proxy_", "f2b_portscan_", "f2b_recidive_", "manual_block_"))
         )
         snapshot.write_text(legacy)
         old_conf = dict(self.c, sub_sites=["sub"])
@@ -1288,18 +1290,18 @@ main "$@"
                              "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
             nft.assert_called_once()
             commands = nft.call_args.args[0].splitlines()
-            self.assertEqual(len(commands), 10)
+            self.assertEqual(len(commands), 20)
             for v in (4, 6):
-                name = f"f2b_proxy_v{v}"
-                self.assertIn(f"add set inet vpskit_edge {name} {{ type ipv{v}_addr; flags timeout; }}", commands)
-                for rule in p.proxy_drop_rules(v):
-                    self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
-                live_sets.append({"set": {"name": name}})
-                mb = f"manual_block_v{v}"
-                self.assertIn(f"add set inet vpskit_edge {mb} {{ type ipv{v}_addr; flags interval; auto-merge; }}", commands)
-                for rule in p.manual_block_drop_rules(v):
-                    self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
-                live_sets.append({"set": {"name": mb}})
+                for name, flags, rules_fn in (
+                    (f"f2b_proxy_v{v}", "flags timeout;", p.proxy_drop_rules),
+                    (f"f2b_portscan_v{v}", "flags timeout;", p.portscan_drop_rules),
+                    (f"f2b_recidive_v{v}", "flags timeout;", p.recidive_drop_rules),
+                    (f"manual_block_v{v}", "flags interval; auto-merge;", p.manual_block_drop_rules),
+                ):
+                    self.assertIn(f"add set inet vpskit_edge {name} {{ type ipv{v}_addr; {flags} }}", commands)
+                    for rule in rules_fn(v):
+                        self.assertIn(f"add rule inet vpskit_edge prerouting {rule}", commands)
+                    live_sets.append({"set": {"name": name}})
             self.assertEqual(snapshot.read_text(), current)
             self.assertEqual(e.conf()["sub_sites"], ["sub", "boost"])
             self.assertIn('"boost.example.com" sub;', (e.ng / "http-base.conf").read_text())
@@ -1310,14 +1312,16 @@ main "$@"
             e.upgrade_runtime()
             calls.assert_any_call("fail2ban-client", "reload")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
-            self.assertTrue((e.etc / rt.TLS_SCAN_FILTER).is_file())
+            for rel_dst, _, _ in rt.EXTRA_FILTERS:
+                self.assertTrue((e.etc / rel_dst).is_file())
             with patch.object(e, "bans", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
                 e.rollback(False, False)
             self.assertEqual((e.etc / "fail2ban/action.d/vpskit-edge.conf").read_text(), "previous action")
             self.assertEqual(rescue.read_text(), "# previous rescue configuration")
             self.assertFalse((e.etc / rt.WHITELIST_DEFAULTS).exists())
             self.assertFalse((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").exists())
-            self.assertFalse((e.etc / rt.TLS_SCAN_FILTER).exists())
+            for rel_dst, _, _ in rt.EXTRA_FILTERS:
+                self.assertFalse((e.etc / rel_dst).exists())
 
     def test_manual_blacklist_and_tls_scan_filter(self):
         # 1) Parser & safety rejections
@@ -1374,6 +1378,84 @@ main "$@"
         self.assertEqual(extracted, ["3.76.72.143", "100.51.195.110"])
         benign = " [info] 866#866: *301 client closed connection while SSL handshaking, client: 203.0.113.9, server: 0.0.0.0:443"
         self.assertIsNone(pat.search(benign))
+
+    def test_portscan_slow_scan_recidive_and_subnet_suggest(self):
+        fb = REPO / "templates/srv/fail2ban"
+
+        # 1) ufw-port-scan: catches random closed ports, ignores 80/443/123
+        ufw_flt = (fb / "filter-ufw-port-scan.conf").read_text()
+        ufw_re = re.compile(re.search(r"^failregex\s*=\s*(.+)$", ufw_flt, re.M).group(1).replace("<ADDR>", r"(?P<addr>[0-9a-fA-F:.]+)"))
+        ufw_ign = re.compile(re.search(r"^ignoreregex\s*=\s*(.+)$", ufw_flt, re.M).group(1))
+        scan_line = "[UFW BLOCK] IN=ens7 OUT= MAC=aa SRC=45.141.233.18 DST=198.51.100.1 LEN=40 PROTO=TCP SPT=51234 DPT=30585 WINDOW=1024"
+        self.assertEqual(ufw_re.search(scan_line).group("addr"), "45.141.233.18")
+        self.assertIsNone(ufw_ign.search(scan_line))
+        for benign_port in (80, 443, 123):
+            bline = f"[UFW BLOCK] IN=ens7 OUT= SRC=198.51.100.9 DST=198.51.100.1 PROTO=TCP SPT=50000 DPT={benign_port}"
+            self.assertIsNotNone(ufw_ign.search(bline))
+
+        # 2) npmplus-slow-scan: catches ONLY 444 guard & 443 TLS reject, NEVER normal 200/401/429/451/499
+        slow_cfg = configparser.ConfigParser()
+        slow_cfg.read(fb / "filter-npmplus-slow-scan.conf")
+        slow_pats = [
+            re.compile(line.strip().replace("<ADDR>", r"(?P<addr>[0-9a-fA-F:.]+)"))
+            for line in slow_cfg["Definition"]["failregex"].splitlines()
+            if line.strip()
+        ]
+        def slow_match(text):
+            for pat in slow_pats:
+                m = pat.search(text)
+                if m:
+                    return m.group("addr")
+            return None
+
+        self.assertEqual(slow_match(" peer=45.141.233.18 site=fallback method=GET reason=guard status=444"), "45.141.233.18")
+        self.assertEqual(
+            slow_match(" [info] 866#866: *288 handshake rejected while SSL handshaking, client: 3.76.72.143, server: 0.0.0.0:443"),
+            "3.76.72.143",
+        )
+        for safe_line in (
+            " peer=1.2.3.4 site=api method=POST reason=none status=200",
+            " peer=1.2.3.4 site=api method=POST reason=auth status=401",
+            " peer=1.2.3.4 site=api method=POST reason=none status=429",
+            " peer=1.2.3.4 site=sub method=GET reason=none status=451",
+            " peer=1.2.3.4 site=api method=POST reason=none status=499",
+            " [info] 866#866: *301 client closed connection while SSL handshaking, client: 1.2.3.4, server: 0.0.0.0:443",
+        ):
+            self.assertIsNone(slow_match(safe_line), msg=f"unexpected match on {safe_line}")
+
+        # 3) vpskit-recidive: catches Ban from other jails, never self-loops or matches Unban/Found
+        rec_flt = (fb / "filter-vpskit-recidive.conf").read_text()
+        rec_re = re.compile(re.search(r"^failregex\s*=\s*(.+)$", rec_flt, re.M).group(1).replace("<ADDR>", r"(?P<addr>[0-9a-fA-F:.]+)"))
+        self.assertEqual(rec_re.search(" fail2ban.actions        [456]: NOTICE  [sshd] Ban 85.217.149.65").group("addr"), "85.217.149.65")
+        self.assertEqual(rec_re.search(" fail2ban.actions [456]: NOTICE [ufw-port-scan] Restore Ban 45.141.233.18").group("addr"), "45.141.233.18")
+        for non_hit in (
+            " fail2ban.actions [456]: NOTICE [vpskit-recidive] Ban 85.217.149.65",
+            " fail2ban.actions [456]: NOTICE [sshd] Unban 85.217.149.65",
+            " fail2ban.filter [456]: INFO [sshd] Found 85.217.149.65",
+        ):
+            self.assertIsNone(rec_re.search(non_hit))
+
+        # 4) /24 subnet suggestion excludes ANY /24 with a legitimate IP or already blacklisted
+        events = [
+            ("85.217.149.1", "fw"), ("85.217.149.3", "fw"), ("85.217.149.15", "fw"),
+            ("85.217.149.43", "fw"), ("85.217.149.65", "f2b"), ("85.217.149.65", "fw"),
+            # Another noisy /24 that ALSO has 1 legitimate user IP -> MUST be excluded!
+            ("45.141.233.1", "fw"), ("45.141.233.2", "fw"), ("45.141.233.3", "fw"),
+            ("45.141.233.4", "fw"), ("45.141.233.5", "fw"),
+            # Already blacklisted /24 -> excluded
+            ("91.191.209.1", "fw"), ("91.191.209.2", "fw"), ("91.191.209.3", "fw"),
+            ("91.191.209.4", "fw"), ("91.191.209.5", "fw"),
+        ]
+        ranked = p.suggest_blacklist_subnets(
+            events,
+            safe_ips=["45.141.233.99"],
+            protected_nets=["127.0.0.0/8", "100.64.0.0/10"],
+            existing_blacklist=["91.191.209.0/24"],
+            min_ips=5,
+        )
+        self.assertEqual([r["cidr"] for r in ranked], ["85.217.149.0/24"])
+        self.assertEqual(ranked[0]["distinct_ips"], 5)
+        self.assertEqual(ranked[0]["hits"], 6)
 
 
 if __name__ == "__main__":

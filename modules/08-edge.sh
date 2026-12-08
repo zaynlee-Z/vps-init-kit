@@ -123,7 +123,7 @@ edge_show_bans_pretty() {
 
     echo ""
     if [[ -z "$raw" ]]; then
-        log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / proxy / ssh) 中。"
+        log_ok "当前没有任何 IP 处于边缘封禁集合 (guard / scan / proxy / portscan / recidive / ssh) 中。"
         log_info "提示：HTTP 451 属于地区限制（非封禁，不在此列表）；排查 451 / 444 / 连不上请用 [5] 或 vpskit --diagnose"
         return 0
     fi
@@ -136,11 +136,13 @@ edge_show_bans_pretty() {
         [[ -z "${kind:-}" || -z "${ip:-}" ]] && continue
         total=$((total + 1))
         case "$kind" in
-            guard) label="guard (444 边界扫描拦截)" ;;
-            scan)  label="scan  (401/403 鉴权探测)" ;;
-            proxy) label="proxy (Reality 扫段永久封禁)" ;;
-            ssh)   label="ssh   (SSH 登录爆破拦截)" ;;
-            *)     label="$kind" ;;
+            guard)    label="guard    (444/TLS 边界扫描拦截)" ;;
+            scan)     label="scan     (401/403 鉴权探测)" ;;
+            proxy)    label="proxy    (Reality 扫段永久封禁)" ;;
+            portscan) label="portscan (UFW 随机端口扫段封禁)" ;;
+            recidive) label="recidive (惯犯/慢扫永久封禁)" ;;
+            ssh)      label="ssh      (SSH 登录爆破拦截)" ;;
+            *)        label="$kind" ;;
         esac
         self_tag=""
         if [[ -n "$caller_ip" && "$ip" == "$caller_ip" ]]; then
@@ -713,6 +715,7 @@ _edge_menu_bl() {
         echo "  [1] 添加 IP 或网段到黑名单 (支持单 IP 或 /24 等 CIDR)"
         echo "  [2] 从黑名单移除 IP 或网段"
         echo "  [3] 立即同步黑名单至内核 nftables (--bl sync)"
+        echo "  [4] 扫描高危 /24 网段建议并一键确认拉黑 (--bl suggest，自动排除正常访问段)"
         echo "  [0] 返回上一级"
         echo ""
         prompt_input "请选择黑名单操作" "0" op
@@ -757,6 +760,36 @@ _edge_menu_bl() {
                 ;;
             3|sync)
                 _edge_run_ui --bl sync && log_ok "手工黑名单已同步至内核。"
+                ;;
+            4|suggest)
+                local hours="24" min_ips="5" sug_json="" pick=""
+                prompt_input "统计近多少小时日志" "24" hours
+                prompt_input "同 /24 至少包含多少个不同恶意 IP" "5" min_ips
+                _edge_run_ui --bl suggest --hours "$hours" --min-ips "$min_ips" || continue
+                sug_json="$(edge_cli --bl suggest --hours "$hours" --min-ips "$min_ips" --json 2>/dev/null || echo '[]')"
+                local -a sug_cidrs=()
+                mapfile -t sug_cidrs < <(python3 -c 'import json,sys; print("\n".join(x["cidr"] for x in json.loads(sys.argv[1])))' "$sug_json" 2>/dev/null || true)
+                if (( ${#sug_cidrs[@]} == 0 )); then
+                    continue
+                fi
+                echo ""
+                prompt_input "输入要拉黑的编号（空格分隔如 '1 2'，输入 all 全部拉黑，回车取消）" "" pick
+                [[ -n "$pick" ]] || continue
+                local -a selected_cidrs=()
+                if [[ "$pick" == "all" || "$pick" == "ALL" ]]; then
+                    selected_cidrs=("${sug_cidrs[@]}")
+                else
+                    local tok
+                    for tok in $pick; do
+                        if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#sug_cidrs[@]} )); then
+                            selected_cidrs+=("${sug_cidrs[$((tok - 1))]}")
+                        fi
+                    done
+                fi
+                local cidr_item
+                for cidr_item in "${selected_cidrs[@]}"; do
+                    _edge_run_ui --bl add "$cidr_item" --note "高危/24扫段" || true
+                done
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${op}" ;;

@@ -33,10 +33,13 @@ from edge_policy import (
     parse_bans,
     parse_ip_addr_json,
     parse_ports_env,
+    portscan_drop_rules,
     proxy_drop_rules,
     read_json,
+    recidive_drop_rules,
     require,
     sha,
+    suggest_blacklist_subnets,
     validate_feed,
     whitelist,
     with_site_defaults,
@@ -55,6 +58,9 @@ JAILS = {
     "npmplus-tls-scan": "guard",
     "npmplus-auth-scan": "scan",
     "sui-reality-scan": "proxy",
+    "ufw-port-scan": "portscan",
+    "npmplus-slow-scan": "recidive",
+    "vpskit-recidive": "recidive",
     "sshd": "ssh",
 }
 BAN_KINDS = tuple(dict.fromkeys(JAILS.values()))
@@ -82,6 +88,12 @@ FB = BASE / "templates/srv/fail2ban"
 RESCUE_DEFAULTS = "fail2ban/jail.d/00-vpskit-edge-rescue.conf"
 WHITELIST_DEFAULTS = "fail2ban/jail.d/01-vpskit-edge-whitelist.conf"
 TLS_SCAN_FILTER = "fail2ban/filter.d/npmplus-tls-scan.conf"
+EXTRA_FILTERS = (
+    ("fail2ban/filter.d/npmplus-tls-scan.conf", "filter-npmplus-tls-scan.conf", "npmplus-tls-scan.conf"),
+    ("fail2ban/filter.d/ufw-port-scan.conf", "filter-ufw-port-scan.conf", "ufw-port-scan.conf"),
+    ("fail2ban/filter.d/npmplus-slow-scan.conf", "filter-npmplus-slow-scan.conf", "npmplus-slow-scan.conf"),
+    ("fail2ban/filter.d/vpskit-recidive.conf", "filter-vpskit-recidive.conf", "vpskit-recidive.conf"),
+)
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
     {
@@ -304,12 +316,12 @@ class Edge:
 
     def firewall_snapshot(self, c, rules):
         snapshot = (self.nftdir / "edge.nft").read_text()
-        allowed = (
-            rules,
-            firewall(c, include_manual_block=False),
-            firewall(c, include_proxy=False),
-            firewall(c, include_proxy=False, include_manual_block=False),
-        )
+        allowed = {
+            firewall(c, include_proxy=ipx, include_manual_block=imb, include_extended_bans=ieb)
+            for ipx in (True, False)
+            for imb in (True, False)
+            for ieb in (True, False)
+        }
         require(
             snapshot in allowed,
             "active topology changed; coordinate C2/C3 reconfiguration",
@@ -1206,6 +1218,125 @@ http {
             blocks = self.sync_blacklist()
             print(f"blacklist synced ({len(blocks)} active entries)")
 
+    def bl_suggest(self, *, hours=24, min_ips=5, as_json=False):
+        require(hours > 0 and min_ips > 0, "hours and min_ips must be positive")
+        c = read_json(self.ops / "edge.json", {})
+        protected = self._protected_for_blacklist(c) if c else [
+            ip.ip_network("127.0.0.0/8"),
+            ip.ip_network("100.64.0.0/10"),
+            ip.ip_network("172.16.0.0/12"),
+        ]
+        safe_ips = set()
+        # Exclude current SSH session IP
+        ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+        if ssh:
+            safe_ips.add(ssh[0].removeprefix("::ffff:"))
+        # Exclude manual whitelist entries
+        wl_path = self.ops / "source-whitelist.conf"
+        if wl_path.exists():
+            with contextlib.suppress(ValueError, OSError):
+                gateway = c.get("bridge_gateway", "172.22.0.1") if c else "172.22.0.1"
+                geo_nets, exempt_nets, _ = memberships(
+                    whitelist(wl_path.read_text()), read_json(self.state / "ddns.json", {}), time.time(), gateway
+                )
+                safe_ips.update(geo_nets)
+                safe_ips.update(exempt_nets)
+        existing_bl = []
+        bl_path = self.ops / "source-blacklist.conf"
+        if bl_path.exists():
+            with contextlib.suppress(ValueError, OSError):
+                now = time.time()
+                existing_bl = [
+                    r["source"]
+                    for r in blacklist(bl_path.read_text())
+                    if r["expiry"] is None or r["expiry"] > now
+                ]
+
+        events = []
+        since = f"{hours} hours ago"
+        # 1) Kernel [UFW BLOCK] (ignoring 80/443/123)
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "-k", "--no-pager", "--since", since, "-o", "cat")
+            for line in out.splitlines():
+                if "[UFW BLOCK]" not in line or re.search(r"\bDPT=(?:80|443|123)\b", line):
+                    continue
+                m = re.search(r"\bSRC=([0-9.]+)\b", line)
+                if m:
+                    events.append((m.group(1), "fw"))
+        # 2) SSH accepted -> safe_ips
+        with contextlib.suppress(RuntimeError, OSError):
+            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "-t", "sshd", "-t", "sshd-session")
+            for line in out.splitlines():
+                if "Accepted " in line:
+                    m = re.search(r"\bfrom\s+([0-9.]+)\b", line)
+                    if m:
+                        safe_ips.add(m.group(1))
+        # 3) NPMplus access logs: 2xx/3xx -> safe_ips; 444 guard -> events
+        cutoff = time.time() - hours * 3600
+        for name in ("access", "fallback_access"):
+            lp = self.root / f"srv/logs/npmplus/{name}.log"
+            if not lp.is_file():
+                continue
+            with contextlib.suppress(OSError):
+                for line in lp.read_text(errors="replace").splitlines()[-20000:]:
+                    m = re.match(
+                        r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)\]\s+peer=(\S+)\s+site=\S+\s+method=\S+\s+reason=(\S+)\s+status=(\d{3})$",
+                        line,
+                    )
+                    if not m:
+                        continue
+                    with contextlib.suppress(ValueError):
+                        if datetime.fromisoformat(m.group(1)).timestamp() < cutoff:
+                            continue
+                    peer, reason, status = m.group(2), m.group(3), int(m.group(4))
+                    if 200 <= status < 400:
+                        safe_ips.add(peer)
+                    elif status == 444 and reason == "guard":
+                        events.append((peer, "npm444"))
+        # 4) NPMplus error.log: 443 TLS reject -> events
+        err_log = self.root / "srv/logs/npmplus/error.log"
+        if err_log.is_file():
+            with contextlib.suppress(OSError):
+                for line in err_log.read_text(errors="replace").splitlines()[-20000:]:
+                    if "handshake rejected while SSL handshaking" not in line and "WRONG_VERSION_NUMBER" not in line:
+                        continue
+                    m_ts = re.match(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)", line)
+                    if m_ts:
+                        with contextlib.suppress(ValueError):
+                            if datetime.strptime(m_ts.group(1), "%Y/%m/%d %H:%M:%S").timestamp() < cutoff:
+                                continue
+                    m_ip = re.search(r"client:\s*([0-9.]+),\s*server:\s*\S+:443\b", line)
+                    if m_ip:
+                        events.append((m_ip.group(1), "tls"))
+        # 5) Fail2ban bans -> events
+        f2b_log = self.root / "var/log/fail2ban.log"
+        if f2b_log.is_file():
+            with contextlib.suppress(OSError):
+                for line in f2b_log.read_text(errors="replace").splitlines()[-20000:]:
+                    m = re.search(r"NOTICE\s+\[[^\]]+\]\s+(?:Restore\s+)?Ban\s+([0-9.]+)\s*$", line)
+                    if m:
+                        events.append((m.group(1), "f2b"))
+
+        ranked = suggest_blacklist_subnets(
+            events,
+            safe_ips=safe_ips,
+            protected_nets=protected,
+            existing_blacklist=existing_bl,
+            min_ips=min_ips,
+        )
+        if as_json:
+            print(json.dumps(ranked, ensure_ascii=False))
+            return ranked
+        if not ranked:
+            print(f"近 {hours}h 未发现满足条件（同 /24 恶意 IP >= {min_ips} 且无正常访问）的高危扫描网段。")
+            return ranked
+        print(f"=== 高危扫描 /24 网段建议（近 {hours}h | 同段恶意 IP >= {min_ips} | 已自动排除全部有正常访问/白名单/保护段）===")
+        for idx, row in enumerate(ranked, 1):
+            src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
+            print(f"  [{idx}] {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | 命中 {row['hits']:4d} 次 | 来源: {src_desc}")
+        print("提示：确认无误后可执行 sudo vpskit --bl add <CIDR> --note 高危扫段 永久拉黑，或在边缘菜单 [k] -> [4] 批量勾选。")
+        return ranked
+
     def ticket(self, op, kind, addr, seconds=0, start=None):
         require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")
         addr = str(ip.ip_address(addr))
@@ -1468,7 +1599,8 @@ http {
         # Generated state is deliberately outside overlay()'s numbered backup slots.
         # Install it in the same validated transaction as the jail configuration.
         overlay[self.etc / WHITELIST_DEFAULTS] = self._fail2ban_whitelist_content()
-        overlay[self.etc / TLS_SCAN_FILTER] = (FB / "filter-npmplus-tls-scan.conf").read_bytes()
+        for rel_dst, tpl_name, _ in EXTRA_FILTERS:
+            overlay[self.etc / rel_dst] = (FB / tpl_name).read_bytes()
         previous = {}
         reloading = False
         try:
@@ -1527,29 +1659,42 @@ http {
             atomic(phase, migration)
         if migration.get("phase") == "active" and not migration.get("rescue_backup"):
             self.backup_rescue_default(migration)
-        if migration.get("phase") == "active" and not migration.get("tls_scan_backup"):
-            tls_f = self.etc / TLS_SCAN_FILTER
-            extra_tls = self.state / "legacy-overlay/npmplus-tls-scan.conf"
-            if tls_f.exists():
-                extra_tls.parent.mkdir(mode=0o700, exist_ok=True)
-                atomic(extra_tls, tls_f.read_bytes())
-            else:
-                extra_tls.unlink(missing_ok=True)
-            migration["tls_scan_backup"] = True
-            atomic(phase, migration)
+        if migration.get("phase") == "active":
+            backed = set(migration.get("extra_filter_backups", []))
+            if migration.get("tls_scan_backup"):
+                backed.add("npmplus-tls-scan.conf")
+            updated_bk = False
+            for rel_dst, _, bk_name in EXTRA_FILTERS:
+                if bk_name in backed:
+                    continue
+                dst_f = self.etc / rel_dst
+                extra_f = self.state / "legacy-overlay" / bk_name
+                if dst_f.exists():
+                    extra_f.parent.mkdir(mode=0o700, exist_ok=True)
+                    atomic(extra_f, dst_f.read_bytes())
+                else:
+                    extra_f.unlink(missing_ok=True)
+                backed.add(bk_name)
+                updated_bk = True
+            if updated_bk:
+                migration["extra_filter_backups"] = sorted(backed)
+                migration["tls_scan_backup"] = True
+                atomic(phase, migration)
         # Terse output omits elements, including potentially large DROP lists.
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
         sets = {obj["set"]["name"] for obj in objects if "set" in obj}
         commands = []
         for v in FAMILIES:
-            name = f"f2b_proxy_v{v}"
-            if name not in sets:
-                commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags timeout; }}")
-                commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in proxy_drop_rules(v))
-            mb = f"manual_block_v{v}"
-            if mb not in sets:
-                commands.append(f"add set {TABLE} {mb} {{ type ipv{v}_addr; flags interval; auto-merge; }}")
-                commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in manual_block_drop_rules(v))
+            for set_prefix, flags, rule_fn in (
+                ("f2b_proxy", "flags timeout;", proxy_drop_rules),
+                ("f2b_portscan", "flags timeout;", portscan_drop_rules),
+                ("f2b_recidive", "flags timeout;", recidive_drop_rules),
+                ("manual_block", "flags interval; auto-merge;", manual_block_drop_rules),
+            ):
+                name = f"{set_prefix}_v{v}"
+                if name not in sets:
+                    commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; {flags} }}")
+                    commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in rule_fn(v))
         if commands:
             nft("\n".join(commands))
         bl_path = self.ops / "source-blacklist.conf"
@@ -1561,9 +1706,9 @@ http {
         self.publish_sites(c, with_site_defaults(c))
         if migration.get("phase") == "active":
             self._sync_fail2ban_overlay(upgrade=True)
-            print("sui-reality-scan、npmplus-tls-scan 与手工黑名单集合 (manual_block) 已启用。")
+            print("已启用：sui-reality-scan、npmplus-tls-scan、ufw-port-scan、npmplus-slow-scan、vpskit-recidive 与手工黑名单集合。")
         else:
-            print("已更新封禁集合（含 manual_block）。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入全部规则。")
+            print("已更新封禁集合（含 portscan / recidive / manual_block）。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入全部规则。")
         if self.root == Path("/"):
             with contextlib.suppress(RuntimeError, OSError):
                 launch_sh = run("docker", "exec", "npmplus", "cat", "/usr/local/bin/launch.sh")
@@ -1639,8 +1784,8 @@ http {
                     proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
                     paths.remove(proxy)
                     backups[proxy] = backup / "sui-reality-scan.conf"
-                tls_backup = backup / "npmplus-tls-scan.conf"
-                backups[self.etc / TLS_SCAN_FILTER] = tls_backup
+                for rel_dst, _, bk_name in EXTRA_FILTERS:
+                    backups[self.etc / rel_dst] = backup / bk_name
                 backups.update({p: backup / str(i) for i, p in enumerate(paths)})
                 for p, old in backups.items():
                     if old.exists():
@@ -1668,7 +1813,8 @@ http {
         step(restore_files)
         if force and not (self.state / "legacy-overlay").is_dir():
             step(lambda: (self.etc / WHITELIST_DEFAULTS).unlink(missing_ok=True))
-            step(lambda: (self.etc / TLS_SCAN_FILTER).unlink(missing_ok=True))
+            for rel_dst, _, _ in EXTRA_FILTERS:
+                step(lambda p=self.etc / rel_dst: p.unlink(missing_ok=True))
             for p, content in self.overlay().items():
                 if p.is_file() and p.read_bytes() == content:
                     p.unlink()

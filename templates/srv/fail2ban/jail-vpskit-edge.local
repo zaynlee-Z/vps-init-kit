@@ -59,3 +59,38 @@ action = vpskit-edge[kind=proxy]
 maxretry = 15
 findtime = 20s
 bantime = -1
+
+[ufw-port-scan]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = systemd
+filter = ufw-port-scan
+action = vpskit-edge[kind=portscan]
+maxretry = 15
+findtime = 24h
+bantime = 7d
+bantime.increment = true
+bantime.maxtime = 4w
+
+[npmplus-slow-scan]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = auto
+filter = npmplus-slow-scan
+action = vpskit-edge[kind=recidive]
+logpath = /srv/logs/npmplus/*access.log
+          /srv/logs/npmplus/error.log
+maxretry = 30
+findtime = 24h
+bantime = -1
+
+[vpskit-recidive]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = auto
+filter = vpskit-recidive
+action = vpskit-edge[kind=recidive]
+logpath = /var/log/fail2ban.log
+maxretry = 3
+findtime = 7d
+bantime = -1

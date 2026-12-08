@@ -133,12 +133,26 @@ def proxy_drop_rules(v):
     )
 
 
+def portscan_drop_rules(v):
+    addr = "ip" if v == 4 else "ip6"
+    source = f"{addr} saddr @f2b_portscan_v{v} counter drop"
+    return (
+        f"fib daddr type local tcp dport != @ssh_ports {source}",
+        f"fib daddr type local meta l4proto udp {source}",
+    )
+
+
+def recidive_drop_rules(v):
+    addr = "ip" if v == 4 else "ip6"
+    return (f"{addr} saddr @f2b_recidive_v{v} counter drop",)
+
+
 def manual_block_drop_rules(v):
     addr = "ip" if v == 4 else "ip6"
     return (f"{addr} saddr @manual_block_v{v} counter drop",)
 
 
-def firewall(c, *, include_proxy=True, include_manual_block=True):
+def firewall(c, *, include_proxy=True, include_manual_block=True, include_extended_bans=True):
     sets = [
         nft_set("policy_revision", "mark"),
         nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
@@ -160,13 +174,22 @@ def firewall(c, *, include_proxy=True, include_manual_block=True):
             sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
         if include_manual_block:
             bans.extend("        " + rule for rule in manual_block_drop_rules(v))
-        for jail in ["guard", "scan", "proxy", "ssh"]:
+        jails = ["guard", "scan", "proxy", "portscan", "recidive", "ssh"]
+        for jail in jails:
             if jail == "proxy" and not include_proxy:
+                continue
+            if jail in ("portscan", "recidive") and not include_extended_bans:
                 continue
             name = f"f2b_{jail}_v{v}"
             sets.append(nft_set(name, typ, flags="flags timeout; "))
             if jail == "proxy":
                 bans.extend("        " + rule for rule in proxy_drop_rules(v))
+                continue
+            if jail == "portscan":
+                bans.extend("        " + rule for rule in portscan_drop_rules(v))
+                continue
+            if jail == "recidive":
+                bans.extend("        " + rule for rule in recidive_drop_rules(v))
                 continue
             for proto in ["tcp"] if jail == "ssh" else ["tcp", "udp"]:
                 ports = "ssh_ports" if jail == "ssh" else f"ban_web_{proto}"
@@ -310,6 +333,77 @@ def active_blacklist(records, now, protected_nets=()):
     for v in FAMILIES:
         out.extend(str(n) for n in ip.collapse_addresses(nets_by_fam[v]))
     return out
+
+
+def suggest_blacklist_subnets(
+    events,
+    *,
+    safe_ips=(),
+    protected_nets=(),
+    existing_blacklist=(),
+    min_ips=5,
+):
+    """Aggregate repeated malicious IPv4s into candidate /24 subnets.
+
+    Any /24 overlapping a safe/legitimate IP, protected network, or already
+    covered by existing_blacklist is strictly excluded.
+    """
+    protected = []
+    for p in protected_nets:
+        try:
+            protected.append(ip.ip_network(p, strict=False))
+        except ValueError:
+            continue
+    safe_v4 = set()
+    for s in safe_ips:
+        try:
+            net = ip.ip_network(s, strict=False)
+            if net.version == 4:
+                protected.append(net)
+                if net.num_addresses == 1:
+                    safe_v4.add(net.network_address)
+        except ValueError:
+            continue
+    existing_v4 = []
+    for b in existing_blacklist:
+        try:
+            net = ip.ip_network(b, strict=False)
+            if net.version == 4:
+                existing_v4.append(net)
+        except ValueError:
+            continue
+
+    buckets = {}
+    for addr_str, tag in events:
+        try:
+            addr = ip.ip_address(addr_str)
+        except ValueError:
+            continue
+        if addr.version != 4 or not addr.is_global or addr in safe_v4:
+            continue
+        subnet = ip.ip_network(f"{addr}/24", strict=False)
+        if any(p.version == 4 and subnet.overlaps(p) for p in protected):
+            continue
+        if any(subnet.subnet_of(ex) for ex in existing_v4):
+            continue
+        entry = buckets.setdefault(str(subnet), {"ips": set(), "hits": 0, "sources": {}})
+        entry["ips"].add(str(addr))
+        entry["hits"] += 1
+        entry["sources"][tag] = entry["sources"].get(tag, 0) + 1
+
+    ranked = []
+    for cidr, info in buckets.items():
+        if len(info["ips"]) >= min_ips:
+            ranked.append(
+                dict(
+                    cidr=cidr,
+                    distinct_ips=len(info["ips"]),
+                    hits=info["hits"],
+                    sources=dict(sorted(info["sources"].items(), key=lambda kv: (-kv[1], kv[0]))),
+                )
+            )
+    ranked.sort(key=lambda r: (-r["distinct_ips"], -r["hits"], r["cidr"]))
+    return ranked
 
 
 def resolve(name):

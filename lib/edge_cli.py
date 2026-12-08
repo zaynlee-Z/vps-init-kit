@@ -31,7 +31,7 @@ def main(argv):
         parser.add_argument("--finish", action="store_true")
     elif action == "edge-ticket":
         parser.add_argument("op", choices=["ban", "unban"])
-        parser.add_argument("kind", choices=["ssh", "guard", "scan", "proxy"])
+        parser.add_argument("kind", choices=["ssh", "guard", "scan", "proxy", "portscan", "recidive"])
         parser.add_argument("address")
         parser.add_argument("seconds", type=int, nargs="?", default=0)
         parser.add_argument("start", type=float, nargs="?")
@@ -72,6 +72,10 @@ def main(argv):
         del_p.add_argument("source")
         del_p.add_argument("--no-sync", action="store_true")
         sub.add_parser("sync")
+        sug_p = sub.add_parser("suggest")
+        sug_p.add_argument("--hours", type=int, default=24)
+        sug_p.add_argument("--min-ips", type=int, default=5)
+        sug_p.add_argument("--json", action="store_true")
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
@@ -202,14 +206,17 @@ def main(argv):
                 not getattr(args, "no_sync", False),
             )
         elif action == "bl":
-            edge.bl(
-                args.op,
-                getattr(args, "source", None),
-                getattr(args, "days", None),
-                getattr(args, "expires", None),
-                getattr(args, "note", ""),
-                not getattr(args, "no_sync", False),
-            )
+            if args.op == "suggest":
+                edge.bl_suggest(hours=args.hours, min_ips=args.min_ips, as_json=args.json)
+            else:
+                edge.bl(
+                    args.op,
+                    getattr(args, "source", None),
+                    getattr(args, "days", None),
+                    getattr(args, "expires", None),
+                    getattr(args, "note", ""),
+                    not getattr(args, "no_sync", False),
+                )
         elif action == "geo":
             edge.geo(args.op, getattr(args, "countries", ()), not getattr(args, "no_sync", False))
         else:
