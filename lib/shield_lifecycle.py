@@ -91,30 +91,42 @@ def panel_origin(domain):
     return f"https://ops-kit.{domain.lower()}"
 
 
+@contextmanager
+def managed_directory(path, owner, *, create=True):
+    if create:
+        # Missing parents must also be traversable by the unprivileged service.
+        previous = os.umask(0o022)
+        try:
+            path.mkdir(mode=0o755, parents=True, exist_ok=True)
+        finally:
+            os.umask(previous)
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(fd)
+        require(directory.st_uid == owner[0] and not directory.st_mode & 0o022,
+                f"unsafe Shield directory: {path}")
+        if create and stat.S_IMODE(directory.st_mode) != 0o755:
+            os.fchmod(fd, 0o755)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def managed_file(path, data, owner):
     if data is None:
-        try:
-            path.parent.lstat()
-        except FileNotFoundError:
-            return False
-    else:
-        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    directory = path.parent.lstat()
-    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == owner[0] and
-            not directory.st_mode & 0o022, f"unsafe Shield configuration directory: {path.parent}")
-    try:
-        attrs = path.lstat()
-    except FileNotFoundError:
-        attrs = None
-    if data is None:
-        path.unlink(missing_ok=True)
-        return attrs is not None
-    if (attrs is not None and stat.S_ISREG(attrs.st_mode) and
-            (attrs.st_uid, attrs.st_gid) == owner and
-            stat.S_IMODE(attrs.st_mode) == 0o644 and path.read_text() == data):
+        with suppress(FileNotFoundError):
+            with managed_directory(path.parent, owner, create=False):
+                path.unlink()
+                return True
         return False
-    atomic(path, data, 0o644, owner=owner)
-    return True
+    with managed_directory(path.parent, owner):
+        with suppress(FileNotFoundError):
+            attrs = path.lstat()
+            if (stat.S_ISREG(attrs.st_mode) and (attrs.st_uid, attrs.st_gid) == owner and
+                    stat.S_IMODE(attrs.st_mode) == 0o644 and path.read_text() == data):
+                return False
+        atomic(path, data, 0o644, owner=owner)
+        return True
 
 
 def proxy_group_config(group):
@@ -130,16 +142,9 @@ def config_owner(root):
 @contextmanager
 def proxy_lock(root, owner):
     path = root / PROXY_ENV.relative_to("/")
-    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        directory = os.fstat(fd)
-        require(directory.st_uid == owner[0] and not directory.st_mode & 0o022,
-                f"unsafe Shield configuration directory: {path.parent}")
+    with managed_directory(path.parent, owner) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield path
-    finally:
-        os.close(fd)
 
 
 def write_proxy_config(root, origin, proxy_uid, proxy_gid=None, *, default=False):
@@ -253,9 +258,8 @@ def install(root=Path("/")):
         changed = managed_file(root / NPM_TIMEZONE_ENV.relative_to("/"), npm_timezone_config(root), owner) or changed
 
     runtime = root / RUNTIME.relative_to("/")
-    runtime.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if root == Path("/"):
-        check_mode(runtime, 0, 0o755)
+    with managed_directory(runtime, owner):
+        check_mode(runtime, owner[0], 0o755, kind=stat.S_ISDIR)
     files = [(p.relative_to(BASE), p.read_bytes()) for p in release_files()]
     digest = hashlib.sha256()
     for path, data in files:
@@ -381,25 +385,25 @@ def audit_proxy_group(run, unit_dir, gid):
         require(str(gid) in groups, "Shield proxy group is missing from the loaded systemd unit")
 
 
-def audit_web(runtime):
+def audit_web(runtime, *, uid=0):
     current = runtime / "current"
-    check_mode(runtime, 0, 0o755, kind=stat.S_ISDIR)
+    check_mode(runtime, uid, 0o755, kind=stat.S_ISDIR)
     attrs = current.lstat()
     release = current.readlink()
-    require(attrs.st_uid == 0 and len(release.parts) == 1 and current.resolve().parent == runtime,
+    require(attrs.st_uid == uid and len(release.parts) == 1 and current.resolve().parent == runtime,
             "Shield release link drift")
-    check_mode(current.resolve(), 0, 0o755, kind=stat.S_ISDIR)
+    check_mode(current.resolve(), uid, 0o755, kind=stat.S_ISDIR)
     folder = current.resolve()
     for part in WEB_ROOT.parts:
         folder /= part
-        check_mode(folder, 0, 0o755, kind=stat.S_ISDIR)
+        check_mode(folder, uid, 0o755, kind=stat.S_ISDIR)
     assets = (BASE / WEB_ROOT).rglob("*")
     for source in assets:
         path = folder / source.relative_to(BASE / WEB_ROOT)
         if source.is_dir():
-            check_mode(path, 0, 0o755, kind=stat.S_ISDIR)
+            check_mode(path, uid, 0o755, kind=stat.S_ISDIR)
         else:
-            check_mode(path, 0, 0o644, kind=stat.S_ISREG)
+            check_mode(path, uid, 0o644, kind=stat.S_ISREG)
             require(path.read_bytes() == source.read_bytes(), f"Shield static asset drift: {path.name}")
 
 

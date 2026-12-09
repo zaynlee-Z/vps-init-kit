@@ -1,6 +1,7 @@
 """Offline validation of the Shield backend, web release, and toolbox integration."""
 
 import asyncio
+from contextlib import closing
 import configparser
 from datetime import datetime, timezone
 import gzip
@@ -958,6 +959,82 @@ class IntegrationTests(Workspace, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("broker", result.stdout)
         self.assertIn("audit-log", result.stdout)
+
+    def test_install_restores_public_directory_modes_under_restrictive_umask(self):
+        runtime = self.root / lifecycle.RUNTIME.relative_to("/")
+        proxy_dir = self.root / lifecycle.PROXY_ENV.parent.relative_to("/")
+        dropin_dir = self.root / "etc/systemd/system" / lifecycle.PROXY_GROUP.parent
+        for mask in (0o027, 0o077):
+            with self.subTest(umask=oct(mask)):
+                previous = os.umask(mask)
+                try:
+                    lifecycle.write_proxy_config(self.root, "https://ops-kit.example.org", 20550, 20551)
+                    self.assertEqual(install(self.root), mask == 0o027)
+                    self.assertEqual(os.umask(mask), mask)
+                    for directory in (runtime, proxy_dir, dropin_dir):
+                        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+                    lifecycle.audit_web(runtime, uid=os.geteuid())
+                    # Simulate directories left by the old installer before upgrading.
+                    for directory in (runtime, proxy_dir, dropin_dir):
+                        directory.chmod(0o750)
+                finally:
+                    os.umask(previous)
+
+    def test_ssh_enroll_keeps_root_data_private_under_shell_umask(self):
+        root_data = self.root / "broker"
+        uid = os.geteuid()
+        check_mode = lifecycle.check_mode
+        enroll = Auth.enroll
+        sidecars = {name + suffix for name in ("auth.sqlite3", "ledger.sqlite3")
+                    for suffix in ("-wal", "-shm")}
+
+        def assert_private_files():
+            for path in root_data.iterdir():
+                check_mode(path, uid, 0o600, kind=stat.S_ISREG)
+
+        def check_enrollment(auth, *args, **kwargs):
+            codes = enroll(auth, *args, **kwargs)
+            names = {path.name for path in root_data.iterdir()}
+            self.assertTrue(sidecars | {"ssh.lock"} <= names)
+            self.assertEqual(os.umask(0o077), 0o077)
+            assert_private_files()
+            return codes
+
+        previous = os.umask(0o022)
+        try:
+            with (patch.object(shield_cli, "ROOT_DATA", root_data),
+                  patch.object(shield_cli, "os", wraps=os) as cli_os,
+                  patch.object(shield_cli, "check_mode", side_effect=
+                               lambda path, _uid, mode, **kwargs: check_mode(path, uid, mode, **kwargs)),
+                  patch.object(shield_cli.sys.stdin, "isatty", return_value=True),
+                  patch.object(shield_cli, "_password", return_value=PASSWORD),
+                  patch.object(shield_cli, "enrollment_seed", return_value=(SEED, -1)),
+                  patch.object(Auth, "enroll", autospec=True, side_effect=check_enrollment) as enroll_call,
+                  patch("builtins.print")):
+                cli_os.geteuid.return_value = 0
+                shield_cli.ssh_action("enroll", SimpleNamespace())
+                enroll_call.assert_called_once()
+            self.assertEqual(os.umask(0o022), 0o022)
+            self.assertTrue((root_data / "ssh.lock").is_file())
+            assert_private_files()
+        finally:
+            os.umask(previous)
+
+    def test_database_open_repairs_existing_wal_and_shm_modes(self):
+        previous = os.umask(0o022)
+        try:
+            for database in (Auth, Store):
+                with self.subTest(database=database.__name__):
+                    path = self.root / (database.__name__ + ".sqlite3")
+                    with closing(database(path)):
+                        sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+                        for sidecar in sidecars:
+                            sidecar.chmod(0o644)
+                        with closing(database(path)):
+                            for sidecar in sidecars:
+                                lifecycle.check_mode(sidecar, os.geteuid(), 0o600, kind=stat.S_ISREG)
+        finally:
+            os.umask(previous)
 
     def test_gateway_template_routing_and_guard_logging(self):
         templates = ROOT / "templates/srv"

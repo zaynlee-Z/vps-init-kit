@@ -14,7 +14,7 @@ from threading import RLock
 import time
 from urllib.parse import quote, urlencode
 
-from shield_store import address, canonical, private_file
+from shield_store import address, canonical, private_file, private_wal_files
 
 PASSWORD_ROUNDS = 600_000
 IDLE_SECONDS = 1800
@@ -96,11 +96,17 @@ class Auth:
     def __init__(self, path, *, clock=time.time):
         path = Path(path)
         private_file(path)
+        private_wal_files(path)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=5)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        self.db.executescript(SCHEMA)
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.executescript(SCHEMA)
+            private_wal_files(path)
+        except Exception:
+            self.db.close()
+            raise
         self.clock = clock
         self.lock = RLock()
 

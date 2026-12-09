@@ -1,7 +1,7 @@
 """Bounded event storage and an authenticated, append-only operation ledger."""
 
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 import fcntl
 from functools import wraps
@@ -131,16 +131,26 @@ def network(value, *, strict=True):
     return net
 
 
-def private_file(path):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+def private_file(path, *, create=True):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
-            raise PermissionError("expected a private database owned by the service")
-        os.fchmod(fd, 0o600)
+            raise PermissionError(f"expected a private file owned by the service: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+
+
+def private_wal_files(path):
+    for suffix in ("-wal", "-shm"):
+        with suppress(FileNotFoundError):
+            private_file(path.with_name(path.name + suffix), create=False)
 
 
 def database_usage(path):
@@ -181,6 +191,7 @@ class Store:
         self.clock = clock
         self.lock = RLock()
         private_file(self.path)
+        private_wal_files(self.path)
         self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=5)
         self.db.row_factory = sqlite3.Row
         try:
@@ -195,6 +206,7 @@ class Store:
             pages = self.db.execute("PRAGMA page_count").fetchone()[0]
             reserve = min(hard_limit // 4, 2 * 1024 ** 2)
             self.db.execute(f"PRAGMA max_page_count={max(pages, (hard_limit - reserve) // page_size)}")
+            private_wal_files(self.path)
         except Exception:
             self.db.close()
             raise

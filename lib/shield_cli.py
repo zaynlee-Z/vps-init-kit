@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import timezone
 import getpass
 import os
@@ -27,7 +27,16 @@ from shield_lifecycle import (BROKER_SOCKET, PANEL_SOCKET, ROOT_DATA, ENABLED_UN
                               RUNTIME, UNITS, WEB_ROOT, audit, check_mode, install, npm_timezone_name, panel_origin, proxy_settings,
                               refresh, restart_configured_proxy, service_user, srv_domain, stop, write_proxy_config)
 from shield_qr import terminal_qr
-from shield_store import DEFAULT_DB, Store, canonical
+from shield_store import DEFAULT_DB, Store, canonical, private_file
+
+
+@contextmanager
+def private_umask():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
 
 
 def private_root():
@@ -69,65 +78,58 @@ def enrollment_seed():
 
 def ssh_action(action, args):
     require(sys.stdin.isatty() or action == "status", "SSH 恢复须在本地终端或 SSH TTY 执行")
-    private_root()
-    path = ROOT_DATA / "auth.sqlite3"
-    if action == "status" and not path.exists():
-        print(canonical({"enrolled": False}))
-        return
-    with lock(ROOT_DATA / "ssh.lock"):
+    with private_umask(), ExitStack() as resources:
+        private_root()
+        path = ROOT_DATA / "auth.sqlite3"
+        if action == "status" and not path.exists():
+            print(canonical({"enrolled": False}))
+            return
+        lock_path = ROOT_DATA / "ssh.lock"
+        private_file(lock_path)
+        resources.enter_context(lock(lock_path))
         if action == "status":
-            auth = Auth(path)
-            try:
+            with closing(Auth(path)) as auth:
                 print(canonical(auth.ssh_status()))
-            finally:
-                auth.close()
             return
         value = _password() if action in ("enroll", "reset-password") else None
         seed, counter = enrollment_seed() if action in ("enroll", "reset-2fa") else (None, -1)
         key = signing_key(create=action == "enroll")
-        auth = Auth(path)
-        ledger = Store(ROOT_DATA / "ledger.sqlite3", audit_key=key)
+        auth = resources.enter_context(closing(Auth(path)))
+        ledger = resources.enter_context(closing(Store(ROOT_DATA / "ledger.sqlite3", audit_key=key)))
         target = args.ip if action == "unlock" and args.ip else ""
+        require(ledger.verify_audit_chain(), "audit verification failed")
+        entry = ledger.record_operation("ssh." + action, target, "local-root", "pending")
         try:
-            require(ledger.verify_audit_chain(), "audit verification failed")
-            entry = ledger.record_operation("ssh." + action, target, "local-root", "pending")
-            try:
-                codes = None
-                if action == "enroll":
-                    codes = auth.enroll(value, seed, initial_counter=counter)
-                elif action == "reset-password":
-                    auth.ssh_reset_password(value)
-                elif action == "reset-2fa":
-                    codes = auth.ssh_reset_2fa(seed, initial_counter=counter)
-                elif action == "revoke-sessions":
-                    auth.ssh_revoke_sessions()
-                else:
-                    auth.ssh_unlock(target or None)
-            except (OSError, ValueError, sqlite3.Error):
-                ledger.record_operation("ssh." + action, target, "local-root", "failed", operation=entry)
-                raise
-            if codes:
-                print("一次性恢复码，请离线保存")
-                print("\n".join(codes))
-            ledger.record_operation("ssh." + action, target, "local-root", "applied", operation=entry)
-        finally:
-            ledger.close()
-            auth.close()
+            codes = None
+            if action == "enroll":
+                codes = auth.enroll(value, seed, initial_counter=counter)
+            elif action == "reset-password":
+                auth.ssh_reset_password(value)
+            elif action == "reset-2fa":
+                codes = auth.ssh_reset_2fa(seed, initial_counter=counter)
+            elif action == "revoke-sessions":
+                auth.ssh_revoke_sessions()
+            else:
+                auth.ssh_unlock(target or None)
+        except (OSError, ValueError, sqlite3.Error):
+            ledger.record_operation("ssh." + action, target, "local-root", "failed", operation=entry)
+            raise
+        if codes:
+            print("一次性恢复码，请离线保存")
+            print("\n".join(codes))
+        ledger.record_operation("ssh." + action, target, "local-root", "applied", operation=entry)
 
 
 async def run_broker(args):
     require(os.geteuid() == 0, "root required")
-    key = signing_key()
-    auth = Auth(ROOT_DATA / "auth.sqlite3")
-    ledger = Store(ROOT_DATA / "ledger.sqlite3", audit_key=key)
-    try:
+    with private_umask(), ExitStack() as resources:
+        key = signing_key()
+        auth = resources.enter_context(closing(Auth(ROOT_DATA / "auth.sqlite3")))
+        ledger = resources.enter_context(closing(Store(ROOT_DATA / "ledger.sqlite3", audit_key=key)))
         ledger.maintain_ledger()
         uids = args.allow_uid or [service_user().pw_uid]
         broker = Broker(Edge(Path("/")), auth, ledger, allowed_uids=uids, path=args.socket, idle=args.idle)
         await broker.run(activation_socket(args.socket), termination_event())
-    finally:
-        ledger.close()
-        auth.close()
 
 
 def host_timezone():
