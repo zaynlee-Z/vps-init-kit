@@ -5,17 +5,20 @@ import contextlib
 from datetime import datetime, timezone
 import fcntl
 import gzip
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import shutil
 import re
+import stat
 import subprocess
 import sys
 import time
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from edge_access_log import LEGACY_FORMAT, NPM_ACCESS_LOG, RAW_ACCESS_LOGS, SERVICE_FORMAT, SERVICE_SLUG, access_service
 from edge_policy import (
     BASE,
     TPL,
@@ -43,6 +46,7 @@ from edge_policy import (
     read_json,
     recidive_drop_rules,
     require,
+    resolve,
     sha,
     suggest_blacklist_subnets,
     validate_feed,
@@ -56,6 +60,7 @@ TABLE = "inet vpskit_edge"
 MOUNT = "/etc/vpskit-edge"
 MMDB_MOUNT = "/etc/vpskit-geoip"
 ACTIVE_SOCK = "/run/vpskit-edge-active.sock"
+NPM_MAIN_CONF = "/usr/local/nginx/conf/nginx.conf"
 LEGACY_ACTIVE_SOCK = "/tmp/vpskit-edge-active.sock"
 CANDIDATE_SOCK = "/tmp/vpskit-edge-candidate.sock"
 JAILS = {
@@ -128,11 +133,6 @@ SSH_INTRUSION_LOG = re.compile(
 SSH_PROBE_LOG = re.compile(r"Unable to negotiate|Did not receive identification|banner exchange|maximum authentication", re.I)
 SSH_PEER_LOG = re.compile(r"\b(?:from\s+|by\s+|with\s+|rhost=)([\da-f:.]+)(?=\s|$)", re.I)
 SUI_PEER_LOG = re.compile(r"\bfrom\s+(\[[\da-f:.]+\]|[\d.]+):\d+\b", re.I)
-NPM_ACCESS_LOG = re.compile(
-    r"^\[(?P<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d))\]\s+"
-    r"peer=(?P<ip>\S+)\s+site=(?P<site>\S+)\s+method=(?P<method>\S+)\s+"
-    r"reason=(?P<reason>\S+)\s+status=(?P<status>\d{3})$"
-)
 NPM_PROTOCOL_LOG = re.compile(
     r"^(?P<time>\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)\s+\[\w+\]\s+\d+#\d+:\s+\*\d+\s+"
     r"(?:handshake rejected while SSL handshaking|SSL_do_handshake\(\) failed \([^)]*WRONG_VERSION_NUMBER[^)]*\)"
@@ -150,14 +150,14 @@ def in_networks(addr, nets):
     return any(addr in net for net in nets)
 
 
-def run(*args, data=None):
+def run(*args, data=None, timeout=90):
     try:
         p = subprocess.run(
             args,
             input=data,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=timeout,
             env=dict(os.environ, LC_ALL="C"),
         )
     except subprocess.TimeoutExpired:
@@ -170,6 +170,38 @@ def run(*args, data=None):
 
 def npm_nginx(*args):
     return run("docker", "exec", "npmplus", "sh", "-ceu", NPM_NGINX_SH, "sh", *args)
+
+
+def switch_access_log(enable):
+    """Change only the exact managed format and reload workers in place."""
+    before, after = (LEGACY_FORMAT, SERVICE_FORMAT) if enable else (SERVICE_FORMAT, LEGACY_FORMAT)
+    text = run("docker", "exec", "npmplus", "cat", NPM_MAIN_CONF)
+    pattern = r"(?m)^([ \t]*log_format alog ')" + re.escape(before) + r"(';[ \t]*)$"
+    updated, count = re.subn(pattern, lambda m: m[1] + after + m[2], text)
+    if not count:
+        return False
+    require(count == 1, "ambiguous managed alog configuration")
+    staged = NPM_MAIN_CONF + ".vpskit-service"
+
+    def stage(content):
+        run("docker", "exec", "npmplus", "cp", "-p", NPM_MAIN_CONF, staged)
+        run("docker", "exec", "-i", "npmplus", "tee", staged, data=content)
+
+    try:
+        stage(updated)
+        npm_nginx("-t", "-c", staged)
+        run("docker", "exec", "npmplus", "mv", "-f", staged, NPM_MAIN_CONF)
+        try:
+            npm_nginx("-s", "reload")
+        except (RuntimeError, OSError):
+            stage(text)
+            run("docker", "exec", "npmplus", "mv", "-f", staged, NPM_MAIN_CONF)
+            npm_nginx("-s", "reload")
+            raise
+    finally:
+        with contextlib.suppress(RuntimeError, OSError):
+            run("docker", "exec", "npmplus", "rm", "-f", staged)
+    return True
 
 
 def nft(batch, check=False):
@@ -262,6 +294,31 @@ def switch_link(link, target):
     os.replace(new, link)
 
 
+DEFAULT_SERVICES = {
+    "api": "cpa-api", "ops-cpa": "cpa-admin", "ops-dg": "dockge",
+    "ops-npm": "npmplus", "ops-sui": "s-ui", "sub": "s-ui-sub",
+    "boost": "subboost", "status": "komari", "pan": "filebrowser",
+    "vault": "vaultwarden", "ops-shield": "vpskit-shield",
+    "dockge": "dockge", "npmplus": "npmplus", "komari": "komari",
+    "filebrowser": "filebrowser", "vaultwarden": "vaultwarden", "shield": "vpskit-shield",
+}
+
+
+def service_map(domain, sites):
+    services = {f"{prefix}.{domain.lower()}": service for prefix, service in DEFAULT_SERVICES.items()}
+    for host, role in sites.items():
+        label = host.lower().split(".")[0]
+        if role == "fallback":
+            services[host.lower()] = "fallback"
+        elif host.lower() == f"ops-kit.{domain.lower()}" and role == "admin":
+            services[host.lower()] = "vpskit-shield"
+        elif host.lower() not in services:
+            services[host.lower()] = DEFAULT_SERVICES.get(
+                label, label if re.fullmatch(SERVICE_SLUG, label) else "unknown"
+            )
+    return services
+
+
 def base_http(domain, admins, fallbacks, business=None, *, status_guard=True):
     role_map = business or {}
     sites = {}
@@ -277,6 +334,7 @@ def base_http(domain, admins, fallbacks, business=None, *, status_guard=True):
         .read_text()
         .replace("__GUARD_SITES__", "fallback|admin|api|sub|status" if status_guard else "fallback|admin|api|sub")
         .replace("__SITES__", "\n    ".join(f'"{k}" {v};' for k, v in sites.items()))
+        .replace("__SERVICES__", "\n    ".join(f'"{k}" {v};' for k, v in service_map(domain, sites).items()))
     )
 
 
@@ -286,6 +344,10 @@ def site_http(c):
         {role: role_sites(c, role) for role in PUBLIC_ROLES},
         status_guard=c.get("site_defaults_version", 1) >= 2,
     )
+
+
+def legacy_site_http(site):
+    return re.sub(r"(?ms)^map \$server_name \$vpskit_service \{.*?^}\n", "", site)
 
 
 class Edge:
@@ -334,11 +396,11 @@ class Edge:
                 site = site_http(c)
             else:
                 require(DNS_NAME.fullmatch(domain), "invalid site domain")
-                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"], ["_", "localhost"])
+                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm", "ops-kit"], ["_", "localhost"])
             rules = firewall(c) if c else None
             if active:
                 require(
-                    c and self.ng.joinpath("http-base.conf").read_text() == site,
+                    c and self.ng.joinpath("http-base.conf").read_text() in (site, legacy_site_http(site)),
                     "active topology changed; coordinate C2/C3 reconfiguration",
                 )
                 snapshot = self.firewall_snapshot(c, rules)
@@ -380,8 +442,9 @@ class Edge:
     def publish_sites(self, old, updated):
         base = self.ng / "http-base.conf"
         before, after = site_http(old), site_http(updated)
-        require(base.read_text() in (before, after), "http-base.conf differs from edge.json")
-        if before == after:
+        previous = base.read_text()
+        require(previous in (before, after, legacy_site_http(before)), "http-base.conf differs from edge.json")
+        if previous == after:
             if old != updated:
                 atomic(self.ops / "edge.json", updated)
             return
@@ -395,7 +458,7 @@ class Edge:
                 npm_nginx("-s", "reload")
             atomic(self.ops / "edge.json", updated)
         except Exception:
-            atomic(base, before, 0o644)
+            atomic(base, previous, 0o644)
             if reload_attempted:
                 npm_nginx("-t")
                 npm_nginx("-s", "reload")
@@ -403,18 +466,19 @@ class Edge:
 
     def sites(self, op, name=None, role=None):
         c = self.conf()
-        updated = with_site_defaults(c) if op != "list" else c
-        roles = {r: role_sites(updated, r) for r in (*PUBLIC_ROLES, "admin")}
         domain = c["domain"]
         if op == "list":
-            for r, names in roles.items():
-                for n in names:
+            for r in (*PUBLIC_ROLES, "admin"):
+                for n in role_sites(c, r):
                     print(r, site_host(n, domain))
             return
         require(not (self.state / "rollback.json").exists(), "rollback pending")
         host = site_host(name, domain).lower()
         require(DNS_NAME.fullmatch(host), "请输入 DNS 主机名或子域名前缀")
         require(host not in {n.lower() for n in c["fallback_names"]}, "reserved fallback name")
+        # An existing public assignment can be deleted before reserving ops-kit.
+        updated = c if op == "del" and host == f"ops-kit.{domain.lower()}" else with_site_defaults(c)
+        roles = {r: role_sites(updated, r) for r in (*PUBLIC_ROLES, "admin")}
         owners = {r for r, names in roles.items() if any(site_host(n, domain).lower() == host for n in names)}
         require("admin" not in owners, "admin sites use the dedicated rescue configuration")
         if op == "add":
@@ -423,10 +487,12 @@ class Edge:
                 updated = dict(updated, **{f"{role}_sites": [*roles[role], host]})
         else:
             require(len(owners) == 1, "domain missing or assigned to multiple roles")
-            role = owners.pop()
+            owner = owners.pop()
+            require(role is None or role == owner, "site role does not match")
+            role = owner
             remaining = [n for n in roles[role] if site_host(n, domain).lower() != host]
             updated = dict(updated, **{f"{role}_sites": remaining})
-        self.publish_sites(c, config(updated))
+        self.publish_sites(c, config(with_site_defaults(updated)))
         print(role, host, "已登记" if op == "add" else "已移除")
         if op == "add":
             print("地区策略须在该 NPMplus Proxy Host 的 Advanced 中包含 include /etc/vpskit-edge/ordinary.conf;")
@@ -551,6 +617,9 @@ class Edge:
         if self.root == Path("/"):
             os.chown(cfg_path, 0, 0)
         self.render(cfg_path)
+        from shield_lifecycle import render_gateway
+
+        render_gateway(self.root, cfg["domain"])
         if install_units:
             unit_dst = self.etc / "systemd/system"
             unit_dst.mkdir(parents=True, exist_ok=True)
@@ -857,19 +926,44 @@ http {
         atomic(self.state / "policy.json", prev)
         return ver
 
-    def with_probes(self, c, codes):
+    def with_probes(self, c, codes, geo=()):
         c = dict(c)
+        excluded = sorted(map(ip.ip_network, (*geo, c["bridge_gateway"])),
+                          key=lambda net: (net.version, int(net.network_address)))
+
+        def usable(addr, country, matches):
+            return country in matches and not in_networks(ip.ip_address(addr), excluded)
+
+        def pick(samples, matches):
+            for country, addr in samples:
+                if usable(addr, country, matches):
+                    return [addr, country]
+            from shield_geo import CountryDB
+
+            path = self.ops / "Country.mmdb"
+            if path.is_file():
+                try:
+                    database = CountryDB(path)
+                    try:
+                        return database.probe_address(matches, excluded)
+                    finally:
+                        database.close()
+                except (KeyError, IndexError, AttributeError, TypeError) as error:
+                    raise ValueError("cannot read country probe from Country.mmdb") from error
+            return None
+
+        denied = set(codes)
         allow_ip, allow_country = c["allow_probe"]
-        if allow_country in codes:
-            pick = next(([addr, cc] for cc, addr in PROBE_POOL if cc not in codes), None)
-            require(pick, "no allowed country available for probe")
-            c["allow_probe"] = pick
+        if not usable(allow_ip, allow_country, ISO - denied):
+            sample = pick(PROBE_POOL, ISO - denied)
+            require(sample, "no allowed country available for probe")
+            c["allow_probe"] = sample
         if codes:
             deny_ip, deny_country = c["deny_probe"]
-            if deny_country not in codes:
-                pick = next(([addr, cc] for cc, addr in PROBE_POOL if cc in codes), None)
-                require(pick, "add a matching deny_probe in edge.json for this country list")
-                c["deny_probe"] = pick
+            if not usable(deny_ip, deny_country, denied):
+                sample = pick(PROBE_POOL, denied)
+                require(sample, "add a matching deny_probe in edge.json for this country list")
+                c["deny_probe"] = sample
         return c
 
     def preview_policy(self):
@@ -880,7 +974,7 @@ http {
             records, read_json(self.state / "ddns.json", {}), time.time(), c["bridge_gateway"]
         )
         version, probes = self.version(
-            self.with_probes(c, codes), codes, geo, (self.ops / "Country.mmdb").read_bytes()
+            self.with_probes(c, codes, geo), codes, geo, (self.ops / "Country.mmdb").read_bytes()
         )
         self.candidate(version, probes)
         print("candidate", version, " ".join(name for name, *_ in probes))
@@ -936,7 +1030,7 @@ http {
             recovery, old_probes = self.version(prev["config"], prev["countries"], retained, backup)
         try:
             db = (self.ops / "Country.mmdb").read_bytes()
-            eff = self.with_probes(c, codes)
+            eff = self.with_probes(c, codes, geo)
             version, probes = self.version(eff, codes, geo, db)
             atomic(journal, dict(stage="probe", desired=version))
             grant += revision_batch(version)
@@ -985,6 +1079,7 @@ http {
             atomic(journal, dict(stage="last-good", error=str(e), active=recovery))
             self._sync_fail2ban_whitelist(retained if prev else [])
             raise
+        switch_link(self.databases / "current.mmdb", sha(db) + ".mmdb")
         self._sync_fail2ban_whitelist(geo)
         keep = {version, recovery, BOOT}
         for child in self.ng.iterdir():
@@ -1108,6 +1203,8 @@ http {
         require(norm and all(c in ISO for c in norm), "invalid ISO country code")
         if op == "allow-only":
             lines_out = [f"!{c}" for c in sorted(set(norm))]
+        elif op == "set-deny":
+            lines_out = sorted(set(norm))
         elif op == "deny":
             if allow_only:
                 allowed = {x[1:] for x in items} - set(norm)
@@ -1147,6 +1244,118 @@ http {
             )
             return geo
         return []
+
+    def shield_block_check(self, caller, *, require_access_logs=False):
+        """Collect authoritative protections once for a Shield publication."""
+        c = self.conf()
+        networks = [*PROTECTED, *self.protected(c), ip.ip_network(c["bridge_gateway"]), ip.ip_network(caller)]
+        records = whitelist((self.ops / "source-whitelist.conf").read_text())
+
+        def strict_lookup(name):
+            status, answers = resolve(name)
+            require(status != "temporary", "cannot validate an active DDNS whitelist entry")
+            return status, answers
+
+        allowed, _, _ = memberships(records, {}, time.time(), c["bridge_gateway"], lookup=strict_lookup)
+        networks.extend(map(ip.ip_network, allowed))
+        ssh_ports = " or ".join(f"sport = :{port}" for port in c["ssh_tcp"])
+        for line in run("ss", "-Htn", "state", "established", f"( {ssh_ports} )").splitlines():
+            peer = line.split()[3].rpartition(":")[0].strip("[]").split("%")[0]
+            addr = ip.ip_address(peer)
+            networks.append(ip.ip_network(getattr(addr, "ipv4_mapped", None) or addr))
+        intel = self._collect_security_intel(hours=24, require_access_logs=require_access_logs)
+        networks.extend(intel["hard_safe_nets"])
+        verified = False
+
+        def check(target):
+            nonlocal verified
+            if ((require_access_logs and not intel["access_window_complete"])
+                    or not is_global_unicast(target.network_address)
+                    or any(n.version == target.version and n.overlaps(target) for n in networks)
+                    or any(a.version == target.version and a in target for a in intel["active_safe_ips"])):
+                return False
+            if not verified:
+                live = read_json(self.state / "policy.json", {})
+                require(live.get("version") and live.get("probes"), "active policy probes unavailable")
+                self.probe(live["version"], live["probes"], "active")
+                verified = True
+            return True
+
+        return check
+
+    def shield_block_guard(self, target, caller):
+        require(is_global_unicast(target.network_address), "target is not global unicast")
+        require(self.shield_block_check(caller)(target),
+                "block overlaps a protected, whitelisted or recently successful source")
+
+    def unban_whitelist(self, addr, *, days=7, note="", exempt=False):
+        # Publish the exception first so new tickets cannot race the unban.
+        require((self.state / "enabled").is_file() and not (self.state / "rollback.json").exists(),
+                "edge inactive or rolling back")
+        addr = str(ip.ip_address(addr))
+        target = str(ip.ip_network(addr))
+        now = int(time.time())
+        path = self.ops / "source-whitelist.conf"
+        active = [item for item in whitelist(path.read_text()) if item["source"] == target
+                  and (item["expiry"] is None or item["expiry"] > now)]
+        expiry = now + days * 86400
+        if any(item["expiry"] is None for item in active):
+            expires = None
+        else:
+            expiry = max([expiry, *(item["expiry"] for item in active)])
+            expires = datetime.fromtimestamp(expiry, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exempt = exempt or any(item["scope"] == "source-exempt" for item in active)
+
+        def published_geo():
+            policy = read_json(self.state / "policy.json", {})
+            journal = read_json(self.state / "publish.json", {})
+            version = policy.get("version")
+            if (not version or (self.ng / "current").resolve().name != version or
+                    journal.get("stage") not in (None, "active", "last-good")):
+                return None
+            geo = policy.get("geo", [])
+            if target in geo and (not exempt or target in policy.get("exempt", [])):
+                return geo
+            return None
+
+        def publish_and_verify(*, force=False):
+            if force or published_geo() is None:
+                self.policy()
+            geo = published_geo()
+            require(geo is not None, "whitelist is missing from the published Edge policy")
+            self._sync_fail2ban_whitelist(geo)
+
+        def add_and_publish():
+            self.wl("add", addr, expires=expires, note=note, exempt=exempt, sync=False)
+            publish_and_verify(force=True)
+
+        if not any((item["expiry"] is None or item["expiry"] >= expiry)
+                   and (not exempt or item["scope"] == "source-exempt") for item in active):
+            self.shield_policy_change("source-whitelist.conf", add_and_publish)
+        else:
+            publish_and_verify()
+        self.unban(addr, strict=True)
+
+    def shield_policy_change(self, name, action):
+        """Restore intended inputs if a validated Edge publication fails."""
+        path = self.ops / name
+        previous = path.read_bytes()
+        cooldown = self.state / "auto-unbanned.json"
+        cooldown_previous = cooldown.read_bytes() if name == "source-blacklist.conf" and cooldown.exists() else None
+        try:
+            action()
+        except (RuntimeError, OSError, ValueError):
+            if not path.exists() or path.read_bytes() != previous:
+                atomic(path, previous)
+                if name == "source-blacklist.conf":
+                    if cooldown_previous is None:
+                        cooldown.unlink(missing_ok=True)
+                    else:
+                        atomic(cooldown, cooldown_previous)
+                    self.sync_blacklist()
+                else:
+                    self.policy()
+            raise
 
     def _active_manual_blocks(self, c, *, strict=True):
         path = self.ops / "source-blacklist.conf"
@@ -1317,7 +1526,7 @@ http {
             blocks = self.sync_blacklist()
             print(f"blacklist synced ({len(blocks)} active entries)")
 
-    def _collect_security_intel(self, *, hours=24):
+    def _collect_security_intel(self, *, hours=24, require_access_logs=False):
         require(hours > 0, "hours must be positive")
         c = read_json(self.ops / "edge.json", {})
         protected = self._protected_for_blacklist(c) if c else []
@@ -1362,23 +1571,39 @@ http {
             if addr is not None and not addr.is_loopback:
                 active_safe.add(addr)
 
-        def journal(*args):
-            with contextlib.suppress(RuntimeError, OSError):
+        def journal(*args, required=False):
+            try:
                 return run("journalctl", *args, "--no-pager", "--since", since, "-o", "cat").splitlines()
-            return []
+            except (RuntimeError, OSError):
+                if required:
+                    raise
+                return []
 
-        def log_lines(path):
+        def log_lines(path, *, required=False, optional=False, earliest=cutoff):
             current = self.root / path
-            for log in (current, *current.parent.glob(current.name + ".[0-9]*")):
-                with contextlib.suppress(OSError, EOFError):
-                    if log != current and log.stat().st_mtime < cutoff:
+            rotated = (log for log in current.parent.glob(current.name + ".[0-9]*")
+                       if re.fullmatch(r"\.\d+(?:\.gz)?", log.name.removeprefix(current.name)))
+            # Open the current file before enumerating rotations so a rename
+            # cannot hide the first rotation between listing and reading.
+            for log in chain((current,), rotated):
+                try:
+                    attrs = log.stat()
+                    if log != current and attrs.st_mtime < earliest:
                         continue
+                    if not stat.S_ISREG(attrs.st_mode):
+                        raise OSError("expected a regular log file")
                     if log.suffix == ".gz":
                         with gzip.open(log, "rt", errors="replace") as stream:
                             yield from stream
                     else:
                         with log.open(errors="replace") as stream:
                             yield from stream
+                except FileNotFoundError:
+                    if required and (log != current or not optional or current.is_symlink()):
+                        raise ValueError("cannot verify access logs for automatic blacklist") from None
+                except (OSError, EOFError):
+                    if required:
+                        raise ValueError("cannot verify access logs for automatic blacklist") from None
 
         for line in journal("-k"):
             match = UFW_SCAN_LOG.search(line)
@@ -1390,7 +1615,7 @@ http {
             trap = match["protocol"] == "TCP" and port in TRAP_PORTS
             record(match["ip"], "fw_trap" if trap else "fw")
 
-        for line in journal("-t", "sshd", "-t", "sshd-session"):
+        for line in journal("-t", "sshd", "-t", "sshd-session", required=require_access_logs):
             if line.lstrip().startswith("Accepted "):
                 match = re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I)
                 if match:
@@ -1413,21 +1638,52 @@ http {
                 if match:
                     mark_safe(match[1])
 
-        for name in ("access", "fallback_access"):
-            for line in log_lines(f"srv/logs/npmplus/{name}.log"):
-                match = NPM_ACCESS_LOG.fullmatch(line.rstrip())
-                if not match:
+        access_window_complete = True
+        access_cutoff = min(cutoff, now - 24 * 3600)
+        log_dir = Path("srv/logs/npmplus")
+        access_logs = {"access.log", "fallback_access.log"}
+        for path in (self.root / log_dir).glob("*access.log*"):
+            if found := re.fullmatch(r"(.+access\.log)(?:\.\d+(?:\.gz)?)?", path.name):
+                access_logs.add(found[1])
+        for name in sorted(access_logs):
+            for line in log_lines(log_dir / name, required=require_access_logs, optional=name != "access.log",
+                                  earliest=access_cutoff):
+                line = line.rstrip()
+                if not line:
                     continue
-                try:
-                    if datetime.fromisoformat(match["time"]).timestamp() < cutoff:
-                        continue
-                except ValueError:
+                match = NPM_ACCESS_LOG.fullmatch(line)
+                raw = None if match else next((m for pattern in RAW_ACCESS_LOGS if (m := pattern.match(line))), None)
+                fields = match or raw
+                date = fields["time"] if fields else ""
+                if not fields and line.startswith("["):
+                    date = line[1:].partition("]")[0]
+                logged = None
+                with contextlib.suppress(ValueError, OverflowError):
+                    if "/" in date:
+                        logged = datetime.strptime(date, "%d/%b/%Y:%H:%M:%S %z").timestamp()
+                    else:
+                        parsed = datetime.fromisoformat(date)
+                        if parsed.tzinfo is not None:
+                            logged = parsed.timestamp()
+                if logged is not None and logged < access_cutoff:
+                    continue
+                peer = address(fields["ip"]) if fields else None
+                if peer is None:
+                    # The record could describe a successful request from any subnet.
+                    access_window_complete = False
+                    continue
+                code = fields["status"]
+                status = int(code) if code and re.fullmatch(r"[1-5][0-9]{2}", code) else None
+                if status is None:
+                    hard_safe.add(ip.ip_network(peer))
+                    continue
+                if 200 <= status < 400:
+                    mark_safe(str(peer))
+                    continue
+                if not match or logged is None or logged < cutoff:
                     continue
                 peer, site, method, reason = (match[k] for k in ("ip", "site", "method", "reason"))
-                status = int(match["status"])
-                if 200 <= status < 400:
-                    mark_safe(peer)
-                elif status == 444 and reason == "guard":
+                if status == 444 and reason == "guard":
                     record(peer, "npm444")
                 elif status == 400 and site == "fallback" and method == "OTHER":
                     record(peer, "npm400")
@@ -1459,12 +1715,15 @@ http {
         return dict(
             hard_safe_nets=hard_safe,
             active_safe_ips=active_safe,
+            access_window_complete=access_window_complete,
             existing_bl=existing_bl,
             existing_bl_nets=[ip.ip_network(net) for net in existing_bl],
             events=by_ip,
         )
 
     def _subnet_suggestions(self, intel, min_ips):
+        if not intel["access_window_complete"]:
+            return []
         events = (
             (str(addr), "fw" if tag == "fw_trap" else tag)
             for addr, counts in intel["events"].items()
@@ -1503,7 +1762,11 @@ http {
         return ranked
 
     def bl_suggest_ips(self, *, hours=24):
-        intel = self._collect_security_intel(hours=hours)
+        return self._ip_suggestions(self._collect_security_intel(hours=hours))
+
+    def _ip_suggestions(self, intel):
+        if not intel["access_window_complete"]:
+            return []
         excluded = [*intel["hard_safe_nets"], *intel["existing_bl_nets"]]
         rows = []
         for addr, counts in intel["events"].items():
@@ -1620,11 +1883,18 @@ http {
                 print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
         return result
 
-    def bl_auto(self, *, hours=24, min_ips=4, days=30, max_add=20, dry_run=False, include_ips=True):
+    def bl_auto(self, *, hours=24, min_ips=4, days=30, max_add=20, dry_run=False, include_ips=True,
+                source=None, candidate_check=None):
         require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")
         require(dry_run or not (self.state / "rollback.json").exists(), "edge rolling back")
-        ranked = self.bl_suggest(hours=hours, min_ips=min_ips, quiet=True)
-        ranked_ips = self.bl_suggest_ips(hours=hours) if include_ips else []
+        intel = self._collect_security_intel(hours=hours, require_access_logs=True)
+        if not intel["access_window_complete"]:
+            print("WARN 访问日志回溯窗口中存在无法识别来源的记录，本轮跳过新增自动拉黑。")
+        ranked = self._subnet_suggestions(intel, min_ips)
+        if source is not None:
+            ranked = [row for row in ranked if row["cidr"] == source]
+            require(ranked, "source is no longer an automatic candidate")
+        ranked_ips = self._ip_suggestions(intel) if include_ips else []
         path = self.ops / "source-blacklist.conf"
         raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
         now = time.time()
@@ -1660,6 +1930,9 @@ http {
         for row in ranked:
             cidr = row["cidr"]
             if cidr in existing_sources:
+                continue
+            if candidate_check is not None and not candidate_check(ip.ip_network(cidr)):
+                require(source is None, "candidate overlaps a protected source")
                 continue
             entry = f"{cidr}{exp_part} # auto-{hours}h({row['distinct_ips']}ips,{row['hits']}hits)"
             blacklist(entry)
@@ -1733,24 +2006,39 @@ http {
             print(f"已清空 {removed} 条自动拉黑条目（保留手工黑名单）。")
         return removed
 
-    def ticket(self, op, kind, addr, seconds=0, start=None):
+    def ticket(self, op, kind, addr, seconds=0, start=None, *, source="fail2ban"):
         require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")
+        require(source in ("fail2ban", "shield"), "invalid ticket source")
         addr = str(ip.ip_address(addr))
         with lock(self.state / "tickets.lock"):
             now = int(time.time())
             live = read_json(self.state / "tickets.json", {})
             key = f"{kind}/{addr}"
+            slots = self._ticket_slots(live, key)
             if op == "ban":
                 require(seconds == -1 or seconds > 0, "invalid ticket duration")
-                live[key] = -1 if seconds == -1 else (start if start is not None else now) + seconds
+                deadline = -1 if seconds == -1 else (start if start is not None else now) + seconds
+                if source == "shield":
+                    prior = slots.get(source, 0)
+                    deadline = -1 if -1 in (deadline, prior) else max(deadline, prior)
+                slots[source] = deadline
+            else:
+                slots.pop(source, None)
+            if slots:
+                live[key] = slots
             else:
                 live.pop(key, None)
             self.write_ticket(kind, addr, live, now)
             atomic(self.state / "tickets.json", live)
 
+    @staticmethod
+    def _ticket_slots(live, key):
+        value = live.get(key, {})
+        return {"fail2ban": value} if isinstance(value, int) else value.copy()
+
     def write_ticket(self, kind, addr, live, now):
         key = f"{kind}/{addr}"
-        deadlines = [live.get(key, 0)]
+        deadlines = [0, *self._ticket_slots(live, key).values()]
         for r in read_json(self.state / "handoff.json", []):
             if r["kind"] == kind and r["ip"] == addr:
                 deadlines.append(r["expiry"])
@@ -1786,13 +2074,16 @@ http {
                     words = entry.split()
                     require(words, "empty dynamic element")
                     expiry = -1
+                    duration = None
                     if "timeout" in words or "expires" in words:
                         require("expires" in words, "missing dynamic expiry")
                         expiry = time.time() + duration_seconds(words[words.index("expires") + 1])
-                    result.append(dict(kind=kind, ip=str(ip.ip_address(words[0])), expiry=expiry))
+                        if "timeout" in words:
+                            duration = duration_seconds(words[words.index("timeout") + 1])
+                    result.append(dict(kind=kind, ip=str(ip.ip_address(words[0])), expiry=expiry, duration=duration))
         return result
 
-    def _unban_blacklist(self, addr):
+    def _unban_blacklist(self, addr, *, strict=False):
         path = self.ops / "source-blacklist.conf"
         if not path.exists():
             return
@@ -1815,13 +2106,14 @@ http {
             kept.append(line)
         if removed:
             self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
-            if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
-                self.sync_blacklist()
+        if (removed or strict) and (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
+            self.sync_blacklist()
+        if removed:
             print(f"已移除 {addr} 的黑名单条目：{', '.join(sorted(removed))}")
         for cidr in sorted(manual):
             print(f"WARN {addr} 仍匹配手工黑名单 {cidr}；可运行 vpskit --bl del {cidr} 或 vpskit --wl add {addr}")
 
-    def unban(self, target):
+    def unban(self, target, *, strict=False):
         if target == "self":
             ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
             require(ssh, "cannot determine caller IP from SSH_CONNECTION; pass an explicit IP")
@@ -1841,10 +2133,17 @@ http {
                 try:
                     self._update_auto_unbanned(sources=(ip.ip_network(addr),))
                 except (OSError, ValueError, TypeError) as error:
+                    if strict:
+                        raise
                     print(f"WARN {addr} 24 小时自动拉黑冷却期记录失败（{error}）")
             try:
-                self._unban_blacklist(addr)
+                if strict:
+                    self.shield_policy_change("source-blacklist.conf", lambda: self._unban_blacklist(addr, strict=True))
+                else:
+                    self._unban_blacklist(addr)
             except (RuntimeError, OSError, ValueError) as error:
+                if strict:
+                    raise
                 print(f"WARN {addr} 黑名单解封未完成（{error}）")
         with lock(self.state / "tickets.lock"):
             records = read_json(self.state / "handoff.json", [])
@@ -2058,7 +2357,8 @@ http {
         overlay = self.overlay()
         if upgrade:
             changed = {self.etc / RESCUE_DEFAULTS}
-            for name in ("filter.d/npmplus-guard.conf", "filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local"):
+            for name in ("filter.d/npmplus-guard.conf", "filter.d/npmplus-auth-scan.conf",
+                         "filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local"):
                 changed.add(self.etc / "fail2ban" / name)
             overlay = {p: raw for p, raw in overlay.items() if p in changed}
         # Generated state is deliberately outside overlay()'s numbered backup slots.
@@ -2106,6 +2406,7 @@ http {
     def upgrade_runtime(self):
         """Add the proxy ban sets and rules to the owned table in one nft transaction."""
         c = self.conf()
+        updated = with_site_defaults(c)
         rules = firewall(c)
         snapshot = self.firewall_snapshot(c, rules)
         phase = self.state / "migration.json"
@@ -2148,9 +2449,14 @@ http {
             self._write_ops("source-blacklist.conf", (TPL / "source-blacklist.conf").read_text())
         atomic(self.nftdir / "edge.nft", rules)
         shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
-        self.publish_sites(c, with_site_defaults(c))
+        self.publish_sites(c, updated)
+        db = read_json(self.state / "policy.json", {}).get("mmdb", "").removeprefix("country-")
+        if re.fullmatch(r"[a-f0-9]{64}\.mmdb", db) and (self.databases / db).is_file():
+            switch_link(self.databases / "current.mmdb", db)
         if migration.get("phase") == "active":
             self._sync_fail2ban_overlay(upgrade=True)
+            if self.root == Path("/"):
+                switch_access_log(True)
             print("已升级 Fail2ban，含 sshd-intrusion、ufw-trap-scan、ufw-udp-scan 和 443 畸形协议探测。")
         else:
             print("已更新封禁集合。执行 --edge-migrate --commit 后，Fail2ban 将接入新规则。")
@@ -2259,19 +2565,42 @@ http {
                 run("systemctl", "restart", "fail2ban")
                 phase.unlink()
 
-        def detach_region():
-            link = self.ng / "current"
-            if link.is_symlink() and link.resolve().name != BOOT:
-                before = os.readlink(link)
-                switch_link(link, BOOT)
-                try:
-                    npm_nginx("-t")
-                    npm_nginx("-s", "reload")
-                except Exception:
-                    switch_link(link, before)
-                    raise
+        migration = (self.state / "migration.json").exists()
+        link = self.ng / "current"
+        detach = link.is_symlink() and link.resolve().name != BOOT
 
-        step(detach_region)
+        def proxy_running():
+            names = run("docker", "ps", "--filter", "name=^/npmplus$", "--format", "{{.Names}}")
+            return "npmplus" in names.splitlines()
+
+        def while_proxy_running(action):
+            if self.root != Path("/"):
+                return action()
+            if proxy_running():
+                try:
+                    return action()
+                except (RuntimeError, OSError):
+                    if proxy_running():
+                        raise
+            print("WARN npmplus 容器未运行，跳过容器内日志格式恢复或 Nginx 重载。", file=sys.stderr)
+
+        def reload_nginx():
+            npm_nginx("-t")
+            npm_nginx("-s", "reload")
+
+        def detach_region():
+            before = os.readlink(link)
+            switch_link(link, BOOT)
+            try:
+                while_proxy_running(reload_nginx)
+            except Exception:
+                switch_link(link, before)
+                raise
+
+        if detach:
+            step(detach_region)
+        if migration and self.root == Path("/"):
+            step(lambda: while_proxy_running(lambda: switch_access_log(False)))
         step(restore_files)
         if force and not (self.state / "legacy-overlay").is_dir():
             step(lambda: (self.etc / WHITELIST_DEFAULTS).unlink(missing_ok=True))
@@ -2333,9 +2662,9 @@ http {
     def check_logs(self, full_coverage=True):
         # Keep the full dump in memory; the Advanced sections may contain keys.
         text = npm_nginx("-T")
-        expected = "[$time_iso8601] peer=$vpskit_peer site=$vpskit_site method=$vpskit_method reason=$vpskit_reason status=$status"
         require(
-            re.search(r"(?m)^\s*log_format alog '" + re.escape(expected) + r"';", text),
+            any(re.search(r"(?m)^\s*log_format alog '" + re.escape(fmt) + r"';", text)
+                for fmt in (LEGACY_FORMAT, SERVICE_FORMAT)),
             "unexpected alog format",
         )
         directives = re.findall(r"(?m)^\s*access_log\s+([^;]+);", text)
@@ -2348,9 +2677,6 @@ http {
             "HTTP alog verified"
             + ("; verify per-site inheritance with fresh events" if full_coverage else "")
         )
-        pattern = re.compile(
-            r"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\] peer=(\S+) site=(api|sub|status|admin|fallback|other) method=[A-Z]+ reason=(none|guard|auth) status=\d{3}$"
-        )
         seen = set()
         gateway = self.conf()["bridge_gateway"]
         primary = self.root / "srv/logs/npmplus/access.log"
@@ -2360,12 +2686,12 @@ http {
             if not path.is_file():
                 continue
             for line in run("tail", "-n", "2000", str(path)).splitlines():
-                m = pattern.fullmatch(line)
+                m = NPM_ACCESS_LOG.fullmatch(line)
                 if not m:
                     continue  # Files can still contain records from before C2.
-                addr = ip.ip_address(m[1])
+                addr = ip.ip_address(m["ip"])
                 require(str(addr) != gateway, "桥网关 .1 被记为客户端；暂停该族入口")
-                seen.add(m[2])
+                seen.add(m["site"])
         if full_coverage:
             missing = {"api", "sub", "status", "admin", "fallback"} - seen
             require(not missing, "missing recent safe log classes: " + ", ".join(sorted(missing)))
@@ -2635,9 +2961,6 @@ http {{
                 conf_host.unlink()
 
     def diagnose(self, target=None):
-        log_pat = re.compile(
-            r"^(\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\]) peer=(\S+) site=(api|sub|status|admin|fallback|other) method=([A-Z]+) reason=(none|guard|auth) status=(\d{3})$"
-        )
         c = read_json(self.ops / "edge.json", {})
         gateway = c.get("bridge_gateway", "172.22.0.1")
         web_addrs = {str(ip.ip_address(w["address"])) for w in c.get("web", []) if "address" in w}
@@ -2651,16 +2974,17 @@ http {{
             except RuntimeError:
                 lines = lp.read_text(errors="replace").splitlines()[-1000:]
             for line in lines:
-                m = log_pat.fullmatch(line)
+                m = NPM_ACCESS_LOG.fullmatch(line)
                 if m:
                     parsed_logs.append(
                         dict(
-                            ts=m[1],
-                            peer=m[2],
-                            site=m[3],
-                            method=m[4],
-                            reason=m[5],
-                            status=int(m[6]),
+                            ts=f"[{m['time']}]",
+                            peer=m["ip"],
+                            site=m["site"],
+                            service=access_service(m),
+                            method=m["method"],
+                            reason=m["reason"],
+                            status=int(m["status"]),
                         )
                     )
 
@@ -2682,7 +3006,7 @@ http {{
                 print("\n  [最近 10 条异常明细]")
                 for r in anomalies[-10:]:
                     print(
-                        f"    {r['ts']} peer={r['peer']} site={r['site']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
+                        f"    {r['ts']} peer={r['peer']} site={r['site']} service={r['service']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
                     )
                 peers_451 = {r["peer"] for r in anomalies if r["status"] == 451}
                 if peers_451:
@@ -2727,10 +3051,15 @@ http {{
         addr = str(addr_obj)
         ver_fam = addr_obj.version
         print(f"=== IP 全链路五层拦截诊断: {addr} ===")
+        dynamic = {"state": "unavailable", "bans": []}
+        intelligence = {"state": "unavailable", "blacklist": [], "drop": None}
+        trusted = {"state": "unavailable"}
+        recent = {"state": "clear"}
 
         # 1. Fail2ban dynamic sets
         try:
             active_bans = [r for r in self.bans() if r["ip"] == addr]
+            dynamic.update(state="blocked" if active_bans else "clear", bans=active_bans)
             if active_bans:
                 for b in active_bans:
                     rem = "永久" if b["expiry"] == -1 else f"剩余 {max(0, round(b['expiry'] - time.time()))}s"
@@ -2754,8 +3083,10 @@ http {{
                     and addr_obj in ip.ip_network(r["source"])
                 ]
                 if bl_hit and in_networks(addr_obj, map(ip.ip_network, self._active_whitelist_nets(c))):
+                    intelligence.update(blacklist=bl_hit, exempt=True)
                     print(f"  2a. 手工来源黑名单         : [已由白名单优先豁免] 匹配 {', '.join(bl_hit)}")
                 elif bl_hit:
+                    intelligence.update(blacklist=bl_hit, state="blocked")
                     print(
                         f"  2a. 手工来源黑名单         : [拦截!] 命中手工黑名单 ({', '.join(bl_hit)})，内核 prerouting 全端口静默丢弃\n"
                         f"                               -> 移除: vpskit --bl del {bl_hit[0]}"
@@ -2770,11 +3101,14 @@ http {{
                 drop_out = run("nft", "get", "element", "inet", "vpskit_edge", f"drop_v{ver_fam}", f"{{ {addr} }}")
                 m_el = re.search(r"elements\s*=\s*\{\s*([^}\s]+)", drop_out)
                 matched_net = m_el[1] if m_el else "drop_v" + str(ver_fam)
+                intelligence.update(drop=matched_net, state="blocked")
                 print(
                     f"  2. 恶意网段情报 (DROP)     : [拦截!] 命中 Spamhaus DROP 网段 ({matched_net})，连接会在内核层静默丢弃\n"
                     f"                               -> 若确认误伤需豁免公网 Web 访问: vpskit --wl add {addr} --exempt"
                 )
             except RuntimeError:
+                if intelligence["state"] != "blocked":
+                    intelligence["state"] = "exempt" if intelligence.get("exempt") else "clear"
                 print(f"  2. 恶意网段情报 (DROP)     : [正常] 未命中 drop_v{ver_fam} 情报黑名单")
         except RuntimeError:
             print("  2. 恶意网段情报 (DROP)     : [跳过] inet vpskit_edge 表尚未加载")
@@ -2800,23 +3134,31 @@ http {{
                 for r in records
             )
             if in_exempt:
+                trusted.update(state="exempt", scope="source-exempt")
                 print("  3. 手工来源白名单          : [已豁免] 命中 scope=source-exempt (豁免普通站地区 451 + 公网 Web 新连接 DROP)")
             elif in_geo:
+                trusted.update(state="exempt", scope="geo")
                 print("  3. 手工来源白名单          : [已豁免] 命中 scope=geo (豁免普通站地区 451)")
             elif expired_hit:
+                trusted["state"] = "expired"
                 print(f"  3. 手工来源白名单          : [已过期!] 白名单中存在匹配项但已到期失效 -> 续期: vpskit --wl add {addr}")
             else:
+                trusted["state"] = "clear"
                 print("  3. 手工来源白名单          : [未配置] 不在手工白名单中")
         except ValueError as e:
             print(f"  3. 手工来源白名单          : [异常] 名单解析失败 ({e})")
 
         # 4. GeoIP & HTTP 451 decision
         geo_res = self._probe_ip_geo(addr)
+        region = {"state": "unavailable"}
         if geo_res is None:
             print("  4. 地区准入裁决 (HTTP 451) : [离线] 容器探针未运行，请通过 vpskit --geo list 查看静态地区策略")
         elif geo_res["mode"] == "observation":
+            region["state"] = "observation"
             print("  4. 地区准入裁决 (HTTP 451) : [观察模式] 当前为 observation，不拦截任何地区")
         else:
+            region.update(country=geo_res["country"], gateway=geo_res["gw"] == "1",
+                          state="blocked" if geo_res["deny"] == "1" else "allowed")
             cc_disp = geo_res["country"] or "(空/内网/未知地区)"
             if geo_res["gw"] == "1":
                 print(f"  4. 地区准入裁决 (HTTP 451) : [拦截 -> 451] 国家码={cc_disp} | 命中网桥网关防洗白熔断")
@@ -2835,11 +3177,13 @@ http {{
         if not ip_logs:
             print("  5. 近期访问安全日志        : (最近 1000 条日志中无该 IP 访问记录；若完全连不上请重点看第 1、2 层或本地代理分流)")
         else:
+            recent.update(state="observed", count=len(ip_logs))
             print(f"  5. 近期访问安全日志 (共匹配 {len(ip_logs)} 条，展示最近 5 条):")
             for r in ip_logs[-5:]:
                 print(
-                    f"     - {r['ts']} site={r['site']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
+                    f"     - {r['ts']} site={r['site']} service={r['service']} {r['method']} status={r['status']} -> {explain_log_event(r['site'], r['reason'], r['status'])}"
                 )
+        return [dynamic, intelligence, trusted, region, recent]
 
 
 def rule_specs(kind, addr):

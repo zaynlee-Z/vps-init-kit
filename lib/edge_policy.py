@@ -56,16 +56,21 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def atomic(path, data, mode=0o600):
+def atomic(path, data, mode=0o600, *, owner=None, replace=True):
     if isinstance(data, (list, dict)):
         data = json.dumps(data, sort_keys=True, indent=2) + "\n"
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         try:
             f.write(data.encode() if isinstance(data, str) else data)
+            if owner is not None:
+                os.fchown(f.fileno(), *owner)
             os.fchmod(f.fileno(), mode)
             f.flush()
             os.fsync(f.fileno())
-            os.replace(f.name, path)
+            if replace:
+                os.replace(f.name, path)
+            else:
+                os.link(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
 
@@ -630,7 +635,15 @@ def role_sites(c, role):
 
 
 def with_site_defaults(c):
-    """Upgrade only the original subscription defaults, once per configuration."""
+    """Reserve the Shield admin host and upgrade the original subscription defaults."""
+    admin = role_sites(c, "admin")
+    shield = f"ops-kit.{c['domain']}".lower()
+    if not any(site_host(n, c["domain"]).lower() == shield for n in admin):
+        require(not any(site_host(n, c["domain"]).lower() == shield
+                        for role in PUBLIC_ROLES for n in role_sites(c, role)) and
+                shield not in {n.lower() for n in c["fallback_names"]},
+                "ops-kit is reserved for the Shield admin gateway")
+        c = dict(c, admin_sites=[*admin, "ops-kit"])
     if c.get("site_defaults_version", 1) >= 2:
         return c
     updated = dict(c, site_defaults_version=2)

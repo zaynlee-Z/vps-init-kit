@@ -211,10 +211,15 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("sub.__SRV_DOMAIN__", routing[6]["domain"])
         for f in SNIPS.glob("admin-*-guard.conf"):
             s = f.read_text()
+            if f.name == "admin-shield-guard.conf":
+                allow = "$admin_shield_allowed"
+                self.assertIn('if ($ssl_server_name != "ops-kit.__SRV_DOMAIN__") { return 421; }', s)
+            else:
+                allow = "$admin_rescue_allowed"
+                self.assertNotIn("$ssl_server_name", s)
             self.assertLess(
-                s.index('if ($http_host = "")'), s.index("set $admin_rescue_allowed 0;")
+                s.index('if ($http_host = "")'), s.index(f"set {allow} 0;")
             )
-            self.assertNotIn("$ssl_server_name", s)
             self.assertNotIn("$remote_addr", s)
             self.assertNotIn("$http_x_forwarded_for", s)
             self.assertNotIn("ordinary.conf", s)
@@ -615,6 +620,7 @@ class PolicyTests(unittest.TestCase):
                 "$time_iso8601",
                 "$vpskit_peer",
                 "$vpskit_site",
+                "$vpskit_service",
                 "$vpskit_method",
                 "$vpskit_reason",
                 "$status",
@@ -694,6 +700,32 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.parse_bans(raw.replace("43205", "123"), "sshd")
 
+    def test_shield_and_fail2ban_tickets_keep_independent_deadlines(self):
+        addr = "45.141.233.18"
+        key = f"guard/{addr}"
+        tickets = self.edge.state / "tickets.json"
+        p.atomic(tickets, {key: 250})
+        with patch.object(rt, "nft") as nft, patch.object(time, "time", return_value=150):
+            self.edge.ticket("ban", "guard", addr, 200, source="shield")
+            self.assertEqual(p.read_json(tickets)[key], {"fail2ban": 250, "shield": 350})
+            self.edge.ticket("ban", "guard", addr, 20, source="shield")
+            self.edge.ticket("ban", "guard", addr, 25)
+            self.assertIn("timeout 200s", nft.call_args.args[0])
+            self.edge.ticket("unban", "guard", addr)
+            self.assertEqual(p.read_json(tickets)[key], {"shield": 350})
+            self.assertIn("timeout 200s", nft.call_args.args[0])
+            self.edge.ticket("ban", "guard", addr, -1)
+            self.assertIn(f"add element inet vpskit_edge f2b_guard_v4 {{ {addr} }}", nft.call_args.args[0])
+            self.edge.ticket("unban", "guard", addr, source="shield")
+            self.assertEqual(p.read_json(tickets)[key], {"fail2ban": -1})
+            self.edge.ticket("ban", "guard", addr, 200, source="shield")
+            with (patch.object(rt, "run"), patch.object(self.edge, "bans", return_value=[
+                {"kind": "guard", "ip": addr, "expiry": -1}
+            ])):
+                self.edge.unban(addr)
+            self.assertEqual(p.read_json(tickets), {})
+            self.assertNotIn("add element", nft.call_args.args[0])
+
     def test_t13_rollback_force_from_failed_old_service(self):
         e = self.edge
         backup = e.state / "legacy-overlay"
@@ -728,6 +760,41 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(any(path.exists() for path in e.overlay()))
             self.assertFalse(grace.exists())
             self.assertEqual(p.read_json(e.state / "last-rollback.json")["bans"], rows)
+
+    def test_rollback_with_npmplus_stopped_restores_fail2ban_and_finishes_handoff(self):
+        edge = self.edge
+        (edge.state / "legacy-overlay").mkdir()
+        (edge.state / "enabled").touch()
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            if args[:2] == ("docker", "ps"):
+                return ""
+            self.assertNotEqual(args[:2], ("docker", "exec"))
+            return ""
+
+        for region_active in (False, True):
+            with self.subTest(region_active=region_active):
+                p.atomic(edge.state / "migration.json", {"phase": "active"})
+                if region_active:
+                    rt.switch_link(edge.ng / "current", "previous-region")
+                with (patch.object(edge, "root", Path("/")), patch.object(rt, "run", side_effect=run),
+                      patch.object(edge, "legacy", return_value=[]), patch.object(edge, "bans", return_value=[]),
+                      patch.object(rt, "table_exists", return_value=True), patch.object(rt, "nft") as nft,
+                      patch.object(rt, "switch_access_log") as restore_log, patch.object(rt, "npm_nginx") as nginx,
+                      contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO())):
+                    edge.rollback(finish=True, force=False)
+                restore_log.assert_not_called()
+                nginx.assert_not_called()
+                nft.assert_called_once_with("delete table " + rt.TABLE)
+                self.assertIn("npmplus 容器未运行", err.getvalue())
+                self.assertEqual((edge.ng / "current").resolve().name, rt.BOOT)
+                self.assertFalse((edge.state / "migration.json").exists())
+                rescue = ("systemctl", "restart", "fail2ban")
+                handoff = ("systemctl", "disable", "--now", "vpskit-edge-nft.service")
+                self.assertLess(calls.index(rescue), calls.index(handoff))
+                calls.clear()
 
     def test_t13_forward_commit_and_normal_rollback(self):
         e = self.edge
@@ -1129,6 +1196,9 @@ main "$@"
             with patch.object(rt, "run", side_effect=fake_host):
                 cfg = e.init_from_srv()
             self.assertEqual(cfg["domain"], "example.org")
+            self.assertIn("ops-kit", cfg["admin_sites"])
+            self.assertIn("SHIELD_ORIGIN=https://ops-kit.example.org",
+                          (e.etc / "vpskit-shield/proxy.env").read_text())
             self.assertEqual(cfg["status_sites"], ["kom"])
             self.assertEqual(cfg["protected"], ["203.0.113.0/24"])
             self.assertEqual(cfg["wan"], ["eth0"])
@@ -1243,7 +1313,7 @@ main "$@"
                 nginx.reset_mock()
                 e.sites("add", "pan.example.com", "status")
                 nginx.assert_not_called()
-                for host in ("ops-cpa", "pan", "bad/name", "*.example.com", "bad;name"):
+                for host in ("ops-cpa", "ops-kit", "pan", "bad/name", "*.example.com", "bad;name"):
                     with self.assertRaises(ValueError):
                         e.sites("add", host, "api")
                 nginx.assert_not_called()
@@ -1320,6 +1390,7 @@ main "$@"
         snapshot.write_text(legacy)
         old_conf = dict(self.c, sub_sites=["sub"])
         old_conf.pop("site_defaults_version")
+        old_conf["admin_sites"] = [site for site in old_conf["admin_sites"] if site != "ops-kit"]
         p.atomic(e.ops / "edge.json", old_conf)
         (e.ng / "http-base.conf").write_text(rt.site_http(old_conf))
         (e.state / "enabled").touch()
@@ -1353,6 +1424,8 @@ main "$@"
         (e.etc / "fail2ban/action.d").mkdir(parents=True)
         with patch.object(rt, "run", side_effect=run) as calls, patch.object(rt, "nft") as nft:
             e.upgrade_runtime()
+            self.assertIn("ops-kit", e.conf()["admin_sites"])
+            self.assertIn('"ops-kit.example.com" admin;', (e.ng / "http-base.conf").read_text())
             self.assertEqual((e.etc / rt.WHITELIST_DEFAULTS).read_text(),
                              "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
             nft.assert_called_once()
@@ -1532,6 +1605,9 @@ main "$@"
 
         # 5) bl_auto: adds high-risk /24 with expiry, prunes expired auto- entries, preserves manual entries
         e = self.edge
+        access_log = e.root / "srv/logs/npmplus/access.log"
+        access_log.parent.mkdir(parents=True)
+        access_log.touch()
         (e.ops / "source-blacklist.conf").write_text(
             "198.51.100.7 expires=2020-01-01T00:00:00Z # auto-24h(5ips,10hits)\n"
             "203.0.113.9 expires=2020-01-01T00:00:00Z # manual keep\n"
@@ -1542,10 +1618,12 @@ main "$@"
         def fake_nft_run(*args, **kw):
             if args[:4] == ("nft", "-j", "-t", "list"):
                 return json.dumps({"nftables": [{"set": {"name": "manual_block_v4"}}, {"set": {"name": "manual_block_v6"}}]})
+            if args[:2] == ("journalctl", "-k"):
+                return "\n".join(f"[UFW BLOCK] IN=eth0 OUT= SRC=85.217.149.{host} "
+                                 "DST=8.8.8.8 PROTO=TCP DPT=30585" for host in (1, 3, 15, 43, 65, 65))
             return ""
 
         with (
-            patch.object(e, "bl_suggest", return_value=ranked),
             patch.object(rt, "run", side_effect=fake_nft_run),
             patch.object(rt, "nft", side_effect=lambda b, check=False: nft_calls.append((check, b))),
             patch.object(e, "protected", return_value=[p.ip.ip_network("127.0.0.0/8"), p.ip.ip_network("100.64.0.0/10")]),
@@ -1691,6 +1769,7 @@ main "$@"
         e = self.edge
         logs = e.root / "srv/logs/npmplus"
         logs.mkdir(parents=True)
+        (logs / "access.log").touch()
         (e.ops / "ports.env").write_text('TZ="Asia/Tokyo"\n')
         (e.ops / "source-whitelist.conf").write_text("45.141.233.4\n")
         (e.ops / "source-blacklist.conf").write_text("45.141.233.5\n")
@@ -1775,6 +1854,69 @@ main "$@"
         self.assertEqual(p.suggest_blacklist_subnets(burst, min_ips=4), [])
         self.assertEqual(p.suggest_blacklist_subnets(burst, min_ips=4, min_burst_ips=3)[0]["hits"], 12)
 
+    def test_auto_blacklist_preserves_success_across_access_log_cutover(self):
+        edge = self.edge
+        logs = edge.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        access = logs / "access.log"
+        now = datetime.datetime(2026, 6, 5, 10, tzinfo=datetime.timezone.utc)
+        legacy = (now - datetime.timedelta(hours=4)).strftime("%d/%b/%Y:%H:%M:%S %z")
+        stale = (now - datetime.timedelta(hours=25)).strftime("%d/%b/%Y:%H:%M:%S %z")
+        structured = now.isoformat()
+        access.write_text(f"[{structured}] peer=45.141.230.42 site=api method=GET reason=none status=200\n"
+                          f"[{structured}] peer=45.141.231.42 site=sub service=s-ui-sub method=GET reason=none status=302\n")
+        with gzip.open(logs / "access.log.1.gz", "wt") as rotated:
+            rotated.write(f'[{legacy}] example.org:443 45.141.232.42 0.002 "GET /private?key=token HTTP/2.0" '
+                          f'200 211 382 - "UA"\n[{legacy}] example.org 45.141.233.42 0.003 "GET /private HTTP/2.0" '
+                          f'- 0 0 - "UA"\n[{stale}] example.org 45.141.236.42 0.001 "GET /private HTTP/1.1" 200 8\n')
+        (logs / "proxy-host-1_access.log").write_text(
+            f'[{legacy}] - 200 302 - GET https example.org "/private" [Client 45.141.234.42] '
+            f'[Length 1] [Gzip -] [Sent-to 172.22.0.20] "UA" "-"\n'
+            f'45.141.235.42 - - [{legacy}] "GET /private HTTP/2.0" 204 0 "-" "UA"\n'
+        )
+        (logs / "fallback_access.log").write_text(
+            f"[{structured}] peer=45.141.236.42 site=fallback method=GET reason=none status=429\n"
+        )
+        scans = "\n".join(
+            f"[UFW BLOCK] IN=eth0 OUT= SRC=45.141.{subnet}.{host} DST=8.8.8.8 PROTO=TCP DPT=30585"
+            for subnet in range(230, 237) for host in (1, 2, 3, 4)
+        )
+        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else ""),
+              patch.object(edge, "protected", return_value=[]), patch.object(time, "time", return_value=now.timestamp()),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            intel = edge._collect_security_intel(hours=1, require_access_logs=True)
+            self.assertEqual({str(ip) for ip in intel["active_safe_ips"]},
+                             {f"45.141.{subnet}.42" for subnet in (230, 231, 232, 234, 235)})
+            self.assertIn(p.ip.ip_network("45.141.233.42"), intel["hard_safe_nets"])
+            self.assertTrue(intel["access_window_complete"])
+            self.assertEqual([row.split()[0] for row in edge.bl_auto(hours=1, dry_run=True)], ["45.141.236.0/24"])
+            with access.open("a") as log:
+                log.write(f"[{stale}] unknown old access line\n")
+            self.assertEqual(len(edge.bl_auto(dry_run=True)), 1)
+            with access.open("a") as log:
+                log.write(f"[{legacy}] unknown current access line /private?key=token\n")
+            self.assertEqual(edge.bl_auto(dry_run=True), [])
+            self.assertNotIn("private", repr(intel) + out.getvalue())
+            self.assertNotIn("token", repr(intel) + out.getvalue())
+
+    def test_auto_blacklist_requires_main_log_and_checks_optional_fallback_if_present(self):
+        edge = self.edge
+        logs = edge.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        access = logs / "access.log"
+        fallback = logs / "fallback_access.log"
+        scans = "\n".join(f"[UFW BLOCK] IN=eth0 OUT= SRC=45.141.233.{host} DST=8.8.8.8 PROTO=TCP DPT=30585"
+                          for host in range(1, 5))
+        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else ""),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(ValueError, "cannot verify access logs"):
+                edge.bl_auto(dry_run=True)
+            access.touch()
+            self.assertEqual([row.split()[0] for row in edge.bl_auto(dry_run=True)], ["45.141.233.0/24"])
+            fallback.mkdir()
+            with self.assertRaisesRegex(ValueError, "cannot verify access logs"):
+                edge.bl_auto(dry_run=True)
+
     def test_unban_removes_automatic_parents_and_preserves_manual_ranges(self):
         e = self.edge
         path = e.ops / "source-blacklist.conf"
@@ -1805,8 +1947,30 @@ main "$@"
             "45.141.232.0/23 # manual", "45.141.234.0/24 expires=2000-01-01T00:00:00Z # expired",
         ])
 
+    def test_strict_unban_retries_stale_static_policy_and_reports_sync_errors(self):
+        edge = self.edge
+        (edge.state / "enabled").touch()
+        source = edge.ops / "source-blacklist.conf"
+        source.write_text("45.141.233.18\n")
+        with (patch.object(rt, "run"), patch.object(edge, "sync_blacklist") as sync,
+              patch.object(edge, "bans", return_value=[]) as bans,
+              contextlib.redirect_stdout(io.StringIO())):
+            sync.side_effect = [RuntimeError("nft write failed"), []]
+            with self.assertRaisesRegex(RuntimeError, "nft write failed"):
+                edge.unban("45.141.233.18", strict=True)
+            bans.assert_not_called()
+            self.assertEqual(source.read_text(), "45.141.233.18\n")
+            source.write_text("")
+            sync.reset_mock(side_effect=True)
+            edge.unban("45.141.233.18", strict=True)
+            sync.assert_called_once_with()
+            bans.assert_called_once_with()
+
     def test_manual_release_cools_both_auto_blacklist_tracks(self):
         e = self.edge
+        access_log = e.root / "srv/logs/npmplus/access.log"
+        access_log.parent.mkdir(parents=True)
+        access_log.touch()
         grace = e.state / "auto-unbanned.json"
         now = 1750000000.5
         for op, target, subnet in (

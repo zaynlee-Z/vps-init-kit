@@ -1,0 +1,1139 @@
+import { t, locale, toggleLanguage, number, percent, clock, stamp, gib } from './i18n.js';
+import { configureAPI, request, write, signIn, unlock, lock, ensureWindow, secondsLeft, resetCredentials, subscribe } from './api.js';
+import { trendChart } from './charts.js';
+
+const root = document.querySelector('#app');
+const alerts = document.querySelector('#alerts');
+const views = ['overview', 'traffic', 'radar', 'regions', 'audit'];
+const mobileTabs = ['overview', 'traffic', 'radar', 'regions', 'more'];
+const windows = [['24h', 'h24'], ['7d', 'd7'], ['30d', 'd30'], ['90d', 'd90']];
+const services = ['vaultwarden', 'cpa-api', 'filebrowser', 'subboost', 's-ui', 'ssh', 'komari',
+  'dockge', 'npmplus', 'cpa-admin', 'cpa', 's-ui-sub', 'derper', 'warp', 'vpskit-shield',
+  'firewall', 'fail2ban', 'fallback', 'custom', 'unknown'];
+const pools = ['guard', 'scan', 'proxy', 'portscan', 'recidive', 'ssh'];
+const categories = { '444': 'red', '451': 'amber', '401-403': 'blue', reality: 'violet', 'ssh-portscan': 'teal', other: 'muted' };
+const enrollmentCommand = 'sudo vpskit --shield ssh enroll';
+const state = {
+  authenticated: false, enrolled: null, challenge: null, recovery: false, stream: 'connecting',
+  overviewWindow: '24h', traffic: { mode: 'live', ip: '', service: '', access: '' },
+  radar: { mode: 'dynamic', pool: 'all', search: '' },
+};
+let main;
+let screenCleanups = [];
+let closeStream;
+let refreshFeed;
+let windowButton;
+const ttlUpdates = new Map();
+
+const now = () => Math.floor(Date.now() / 1000);
+
+function element(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== undefined && value !== null && value !== false) node.setAttribute(key, value === true ? '' : value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child !== null && child !== undefined && child !== false) node.append(child instanceof Node ? child : String(child));
+  }
+  return node;
+}
+const div = (className, ...children) => element('div', { class: className }, ...children);
+const text = (tag, value, className) => element(tag, { class: className }, value);
+const code = (value) => text('code', value, 'mono');
+
+function icon(name, extra = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'icon ' + extra);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '/icons.svg#' + name);
+  svg.append(use);
+  return svg;
+}
+
+function button(label, handler, { kind = 'button', glyph, type = 'button', title, disabled } = {}) {
+  const node = element('button', { class: kind, type, title, disabled, 'aria-label': label || title },
+    glyph && icon(glyph), label && text('span', label));
+  if (handler) node.addEventListener('click', handler);
+  return node;
+}
+
+function link(label, href, glyph, className = 'text-link') {
+  return element('a', { class: className, href }, glyph && icon(glyph), text('span', label));
+}
+
+function go(view) {
+  if (!views.includes(view)) return;
+  if (location.pathname !== '/' + view) history.pushState(null, '', '/' + view);
+  render();
+  window.scrollTo(0, 0);
+  main?.focus({ preventScroll: true });
+}
+
+function currentView() {
+  const path = location.pathname.split('/').filter(Boolean)[0];
+  return views.includes(path) ? path : 'overview';
+}
+
+function navLink(view, label, current, classes) {
+  const node = link(t(label), '/' + view, view, classes);
+  if (view === current) node.setAttribute('aria-current', 'page');
+  node.addEventListener('click', (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    go(view);
+  });
+  return node;
+}
+
+function badge(label, tone = 'muted', glyph = '') {
+  return element('span', { class: 'badge ' + tone }, glyph && icon(glyph), label);
+}
+
+function dot(tone) {
+  return text('span', '', 'dot ' + tone);
+}
+
+function brand() {
+  return div('brand', element('img', { src: '/shield.svg', width: 36, height: 36, alt: '' }), text('strong', t('brand')));
+}
+
+function languageButton() {
+  const node = button('', () => { toggleLanguage(); render(); }, { kind: 'language', title: '简体中文 / English' });
+  node.append(element('span', { class: locale() === 'zh-CN' ? 'selected' : '', lang: 'zh-CN' }, '中'),
+    text('span', '|'), element('span', { class: locale() === 'en-US' ? 'selected' : '', lang: 'en' }, 'EN'));
+  return node;
+}
+
+function notify(message, danger = false) {
+  const node = div('toast', icon(danger ? 'info' : 'check'), text('span', message));
+  node.classList.toggle('toast-error', danger);
+  const dialog = Array.from(document.querySelectorAll('dialog[open]')).at(-1);
+  const target = dialog?.querySelector('.dialog-feedback') || alerts;
+  target.append(node);
+  setTimeout(() => node.remove(), 4800);
+}
+
+function errorText(error) {
+  if (error.message === 'invalid or expired challenge') return t('challengeError');
+  return t({
+    auth: 'authError', locked: 'lockedError', invalid: 'inputError', request: 'inputError',
+    inactive: 'inactiveError', operation_failed: 'operationError', audit: 'auditError',
+  }[error.code] || 'networkError');
+}
+
+function failure(error, retry) {
+  return div('placeholder negative', icon('info'), text('p', errorText(error)),
+    retry && button(t('retry'), retry, { kind: 'button small', glyph: 'refresh' }));
+}
+
+function empty(label = 'empty', glyph = 'activity') {
+  return div('placeholder', icon(glyph === 'activity' ? 'traffic' : glyph), text('p', t(label)));
+}
+
+function busy(container) {
+  container.replaceChildren(div('placeholder loading', dot('blue'), t('loading')));
+  container.setAttribute('aria-busy', 'true');
+}
+
+function load(container, fetchData, show, initial = true) {
+  if (initial) busy(container);
+  const call = async () => {
+    try {
+      const data = await fetchData();
+      if (container.isConnected) show(data);
+    } catch (error) {
+      if (container.isConnected) container.replaceChildren(failure(error, () => { busy(container); void call(); }));
+    } finally {
+      container.removeAttribute('aria-busy');
+    }
+  };
+  void call();
+}
+
+function labelField(label, field, hint, className = '') {
+  return element('label', { class: 'field ' + className }, text('span', label, 'field-label'),
+    field, hint && text('small', hint));
+}
+
+function input(attrs = {}) {
+  return element('input', { ...attrs });
+}
+
+function labelSelect(options, selected) {
+  return element('select', {}, options.map(([key, label]) =>
+    element('option', { value: key, selected: key === selected }, label)));
+}
+
+function searchForm(placeholder, value, submit) {
+  const field = input({ type: 'search', placeholder, 'aria-label': placeholder, value, maxlength: 64, spellcheck: 'false' });
+  const form = element('form', { class: 'search-box' }, icon('search'), field,
+    button(t('search'), null, { type: 'submit', kind: 'button small' }));
+  form.addEventListener('submit', (event) => { event.preventDefault(); submit(field.value.trim()); });
+  field.addEventListener('search', () => { if (!field.value) submit(''); });
+  return form;
+}
+
+function segments(options, selected, onChange, label, className = '') {
+  return element('div', { class: 'segments ' + className, role: 'group', 'aria-label': label },
+    options.map(([key, labelKey]) => {
+      const control = button(t(labelKey), () => onChange(key), { kind: 'segment' });
+      control.setAttribute('aria-pressed', key === selected);
+      return control;
+    }));
+}
+
+function titleBlock(view, controls) {
+  return div('page-title',
+    div('', text('h1', t(view)), text('p', t(view + 'Desc'))), controls && div('page-controls', controls));
+}
+
+function panel(label, content, options = {}) {
+  const { hint, accessory, glyph, className = '' } = options;
+  return element('section', { class: 'panel ' + className },
+    div('panel-head',
+      div('panel-heading', glyph && icon(glyph, 'section-icon'),
+        div('', text('h2', t(label)), hint && text('p', t(hint)))),
+      accessory),
+    content);
+}
+
+function table(headers, rows, className = '') {
+  return div('table-container ' + className, element('table', {},
+    element('thead', {}, element('tr', {}, headers.map((key) => element('th', { scope: 'col' }, t(key))))),
+    element('tbody', {}, rows.map((row) => element('tr', {}, row.map((cell) => element('td', {}, cell)))))));
+}
+
+async function copyCommand(value) {
+  try { await navigator.clipboard.writeText(value); notify(t('copied')); }
+  catch { notify(t('copyFailed'), true); }
+}
+
+function command(value) {
+  return div('command', icon('terminal'), code(value),
+    button('', () => copyCommand(value), { kind: 'icon-button', glyph: 'copy', title: t('copy') }));
+}
+
+function createDialog(title, subtitle, variant = '') {
+  const dialog = element('dialog', { class: 'dialog ' + variant, 'aria-label': title });
+  const body = div('dialog-body');
+  const grab = div('sheet-grab', text('span', ''));
+  dialog.append(grab, div('dialog-head',
+    div('', text('h2', title), subtitle && text('p', subtitle)),
+    button('', () => dialog.close(), { kind: 'icon-button', glyph: 'x', title: t('close') })),
+  element('div', { class: 'dialog-feedback', role: 'status', 'aria-live': 'polite' }), body);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+  let startY;
+  grab.addEventListener('pointerdown', (event) => {
+    startY = event.clientY;
+    grab.setPointerCapture(event.pointerId);
+  });
+  grab.addEventListener('pointerup', (event) => { if (event.clientY - startY > 52) dialog.close(); });
+  return { dialog, body };
+}
+
+function confirmAction(title, hint, danger = false) {
+  return new Promise((resolve) => {
+    const { dialog, body } = createDialog(title, hint);
+    body.append(div('dialog-actions',
+      button(t('cancel'), () => dialog.close(), { kind: 'button', }),
+      button(t('confirm'), () => { resolve(true); dialog.close(); }, { kind: danger ? 'button danger' : 'button primary' })));
+    dialog.addEventListener('close', () => resolve(false), { once: true });
+    dialog.showModal();
+  });
+}
+
+function otp() {
+  const fields = Array.from({ length: 6 }, (_, index) => input({
+    inputmode: 'numeric', pattern: '[0-9]', required: true, type: 'text', spellcheck: 'false',
+    autocomplete: index ? 'off' : 'one-time-code', 'aria-label': t('digit', { number: index + 1 }),
+  }));
+  const fill = (value, index) => {
+    const digits = value.replace(/\D/g, '').slice(0, 6 - index);
+    for (const [offset, digit] of Array.from(digits).entries()) fields[index + offset].value = digit;
+    if (digits) fields[Math.min(fields.length - 1, index + digits.length)].focus();
+  };
+  fields.forEach((field, index) => {
+    field.addEventListener('input', () => {
+      const value = field.value;
+      field.value = '';
+      if (value) fill(value, value.replace(/\D/g, '').length === 6 ? 0 : index);
+    });
+    field.addEventListener('focus', () => field.select());
+    field.addEventListener('keydown', (event) => {
+      if (event.key === 'Backspace' && !field.value && index) fields[index - 1].focus();
+      if (event.key === 'ArrowLeft') fields[Math.max(0, index - 1)].focus();
+      if (event.key === 'ArrowRight') fields[Math.min(5, index + 1)].focus();
+    });
+    field.addEventListener('paste', (event) => {
+      const value = event.clipboardData?.getData('text') || '';
+      event.preventDefault();
+      fill(value, value.replace(/\D/g, '').length >= 6 ? 0 : index);
+    });
+  });
+  return { node: element('div', { class: 'otp', role: 'group', 'aria-label': t('factor') }, fields),
+    code: () => fields.map((field) => field.value).join(''),
+    reset: () => { fields.forEach((field) => { field.value = ''; }); fields[0].focus(); } };
+}
+
+function submitForm(form, submit, error, action, onError = errorText) {
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    error.textContent = '';
+    try { await action(); }
+    catch (failure) {
+      if (form.isConnected && failure.code !== 'cancelled') error.textContent = onError(failure);
+    } finally { submit.disabled = false; }
+  });
+}
+
+function stepDialog() {
+  return new Promise((resolve) => {
+    const { dialog, body } = createDialog(t('stepUnlock'), t('stepPrompt'), 'step-dialog');
+    const digits = otp();
+    const error = element('p', { class: 'form-error', role: 'alert' });
+    const submit = button(t('stepUnlock'), null, { kind: 'button primary wide', type: 'submit', glyph: 'unlock' });
+    const form = element('form', { class: 'form' }, digits.node, text('p', t('stepReplay'), 'muted'), error, submit);
+    submitForm(form, submit, error, async () => {
+      await unlock(digits.code());
+      resolve(true);
+      dialog.close();
+    }, (failure) => {
+      digits.reset();
+      if (/expired session|authentication required|invalid CSRF/.test(failure.message)) expireSession();
+      return errorText(failure);
+    });
+    body.append(form);
+    dialog.addEventListener('close', () => resolve(false), { once: true });
+    dialog.showModal();
+    digits.reset();
+  });
+}
+
+function renderWindow() {
+  if (!windowButton?.isConnected) return;
+  const seconds = secondsLeft();
+  const time = [Math.floor(seconds / 60), seconds % 60].map((value) => String(value).padStart(2, '0')).join(':');
+  const value = seconds ? time : t('stepLocked');
+  windowButton.classList.toggle('is-unlocked', Boolean(seconds));
+  windowButton.setAttribute('aria-label', [t(seconds ? 'stepLock' : 'stepUnlock'), value].join(' · '));
+  windowButton.title = t(seconds ? 'stepLock' : 'stepUnlock');
+  windowButton.replaceChildren(icon(seconds ? 'unlock' : 'lock'),
+    text('span', t('window'), 'window-label'), text('span', value, 'window-time'));
+}
+
+function setStreamStatus(value) {
+  state.stream = value;
+  for (const node of root.querySelectorAll('.stream-status')) fillStream(node);
+}
+
+function fillStream(node) {
+  node.replaceChildren(dot(state.stream === 'live' ? 'teal' : 'amber'), text('span', t(state.stream)));
+}
+
+function streamBadge() {
+  const node = element('span', { class: 'stream-status', role: 'status' });
+  fillStream(node);
+  return node;
+}
+
+function startSession() {
+  if (state.authenticated) return;
+  state.authenticated = true;
+  state.challenge = null;
+  state.recovery = false;
+  if (location.pathname === '/login') history.replaceState(null, '', '/');
+  render();
+  closeStream = subscribe({
+    onAccess: () => refreshFeed?.(),
+    onReset: () => refreshFeed?.(),
+    onStatus: setStreamStatus,
+  });
+}
+
+function expireSession(message = true) {
+  if (!state.authenticated) return;
+  state.authenticated = false;
+  closeStream?.();
+  closeStream = undefined;
+  resetCredentials();
+  document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
+  render();
+  if (message) notify(t('noSession'), true);
+}
+
+async function logout() {
+  try { await request('auth/logout', { data: {} }); expireSession(false); }
+  catch (error) { if (state.authenticated) notify(errorText(error), true); }
+}
+
+async function operate(method, payload, onSuccess) {
+  try {
+    const data = await write(method, payload);
+    onSuccess?.(data);
+    notify(t('saved'));
+    return true;
+  } catch (error) {
+    if (error.code !== 'cancelled' && state.authenticated) notify(errorText(error), true);
+    return false;
+  }
+}
+
+async function checkEnrollment() {
+  state.enrolled = null;
+  state.enrollmentError = null;
+  render();
+  try { state.enrolled = (await request('auth/status')).enrolled; }
+  catch (error) { state.enrollmentError = error; }
+  if (!state.authenticated) render();
+}
+
+function loginLayout() {
+  const recovery = div('login-footer', badge(t('rescue'), 'teal', 'shield'), badge(t('tls'), 'blue', 'lock'));
+  const card = element('section', { class: 'login-card' },
+    div('login-symbol', icon('shield')),
+    text('p', t('zeroTrust'), 'overline'), text('h1', t('signIn')), text('p', t('signInDesc'), 'login-intro'));
+  if (state.enrollmentError) {
+    card.append(failure(state.enrollmentError, checkEnrollment));
+  } else if (state.enrolled === null) {
+    card.append(empty('loading'));
+  } else if (!state.enrolled) {
+    card.append(div('enrollment', text('h2', t('enrollment')), text('p', t('enrollmentHint')), command(enrollmentCommand),
+      button(t('checkEnrollment'), checkEnrollment, { kind: 'button wide', glyph: 'refresh' })));
+  } else {
+    const password = input({ type: 'password', minlength: 8, maxlength: 1024, autocomplete: 'current-password',
+      required: true, placeholder: t('passwordHint') });
+    const verifier = otp();
+    const recoveryCode = input({ type: 'text', required: true, maxlength: 32, autocomplete: 'off',
+      spellcheck: 'false', placeholder: t('recoveryHint') });
+    const form = element('form', { class: 'form login-form' });
+    const error = element('p', { class: 'form-error', role: 'alert' });
+    const submit = button(t(state.challenge ? 'verifySignIn' : 'continue'), null,
+      { kind: 'button primary wide', type: 'submit', glyph: 'arrow' });
+    if (!state.challenge) {
+      form.append(labelField(t('masterPassword'), password));
+    } else {
+      form.append(state.recovery ? labelField(t('recovery'), recoveryCode)
+        : div('field', text('span', t('factor'), 'field-label'), verifier.node));
+    }
+    form.append(error, submit);
+    if (state.challenge) {
+      form.append(div('login-links',
+        button(t('back'), () => { state.challenge = null; state.recovery = false; render(); }, { kind: 'plain' }),
+        button(t(state.recovery ? 'useTOTP' : 'useRecovery'), () => { state.recovery = !state.recovery; render(); }, { kind: 'plain' })));
+    }
+    submitForm(form, submit, error, async () => {
+      if (!state.challenge) {
+        state.challenge = await request('auth/login', { data: { password: password.value }, allowUnauthorized: true });
+        render();
+      } else {
+        await signIn(state.challenge.challenge, state.recovery ? recoveryCode.value.trim() : verifier.code(), state.recovery);
+        startSession();
+      }
+    });
+    card.append(form);
+    if (state.challenge) queueMicrotask(() => state.recovery ? recoveryCode.focus() : verifier.reset());
+  }
+  card.append(recovery);
+  return div('login-layout', element('header', { class: 'login-header' }, brand(), languageButton()),
+    element('main', { class: 'login-main', id: 'main', tabindex: '-1' }, card,
+      state.enrolled && div('login-rescue', text('p', t('recoverySSH')),
+        command('sudo vpskit --shield ssh reset-2fa'))));
+}
+
+function mobileMore() {
+  const { dialog, body } = createDialog(t('more'));
+  const audit = navLink('audit', 'audit', currentView(), 'button more-choice');
+  audit.addEventListener('click', () => dialog.close());
+  body.append(div('more-list', audit,
+    button(t('logout'), () => { dialog.close(); void logout(); }, { glyph: 'logout', kind: 'button more-choice' })));
+  dialog.showModal();
+}
+
+function render() {
+  for (const cleanup of screenCleanups) cleanup();
+  screenCleanups = [];
+  ttlUpdates.clear();
+  refreshFeed = undefined;
+  document.title = t('brand');
+  document.querySelector('#skip').textContent = t('skip');
+  root.removeAttribute('aria-busy');
+  if (!state.authenticated) {
+    root.replaceChildren(loginLayout());
+    return;
+  }
+  const view = currentView();
+  const sidebar = element('aside', { class: 'sidebar' }, brand(),
+    text('p', t('workspace'), 'nav-caption'),
+    element('nav', { class: 'desktop-nav', 'aria-label': t('console') },
+      views.map((item) => navLink(item, item, view, 'nav-link'))),
+    div('sidebar-foot', div('sidebar-scope', icon('shield'), text('span', t('edge'))),
+      button(t('logout'), logout, { kind: 'nav-link', glyph: 'logout' })));
+  windowButton = button('', async () => {
+    if (!secondsLeft()) { await ensureWindow(); return; }
+    try { await lock(); } catch (error) { if (state.authenticated) notify(errorText(error), true); }
+  }, { kind: 'window-button' });
+  const header = element('header', { class: 'topbar' }, div('mobile-brand', brand()),
+    div('breadcrumb', text('span', t('edge')), icon('chevron'), text('strong', t(view))),
+    div('top-actions', streamBadge(), languageButton(), windowButton));
+  const more = button(t('more'), mobileMore, { glyph: 'more', kind: 'tab-link' });
+  if (view === 'audit') more.setAttribute('aria-current', 'page');
+  const tabs = element('nav', { class: 'tabbar', 'aria-label': t('workspace') }, mobileTabs.map((key, index) =>
+    key === 'more' ? more : navLink(key, ['tabOverview', 'tabTraffic', 'tabRadar', 'tabRegions'][index], view, 'tab-link')));
+  main = element('main', { id: 'main', class: 'screen', tabindex: '-1' });
+  root.replaceChildren(sidebar, header, main, tabs);
+  renderWindow();
+  ({ overview, traffic, radar, regions, audit })[view](main);
+}
+
+function serviceName(slug) {
+  return t('service.' + slug) === 'service.' + slug ? slug || t('unknown') : t('service.' + slug);
+}
+
+function stackState(stack) {
+  if (!stack.installed) return ['missing', 'muted'];
+  if (stack.running === true) return ['running', 'teal'];
+  if (stack.running === false) return ['stopped', 'red'];
+  return ['installed', 'amber'];
+}
+
+function externalService(stack, label) {
+  let url;
+  try { url = new URL(stack.url); } catch { return null; }
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  return element('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer', class: 'text-link',
+    'aria-label': label }, label, icon('external'));
+}
+
+function gauge(value, maximum, label, tone = 'teal') {
+  return element('progress', {
+    class: 'gauge ' + tone, max: Math.max(1, maximum),
+    value: Math.max(0, Math.min(value, maximum)), 'aria-label': label,
+  });
+}
+
+function quotaBlock(data) {
+  return div('quota-line',
+    div('between', div('inline', icon('database'), text('strong', t('storage30'))),
+      code(gib(data.db_bytes) + ' / ' + gib(data.quota_bytes) + ' GiB · SQLite WAL')),
+    gauge(data.db_bytes, data.quota_bytes, t('storage30'), 'blue'));
+}
+
+function activityStatus(row) {
+  let status = row.status ? String(row.status) : t(row.blocked ? 'blocked' : 'allowed');
+  if (row.hits > 1) status += ' × ' + number(row.hits);
+  return badge(status, row.status === 451 || row.status === 429 ? 'amber' : row.blocked ? 'red' : 'teal');
+}
+
+function ipButton(ip, classes = 'ip-button') {
+  return button(ip, () => diagnose(ip), { kind: classes, title: t('diag') });
+}
+
+function accessList(rows, { actions = false, inspectIP = true, emptyLabel = 'empty',
+  changed = () => {}, activeBans, unbanned } = {}) {
+  if (!rows.length) return empty(emptyLabel);
+  const rowActions = (row) => div('row-actions',
+    button(t('diag'), () => diagnose(row.ip), { kind: 'button small', glyph: 'search' }),
+    button(t('allow'), () => trustedDialog({ source: row.ip, changed }), { kind: 'button small' }),
+    button(t('deny'), () => blockSource(row.ip, changed), { kind: 'button small soft-danger' }));
+  const source = (row) => inspectIP ? ipButton(row.ip) : code(row.ip);
+  const desktop = table(['time', 'source', 'service', 'status', ...(actions ? ['action'] : [])],
+    rows.map((row) => [code(clock(row.last_seen)), source(row), serviceName(row.service),
+      activityStatus(row), ...(actions ? [rowActions(row)] : [])]), 'desktop-only access-table');
+  const mobile = div('mobile-only card-stream', rows.map((row) => {
+    const ban = activeBans?.get(row.ip);
+    return element('article', { class: 'access-card' },
+      div('between access-meta', code(clock(row.last_seen)), activityStatus(row)),
+      div('access-path', source(row), icon('arrow'), text('strong', serviceName(row.service))),
+      ban && div('between event-ban', badge(t('pool.' + ban.kind), 'amber'), ttl(ban),
+        button(t('unban'), () => operate('unban', { ip: row.ip }, () => unbanned(row.ip)),
+          { kind: 'button small accent', glyph: 'unlock' })),
+      actions && rowActions(row));
+  }));
+  return div('access-list', desktop, mobile);
+}
+
+function updateWhenLive(container, refresh) {
+  let pending;
+  refreshFeed = () => {
+    if (pending) return;
+    pending = setTimeout(() => {
+      pending = undefined;
+      if (container.isConnected && !container.contains(document.activeElement)) refresh();
+    }, 1600);
+  };
+  screenCleanups.push(() => clearTimeout(pending));
+}
+
+function overview(container) {
+  const range = segments(windows, state.overviewWindow, (key) => { state.overviewWindow = key; render(); },
+    t('period'), 'period');
+  const hero = div('health-banner mobile-only');
+  const desktopHealth = div('desktop-only overview-health');
+  const metrics = div('metrics');
+  const trend = div('overview-row trend-row');
+  const secondary = div('overview-row');
+  const flow = div('overview-live');
+  container.append(titleBlock('overview', [desktopHealth, range]), hero, metrics, trend, secondary, flow);
+  const statsCell = div('metric-list');
+  metrics.append(statsCell);
+  const trendCell = div('chart-body');
+  const mitigationCell = div('mitigation-body');
+  const subnets = div('subnets-body');
+  const stacks = div('stack-mini-grid');
+  const events = div('');
+  const status = div('edge-health');
+  const chart = panel('trend', trendCell, { glyph: 'traffic', className: 'trend-panel',
+    accessory: div('legend', div('inline', dot('blue'), t('requests')), div('inline', dot('teal'), t('blocked'))) });
+  const share = panel('mitigation', mitigationCell, { glyph: 'block', className: 'mitigation-panel' });
+  trend.append(chart, share);
+  secondary.append(panel('topSubnets', subnets, { hint: 'topCaption', glyph: 'network',
+    accessory: navLink('radar', 'viewRadar', 'overview', 'text-link compact-link') }),
+  panel('core', stacks, { glyph: 'server', accessory: navLink('audit', 'viewStacks', 'overview', 'text-link compact-link') }));
+  flow.append(panel('liveFeed', events, { hint: 'redacted', glyph: 'traffic',
+    accessory: navLink('traffic', 'viewTraffic', 'overview', 'text-link compact-link') }));
+  hero.append(status);
+  load(status, () => request('status'), (data) => {
+    const statusKey = data.rollback_pending ? 'rollback' : !data.enabled ? 'offline'
+      : data.phase === 'active' ? 'active' : 'observation';
+    const tone = statusKey === 'active' ? 'teal' : 'amber';
+    desktopHealth.replaceChildren(badge(t(statusKey), tone, 'shield'));
+    status.className = 'edge-health ' + tone;
+    status.replaceChildren(div('health-icon', icon('shield')), div('', text('strong', t(statusKey)),
+      text('small', t(Object.keys(data.collector_errors || {}).length ? 'collectorWarning' : 'edge'))),
+    dot(tone));
+  });
+  [trendCell, mitigationCell, subnets].forEach(busy);
+  const fetchOverview = async () => {
+    try { return await request('overview', { query: { window: state.overviewWindow } }); }
+    catch (error) {
+      for (const cell of [trendCell, mitigationCell, subnets]) {
+        cell.removeAttribute('aria-busy');
+        cell.replaceChildren(empty('unavailable', 'info'));
+      }
+      throw error;
+    }
+  };
+  load(statsCell, fetchOverview, (data) => {
+    for (const cell of [trendCell, mitigationCell, subnets]) cell.removeAttribute('aria-busy');
+    const rate = data.total_requests ? data.blocked_total / data.total_requests : 0;
+    const indicators = [
+      ['requests', number(data.total_requests), 'traffic', 'blue'],
+      ['allowed', number(data.allowed_total), 'shield', 'teal'],
+      ['blocked', number(data.blocked_total), 'block', 'red'],
+      ['rate', percent(rate), 'radar', 'amber'],
+      ['storage', gib(data.db_bytes), 'database', 'violet', `/ ${gib(data.quota_bytes)} GiB`],
+    ];
+    statsCell.replaceChildren(...indicators.map(([label, value, glyph, tone, suffix]) =>
+      div('metric ' + tone, div('metric-top', text('h2', t(label)), div('metric-icon', icon(glyph))),
+        div('metric-reading', text('strong', value, 'mono'), suffix && text('small', suffix, 'mono')),
+        text('p', t(label + 'Hint')))));
+    const canvas = element('canvas', { class: 'trend-canvas', tabindex: '0', 'aria-label': t('chartAxes') });
+    const announce = element('span', { class: 'sr-only', 'aria-live': 'polite' });
+    trendCell.replaceChildren(canvas, announce);
+    if (data.total_requests === 0) trendCell.append(text('span', t('chartEmpty'), 'chart-empty'));
+    screenCleanups.push(trendChart(canvas, announce, data.trend, state.overviewWindow));
+    mitigationCell.replaceChildren(
+      div('breakdown-total', text('strong', number(data.blocked_total), 'mono'), text('span', t('mitigatedTotal'))),
+      element('div', { class: 'stacked-bar', 'aria-hidden': 'true' }),
+      div('breakdown-list', data.mitigation_share.map(({ category, share, hits }) =>
+        div('breakdown-line', dot(categories[category]), text('span', t('category.' + category)),
+          element('span', { class: 'mono', title: number(hits) }, percent(share))))));
+    const bar = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    bar.setAttribute('viewBox', '0 0 1000 10');
+    bar.setAttribute('preserveAspectRatio', 'none');
+    let offset = 0;
+    for (const entry of data.mitigation_share) {
+      const segment = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      segment.setAttribute('class', 'fill-' + categories[entry.category]);
+      segment.setAttribute('x', offset);
+      segment.setAttribute('width', entry.share * 1000);
+      segment.setAttribute('height', 10);
+      bar.append(segment);
+      offset += entry.share * 1000;
+    }
+    mitigationCell.querySelector('.stacked-bar').replaceChildren(bar);
+    subnets.replaceChildren(data.top_subnets.length
+      ? table(['subnet', 'mainCategory', 'hits'], data.top_subnets.map((row) =>
+        [code(row.cidr), badge(t('category.' + row.category), categories[row.category]), code(number(row.hits))]), 'subnet-table')
+      : empty());
+  });
+  load(stacks, () => request('stacks'), (data) => {
+    stacks.replaceChildren(...data.map((stack) => {
+      const [label, tone] = stackState(stack);
+      return div('stack-mini', icon('server'), div('', text('strong', serviceName(stack.service)),
+        div('inline mini-status', dot(tone), t(label))),
+      stack.installed && stack.url && externalService(stack, t('openService')));
+    }));
+  });
+  const refresh = (initial = false) => load(events, () => request('search', { query: { limit: 8 } }),
+    (data) => events.replaceChildren(accessList(data.items)), initial);
+  refresh(true);
+  updateWhenLive(events, refresh);
+}
+
+function traffic(container) {
+  const filter = state.traffic;
+  const controls = segments([['live', 'liveSSE'], ...windows.slice(0, 2), ['30d', 'all30']], filter.mode,
+    (mode) => { filter.mode = mode; render(); }, t('period'), 'period');
+  const query = div('traffic-filters');
+  const rows = div('traffic-results');
+  const footer = div('traffic-footer');
+  const quota = div('quota-box');
+  let cursor;
+  let dataRows = [];
+  let loading = false;
+  let paged = false;
+  let queryGeneration = 0;
+  let activeBans = new Map();
+  const choose = (key, value) => { filter[key] = value; render(); };
+  query.append(div('filter-row', searchForm(t('ipSearch'), filter.ip, (value) => choose('ip', value)),
+    segments([['', 'all'], ['false', 'allowed'], ['true', 'blockedOnly']], filter.access,
+      (value) => choose('access', value), t('status'), 'choice')),
+  segments([['', 'all'], ...services.map((service) => [service, 'service.' + service])], filter.service,
+    (value) => choose('service', value), t('service'), 'chips'));
+  container.append(titleBlock('traffic', controls),
+    panel(filter.mode === 'live' ? 'liveFeed' : 'trafficRecords', div('', query, rows, footer),
+      { glyph: 'traffic', accessory: filter.mode === 'live' ? streamBadge() : null }), quota);
+
+  function drawRows() {
+    rows.replaceChildren(accessList(dataRows, {
+      actions: true, emptyLabel: 'noMatches', changed: () => fetchRows(), activeBans,
+      unbanned: (ip) => { activeBans.delete(ip); drawRows(); },
+    }));
+  }
+
+  async function refreshBans() {
+    try {
+      const entries = await request('bans');
+      const updated = new Map();
+      for (const ban of entries) {
+        if (ban.expiry !== -1 && ban.expiry <= now()) continue;
+        const previous = updated.get(ban.ip);
+        if (!previous || (previous.expiry !== -1 && (ban.expiry === -1 || ban.expiry > previous.expiry))) {
+          updated.set(ban.ip, ban);
+        }
+      }
+      activeBans = updated;
+    } catch {
+      activeBans.clear();
+    }
+    if (rows.isConnected && dataRows.length && !rows.contains(document.activeElement)) drawRows();
+  }
+
+  async function fetchRows({ more = false, initial = false } = {}) {
+    if (loading || (more && !cursor)) return;
+    loading = true;
+    const generation = ++queryGeneration;
+    if (initial) busy(rows);
+    if (more) for (const control of footer.querySelectorAll('button')) control.disabled = true;
+    try {
+      const days = { live: 1, '24h': 1, '7d': 7, '30d': 30 }[filter.mode];
+      const data = await request('search', { query: {
+        start: now() - days * 86400, ip: filter.ip, service: filter.service, blocked: filter.access,
+        before: more ? cursor.join(',') : undefined, limit: 35,
+      } });
+      if (!rows.isConnected || generation !== queryGeneration) return;
+      if (more) paged = true;
+      dataRows = more ? [...dataRows, ...data.items] : data.items;
+      cursor = data.next;
+      drawRows();
+      footer.replaceChildren(text('span', t('entries', { number: number(dataRows.length) }), 'muted'),
+        cursor ? button(t('next'), () => fetchRows({ more: true }), { glyph: 'arrow' }) : null);
+    } catch (error) {
+      if (!rows.isConnected) return;
+      if (more && dataRows.length) {
+        notify(errorText(error), true);
+        for (const control of footer.querySelectorAll('button')) control.disabled = false;
+      } else rows.replaceChildren(failure(error, () => fetchRows({ initial: true })));
+    } finally { loading = false; rows.removeAttribute('aria-busy'); }
+  }
+  void fetchRows({ initial: true });
+  if (filter.mode === 'live') {
+    void refreshBans();
+    const timer = setInterval(refreshBans, 15000);
+    screenCleanups.push(() => clearInterval(timer));
+    updateWhenLive(rows, () => { if (!paged) void fetchRows(); });
+  }
+  load(quota, () => request('overview', { query: { window: '24h' } }), (data) => quota.replaceChildren(quotaBlock(data)));
+}
+
+async function blockSource(source, changed) {
+  if (await confirmAction(t('blockIP', { source }), t('blockHint'), true)) {
+    await operate('blacklist.add', { source, days: 30 }, changed);
+  }
+}
+
+function trustedDialog({ source = '', changed = () => {} } = {}) {
+  const { dialog, body } = createDialog(t('addTrusted'));
+  const src = input({ value: source, maxlength: 253, required: true, spellcheck: 'false', placeholder: '203.0.113.8' });
+  const days = input({ type: 'number', value: '7', min: '1', max: '90', required: true });
+  const note = input({ type: 'text', maxlength: 200 });
+  const exempt = input({ type: 'checkbox' });
+  const error = element('p', { class: 'form-error', role: 'alert' });
+  const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
+  const form = element('form', { class: 'form' }, labelField(t('sourceField'), src), labelField(t('days'), days),
+    labelField(t('note'), note), element('label', { class: 'checkbox-line' }, exempt, t('exempt')), error, submit);
+  submitForm(form, submit, error, async () => {
+    await write('whitelist.add', { source: src.value.trim(), days: Number(days.value), exempt: exempt.checked, note: note.value.trim() });
+    dialog.close();
+    changed();
+    notify(t('saved'));
+  });
+  body.append(form);
+  dialog.showModal();
+}
+
+function remaining(seconds) {
+  if (seconds >= 86400) return number(seconds / 86400, { maximumFractionDigits: 1, style: 'unit', unit: 'day', unitDisplay: 'short' });
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map((value) => String(value).padStart(2, '0')).join(':');
+}
+
+function ttl(ban) {
+  const content = div('ttl');
+  if (ban.expiry < 0) return div('ttl', badge(t('permanent'), 'red'), gauge(1, 1, t('permanent'), 'red'));
+  const value = text('span', '', 'mono');
+  const max = ban.duration || Math.max(1, Math.ceil(ban.expiry - now()));
+  const bar = gauge(0, max, t('expiry'), 'amber');
+  content.append(value, bar);
+  const update = () => {
+    const seconds = Math.max(0, Math.ceil(ban.expiry - now()));
+    value.textContent = seconds ? t('remaining', { time: remaining(seconds) }) : t('expired');
+    bar.value = Math.min(max, seconds);
+  };
+  update();
+  ttlUpdates.set(content, update);
+  return content;
+}
+
+function radar(container) {
+  const filter = state.radar;
+  const tabs = segments([['dynamic', 'dynamic'], ['trusted', 'trusted'], ['blacklist', 'blacklist']], filter.mode,
+    (value) => { filter.mode = value; filter.search = ''; render(); }, t('radar'), 'view-tabs');
+  const content = div('radar-content');
+  container.append(titleBlock('radar'), tabs, content);
+  const redraw = () => { if (content.isConnected) render(); };
+  const search = searchForm(t('banSearch'), filter.search, (value) => { filter.search = value; redraw(); });
+  const matches = (value) => !filter.search || value.toLowerCase().includes(filter.search.toLowerCase());
+  if (filter.mode === 'dynamic') {
+    const rows = div('radar-results');
+    const filters = segments([['all', 'all'], ...pools.map((name) => [name, 'pool.' + name])], filter.pool,
+      (value) => { filter.pool = value; redraw(); }, t('pool'), 'chips');
+    const cidr = filter.search.includes('/') ? filter.search : undefined;
+    const refresh = () => load(rows, () => request('bans', { query: { ip: cidr } }), (data) => {
+      const selected = data.filter((ban) => (cidr || matches(ban.ip)) && (filter.pool === 'all' || ban.kind === filter.pool));
+      if (!selected.length) { rows.replaceChildren(empty('noMatches', 'radar')); return; }
+      const actions = (ban) => div('row-actions',
+        button(t('diag'), () => diagnose(ban.ip), { kind: 'button small', glyph: 'search' }),
+        button(t('unban'), () => operate('unban', { ip: ban.ip }, refresh), { kind: 'button small accent', glyph: 'unlock' }));
+      rows.replaceChildren(
+        table(['source', 'pool', 'expiry', 'action'], selected.map((ban) => [
+          ipButton(ban.ip), badge(t('pool.' + ban.kind), 'amber'), ttl(ban), actions(ban),
+        ]), 'desktop-only'),
+        div('card-stream mobile-only', selected.map((ban) =>
+          element('article', { class: 'access-card ban-card' },
+            div('between', ipButton(ban.ip), badge(t('pool.' + ban.kind), 'amber')), ttl(ban), actions(ban)))));
+    });
+    content.append(panel('dynamic', div('', div('traffic-filters', search, filters), rows), {
+      glyph: 'radar', accessory: button('', refresh, { kind: 'icon-button', glyph: 'refresh', title: t('refresh') }),
+    }));
+    refresh();
+  } else if (filter.mode === 'trusted') {
+    const rows = div('policy-list');
+    const refresh = () => load(rows, () => request('whitelist'), (data) =>
+      rows.replaceChildren(policyRows(data.filter((row) => matches(row.source)), true, refresh)));
+    const add = button(t('addTrusted'), () => trustedDialog({ changed: refresh }), { kind: 'button primary', glyph: 'plus' });
+    const self = button(t('allowSelf'), async () => {
+      self.disabled = true;
+      try {
+        const { client_ip: ip } = await request('status');
+        if (await confirmAction(t('unbanAllow'), ip)) await operate('unban.whitelist', { ip }, refresh);
+      } catch (error) { if (state.authenticated) notify(errorText(error), true); }
+      finally { self.disabled = false; }
+    }, { glyph: 'shield' });
+    content.append(panel('trusted', div('', div('traffic-filters', div('filter-row', search, div('row-actions', self, add))), rows),
+      { glyph: 'shield' }));
+    refresh();
+  } else {
+    const candidates = div('policy-list');
+    const entries = div('policy-list');
+    const ledger = div('policy-list');
+    const refresh = () => {
+      load(candidates, () => request('suggestions'), (data) => {
+        const items = data.filter((row) => row.cidr.endsWith('/24') && matches(row.cidr));
+        candidates.replaceChildren(items.length ? div('record-list', items.map((row) => div('record',
+          div('record-title', code(row.cidr), text('small', t('eligible', { number: number(row.distinct_ips) }))),
+          badge(number(row.hits) + ' · ' + t('hits'), 'amber'),
+          button(t('deny'), async () => {
+            if (await confirmAction(t('blockIP', { source: row.cidr }), t('autoHint'), true)) {
+              await operate('blacklist.auto', { source: row.cidr }, refresh);
+            }
+          }, { kind: 'button small soft-danger', glyph: 'block' })))) : empty('noCandidates', 'network'));
+      });
+      load(entries, () => request('blacklist'), (data) =>
+        entries.replaceChildren(policyRows(data.filter((row) => matches(row.source)), false, refresh)));
+      load(ledger, () => request('history', { query: { limit: 100 } }), (data) =>
+        ledger.replaceChildren(historyRows(data.filter((row) => matches(row.target || '')))));
+    };
+    const auto = button(t('autoBlock'), async () => {
+      if (await confirmAction(t('autoBlock'), t('autoHint'), true)) await operate('blacklist.auto', {}, refresh);
+    }, { glyph: 'network', kind: 'button primary' });
+    const clear = button(t('autoClear'), async () => {
+      if (await confirmAction(t('autoClear'), t('clearHint'), true)) await operate('blacklist.clear_auto', {}, refresh);
+    }, { glyph: 'x', kind: 'button soft-danger' });
+    content.append(panel('suggestions', div('', div('traffic-filters', div('filter-row', search, div('row-actions', auto, clear))), candidates),
+      { glyph: 'network' }), panel('blacklistCurrent', entries, { glyph: 'block' }), panel('ledger', ledger, { glyph: 'audit' }));
+    refresh();
+  }
+}
+
+function policyRows(rows, trusted, refresh) {
+  if (!rows.length) return empty('noMatches');
+  return div('record-list', rows.map((row) => div('record',
+    div('record-title', code(row.source), text('small', row.expiry ? stamp(row.expiry) : t('permanent'))),
+    trusted && badge(t('scope.' + row.scope), 'teal'),
+    row.expiry && row.expiry <= now() && badge(t('expired'), 'muted'),
+    button(t('remove'), async () => {
+      if (await confirmAction(t('removeSource', { source: row.source }))) {
+        await operate(trusted ? 'whitelist.del' : 'blacklist.del', { source: row.source }, refresh);
+      }
+    }, { glyph: 'x', kind: 'button small' }))));
+}
+
+function historyRows(rows) {
+  if (!rows.length) return empty();
+  const action = (row) => t('operation.' + row.action) === 'operation.' + row.action
+    ? row.action : t('operation.' + row.action);
+  const result = (row) => badge(t(row.result), row.result === 'applied' ? 'teal' : row.result === 'failed' ? 'red' : 'amber');
+  const isAudit = !Object.hasOwn(rows[0], 'target');
+  const id = (row) => '#' + row.id;
+  const desk = table(['serial', 'time', 'action', isAudit ? 'operation' : 'sourceField', 'status'],
+    rows.map((row) => [code(id(row)), code(stamp(row.ts)), action(row),
+      code(isAudit ? row.operation ? '#' + row.operation : '—' : row.target || '—'), result(row)]), 'desktop-only');
+  return div('', desk, div('mobile-only card-stream', rows.map((row) => element('article', { class: 'access-card' },
+    div('between access-meta', code(id(row) + ' · ' + stamp(row.ts)), result(row)),
+    div('between', text('strong', action(row)), !isAudit && code(row.target || '—'))))));
+}
+
+function diagnose(ip) {
+  const { dialog, body } = createDialog(t('diagTitle'), t('diagDesc'), 'diagnosis');
+  const heading = div('diagnosis-ip', icon('network'), code(ip));
+  const layers = div('diagnosis-layers');
+  const trail = div('diagnosis-trail');
+  const previous = div('diagnosis-priors');
+  const show = () => {
+    load(layers, () => request('diagnose', { query: { ip } }), (data) => {
+      const states = { blocked: 'red', unavailable: 'muted', expired: 'amber', observation: 'blue',
+        exempt: 'teal', clear: 'teal', allowed: 'teal', observed: 'blue' };
+      layers.replaceChildren(...Array.from({ length: 5 }, (_, index) => {
+        const item = data.layers?.[index] || { state: 'unavailable' };
+        const detail = [
+          item.country && code(item.country), item.scope && t('scope.' + item.scope), item.gateway && t('gateway'),
+          ...(item.bans || []).map((ban) => badge(t('pool.' + ban.kind), 'amber')),
+          ...(item.blacklist || []).map(code), item.drop && code(item.drop),
+          item.count && t('entries', { number: number(item.count) }),
+        ];
+        return div('layer', text('span', index + 1, 'layer-number mono'),
+          div('', text('strong', t('layer.' + (index + 1))), div('layer-detail', detail)),
+          badge(t('layerState.' + item.state), states[item.state] || 'muted'));
+      }));
+    });
+    load(trail, () => request('search', { query: { ip, start: now() - 30 * 86400, limit: 20 } }),
+      (data) => trail.replaceChildren(accessList(data.items, { inspectIP: false })));
+    load(previous, () => request('priors', { query: { target: ip } }), (data) => {
+      const total = Object.entries(data).filter(([key]) => key === 'ban' || key === 'blacklist.add' || key === 'blacklist.auto')
+        .reduce((sum, [, count]) => sum + count, 0);
+      previous.replaceChildren(icon('audit'), text('strong', t('priors')), badge(t('priorsCount', { number: number(total) }), 'blue'));
+    });
+  };
+  const action = (method, data) => async (event) => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    try {
+      await operate(method, data, () => { show(); refreshFeed?.(); });
+    } finally { control.disabled = false; }
+  };
+  const fullHistory = button(t('all30'), () => {
+    state.traffic = { mode: '30d', ip, service: '', access: '' };
+    dialog.close();
+    go('traffic');
+  }, { kind: 'plain', glyph: 'arrow' });
+  body.append(heading, layers, previous,
+    panel('trail', trail, { glyph: 'traffic', className: 'inset-panel', accessory: fullHistory }));
+  dialog.append(div('dialog-actions sticky-actions',
+    button(t('unbanOnly'), action('unban', { ip }), { glyph: 'unlock' }),
+    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7 }), { kind: 'button primary', glyph: 'shield' })));
+  dialog.showModal();
+  show();
+}
+
+function regions(container) {
+  const content = div('region-content');
+  container.append(titleBlock('regions'), content);
+  const show = () => load(content, () => request('geo'), (data) => {
+    let mode = data.mode === 'global' ? 'global'
+      : data.mode === 'allow-only' && data.allowed.length === 1 && data.allowed[0] === 'CN' ? 'cn' : 'custom';
+    let strategy = data.mode === 'allow-only' ? 'allow' : 'deny';
+    const selections = {
+      allow: new Set(data.mode === 'allow-only' ? data.allowed : []),
+      deny: new Set(data.denied),
+    };
+    const geo = div('geo-body');
+    const sites = div('sites-body');
+    const probeMap = Object.fromEntries(data.probes.map((probe) => [probe.name, probe]));
+    const probes = div('probe-steps', ['allow', 'deny', 'unknown', 'switch'].map((key) => {
+      const probe = probeMap[key];
+      const verified = Boolean(data.published && (key === 'switch' || probe));
+      return div('probe-step', div('probe-result', icon(verified ? 'check' : 'clock'),
+        text('strong', key === 'switch' ? t('probe.switch') : probe ? String(probe.status) : '—', key === 'switch' ? '' : 'mono')),
+      text('small', key === 'switch' ? t(verified ? 'applied' : 'unverified')
+        : data.published && !probe ? t('noProbe') : t('probe.' + key)),
+      probe?.country && code(probe.country), verified && text('span', '', 'probe-verified'));
+    }));
+    const currentKey = mode === 'cn' ? 'geoCN' : mode === 'global' ? 'geoGlobal' : 'geoCustom';
+    const choices = [['cn', 'geoCN', 'shield'], ['global', 'geoGlobal', 'regions'], ['custom', 'geoCustom', 'radar']];
+    const paint = () => {
+      const modes = div('mode-grid', choices.map(([key, label, glyph]) => {
+        const node = button('', () => { mode = key; paint(); }, { kind: 'mode-card', title: t(label) });
+        node.setAttribute('aria-pressed', key === mode);
+        node.append(div('between', div('mode-icon', icon(glyph)), text('span', '', 'radio-mark')),
+          text('strong', t(label)), text('span', t(label + 'Hint'), 'mode-hint'));
+        return node;
+      }));
+      const custom = div('countries');
+      if (mode === 'custom') {
+        const selected = selections[strategy];
+        const summary = text('span', '', 'muted');
+        const list = element('div', { class: 'country-list', role: 'group', 'aria-label': t('countries') });
+        const names = new Intl.DisplayNames([locale()], { type: 'region' });
+        const filter = input({ type: 'search', class: 'control', 'aria-label': t('countrySearch'), placeholder: t('countrySearch') });
+        const update = () => { summary.textContent = t('countriesSelected', { number: number(selected.size) }); };
+        function drawCountries() {
+          const query = filter.value.trim().toLowerCase();
+          list.replaceChildren(...data.countries.filter((cc) => (cc + ' ' + names.of(cc)).toLowerCase().includes(query)).map((cc) => {
+            const field = input({ type: 'checkbox', checked: selected.has(cc), value: cc });
+            field.addEventListener('change', () => {
+              if (field.checked) selected.add(cc); else selected.delete(cc);
+              update();
+            });
+            return element('label', { class: 'country-option' }, field, code(cc), text('span', names.of(cc)));
+          }));
+        }
+        filter.addEventListener('input', drawCountries);
+        custom.append(segments([['allow', 'onlySelected'], ['deny', 'denySelected']], strategy,
+          (key) => { strategy = key; paint(); }, t('geoCustom'), 'choice'),
+        div('between country-tools', filter, summary), list);
+        drawCountries();
+        update();
+      }
+      const submit = button(t('geoApply'), async () => {
+        const values = [...selections[strategy]].sort();
+        if (mode === 'custom' && !values.length && strategy === 'allow') { notify(t('countriesRequired'), true); return; }
+        const method = mode === 'global' || (mode === 'custom' && !values.length) ? 'geo.reset'
+          : mode === 'cn' || strategy === 'allow' ? 'geo.allow-only' : 'geo.set-deny';
+        const fields = method === 'geo.reset' ? {} : { countries: mode === 'cn' ? ['CN'] : values };
+        if (await confirmAction(t('geoConfirm'), t('geoConfirmHint'))) {
+          submit.disabled = true;
+          try { await operate(method, fields, show); }
+          finally { submit.disabled = false; }
+        }
+      }, { glyph: 'check', kind: 'button primary' });
+      geo.replaceChildren(modes, mode === 'custom' ? custom : '', div('panel-actions', submit));
+    };
+    const refreshSites = () => load(sites, () => request('sites'), (result) => {
+      sites.replaceChildren(div('sites-note', text('p', t('sitesHint')), command('include /etc/vpskit-edge/ordinary.conf;')),
+        result.items.length ? div('record-list', result.items.map((site) => div('record',
+          div('record-title', code(site.host)), badge(t('role.' + site.role), site.role === 'admin' ? 'muted' : 'blue'),
+          site.role !== 'admin' && button(t('remove'), async () => {
+            if (await confirmAction(t('removeSource', { source: site.host }))) {
+              await operate('site.del', { host: site.host, role: site.role }, refreshSites);
+            }
+          }, { kind: 'button small', glyph: 'x' })))) : empty());
+    });
+    content.replaceChildren(panel('geoPolicy', geo, { glyph: 'regions', accessory: badge(t(currentKey), 'teal') }),
+      panel('sites', sites, { glyph: 'network', accessory: button(t('addSite'), () => siteDialog(refreshSites),
+        { kind: 'button primary', glyph: 'plus' }) }),
+      panel('probes', probes, { glyph: 'traffic', accessory: badge(t(data.published ? 'applied' : 'unverified'), data.published ? 'teal' : 'amber') }));
+    paint();
+    refreshSites();
+  });
+  show();
+}
+
+function siteDialog(refresh) {
+  const { dialog, body } = createDialog(t('addSite'));
+  const host = input({ required: true, maxlength: 253, spellcheck: 'false', placeholder: 'status.example.com' });
+  const role = labelSelect(['status', 'api', 'sub'].map((key) => [key, t('role.' + key)]), 'status');
+  const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
+  const error = element('p', { class: 'form-error', role: 'alert' });
+  const form = element('form', { class: 'form' }, labelField(t('hosts'), host), labelField(t('role'), role), error, submit);
+  submitForm(form, submit, error, async () => {
+    await write('site.add', { host: host.value.trim(), role: role.value });
+    dialog.close();
+    refresh();
+    notify(t('saved'));
+  });
+  body.append(form);
+  dialog.showModal();
+}
+
+function audit(container) {
+  const stacks = div('stack-grid');
+  const checks = div('checks');
+  const entries = div('audit-log');
+  const verified = div('');
+  const verify = () => load(verified, () => request('audit'), ({ valid }) =>
+    verified.replaceChildren(badge(t(valid ? 'auditValid' : 'auditInvalid'), valid ? 'teal' : 'red', valid ? 'check' : 'info')));
+  const refresh = () => {
+    load(stacks, () => request('stacks'), (data) => {
+      stacks.replaceChildren(...data.map((stack) => {
+        const [label, tone] = stackState(stack);
+        return div('stack-card', div('between', div('metric-icon', icon('server')), badge(t(label), tone)),
+          text('h3', serviceName(stack.service)), code(stack.id),
+          div('between stack-uid', text('span', t('isolation')), stack.uid ? code(stack.uid) : text('small', t('noIsolation'))),
+          stack.installed && stack.url && externalService(stack, t('openService')));
+      }));
+    });
+    load(checks, () => request('compliance'), (data) => {
+      checks.replaceChildren(...data.items.map((item) => div('check-unit',
+        div('between', div('inline', icon(item.state === 'pass' ? 'check' : 'info', item.state === 'pass' ? 'teal' : 'amber'),
+          text('strong', t('check.' + item.id))), badge(t(item.state), item.state === 'pass' ? 'teal' : 'amber')),
+        item.id === 'storage' && quotaBlock(item))));
+    });
+    load(entries, () => request('audit-log'), (data) => entries.replaceChildren(historyRows(data)));
+    verify();
+  };
+  const commands = [enrollmentCommand, 'sudo vpskit --shield ssh status', 'sudo vpskit --shield ssh reset-password',
+    'sudo vpskit --shield ssh reset-2fa', 'sudo vpskit --shield ssh revoke-sessions', 'sudo vpskit --shield ssh unlock'];
+  container.append(titleBlock('audit', button(t('refresh'), refresh, { glyph: 'refresh' })),
+    panel('stackMatrix', stacks, { glyph: 'server', hint: 'stackHint' }),
+    panel('compliance', checks, { glyph: 'shield' }),
+    panel('auditChain', entries, { glyph: 'audit', hint: 'auditRetention', accessory: verified }),
+    panel('recoverySSH', div('commands', commands.map(command)), { glyph: 'terminal' }));
+  refresh();
+}
+
+configureAPI({ askForUnlock: stepDialog, onExpired: expireSession, onWindow: renderWindow });
+setInterval(() => {
+  renderWindow();
+  for (const [element, update] of ttlUpdates) {
+    if (element.isConnected) update();
+    else ttlUpdates.delete(element);
+  }
+}, 1000);
+window.addEventListener('popstate', render);
+async function start() {
+  try {
+    await request('auth/session', { allowUnauthorized: true });
+    startSession();
+  } catch {
+    await checkEnrollment();
+  }
+}
+void start();

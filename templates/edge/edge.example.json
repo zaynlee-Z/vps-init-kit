@@ -1,6 +1,6 @@
 {
   "domain": "example.com",
-  "admin_sites": ["ops-cpa", "ops-dg", "ops-npm", "ops-sui"],
+  "admin_sites": ["ops-cpa", "ops-dg", "ops-npm", "ops-sui", "ops-kit"],
   "api_sites": ["api"],
   "site_defaults_version": 2,
   "sub_sites": ["sub", "boost"],

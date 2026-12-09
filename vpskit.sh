@@ -137,11 +137,28 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               建议高危 IPv4 /24 与 IPv6 /64 网段
   --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--dry-run] [--no-single-ip]
                                               单 IP 与网段各限 --max-add 条。--no-single-ip 仅拉黑网段
-  --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
+                                              需要可读的 NPMplus access.log；至少回溯 24 小时的 Web 正常访问
+  --geo <list|allow-only|deny|allow|reset>    管理地区放行与封禁策略并校验同步
+  --geo set-deny CC [CC...]                  整体替换地区黑名单并运行探针
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
                                               查看或解除动态封禁。指定 IP 时同时清理单 IP 和覆盖它的自动网段条目
                                               解封的 IP 及其所属自动聚合网段 24 小时内免于自动拉黑
-  --edge-upgrade                              在线升级 nftables、Fail2ban 与 10 分钟自动黑名单定时任务
+  --edge-unban IP --whitelist [--days 7] [--note TEXT] [--exempt]
+                                              发布并核验白名单后解封；--exempt 同时豁免公网 Web 的 DROP 情报
+  --edge-upgrade                              在线升级边缘规则、NPMplus 脱敏日志及 Shield 控制台
+  --shield <start|stop|status|audit>          管理 Shield 本地 Unix socket 控制台与权限审计
+  --shield proxy-config [--origin https://ops-kit.<domain>] [--proxy-uid 20010] [--proxy-gid GID]
+                                              手工配置受信代理；省略 origin 时读取 /srv 主域名
+                                              GID 默认同 UID，自定义 GID 自动加入服务附加组
+  --shield <stacks|compliance|audit-log>      查看服务栈、结构化合规体检与最近 50 条脱敏流水
+  --shield rollback --yes                    停用并移除 Shield 服务，保留数据与审计链
+  --shield ssh <enroll|status|reset-password|reset-2fa|revoke-sessions|unlock [IP]>
+                                              在 root SSH 终端注册、轮换或恢复 Shield 凭据
+  --shield <serve|broker> --help              查看前台服务及 Unix socket 参数
+  --panel <init|reset-pw|reset-2fa|unlock [IP]>
+                                              快捷执行 Shield SSH 注册、重置密码、重置双因素或解锁
+  --panel <status|start|stop|audit|proxy-config|rollback --yes>
+                                              透传 Shield 服务管理命令；交互入口为主菜单 [s]
   --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
   --anomalies [--hours 24] [--top 20]         查看 SSH、NPMplus、UFW、Reality 与高危 /24 或 /64 网段
@@ -691,7 +708,7 @@ backup_and_migration_menu() {
     done
 }
 
-# 主菜单 [s]: 新机初始化（低频/高影响）
+# 主菜单 [i]: 新机初始化（低频/高影响）
 new_server_init_menu() {
     local init_choice=""
     while true; do
@@ -786,6 +803,7 @@ run_interactive_menu() {
         printf '%b╚══════════════════════════════════════════════════════════════════╝%b\n' "$C_CYAN" "$C_RESET"
         echo ""
         printf '  %b安全防护%b\n' "$C_BOLD" "$C_RESET"
+        printf '  %b[s]%b VPSKit Shield 安全管控面板与急救箱\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[1]%b 封禁管理         %b查看动态封禁、解封或转永久黑名单%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[2]%b 异常处置         %b24h 异常排行、强拉黑、解封与加白%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[3]%b 实时监控         %b实时追踪入站请求与拦截事件%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -799,13 +817,13 @@ run_interactive_menu() {
         echo ""
         printf '  %b维护与初始化%b\n' "$C_BOLD" "$C_RESET"
         printf '  %b[9]%b 备份与清理       %b/srv 跨机迁移、快照清理与回滚%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[s]%b 新机初始化       %b开荒全流程、基础组件与边缘向导%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[i]%b 新机初始化       %b开荒全流程、基础组件与边缘向导%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[u]%b 更新工具箱       %b拉取最新代码与刷新全局命令%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 退出\n' "$C_RED" "$C_RESET"
         echo ""
 
         local choice=""
-        prompt_input "请输入选项 (回车不执行，0 退出)" "" choice
+        prompt_input "请输入选项 (回车或 0 退出)" "0" choice
         CURRENT_BACKUP_DIR=""
         [[ -z "$choice" ]] && continue
 
@@ -819,7 +837,8 @@ run_interactive_menu() {
             7) ssh_manage_users_menu ;;
             8) status_and_audit_menu ;;
             9) backup_and_migration_menu ;;
-            s|S) new_server_init_menu ;;
+            s|S) _edge_menu_shield ;;
+            i|I) new_server_init_menu ;;
             u|U) toolbox_update_menu ;;
             0|q|Q)
                 log_info "已退出 vps-init-kit。"
@@ -838,6 +857,20 @@ backup_policy_menu() {
 
 main() {
     case "${1:-}" in
+        --shield|--panel)
+            trap - ERR
+            local shield_entry="$1"
+            shift
+            if [[ "$shield_entry" == "--panel" ]]; then
+                case "${1:-}" in
+                    init) shift; set -- ssh enroll "$@" ;;
+                    reset-pw) shift; set -- ssh reset-password "$@" ;;
+                    reset-2fa|unlock) set -- ssh "$@" ;;
+                esac
+            fi
+            shield_cli "$@"
+            return
+            ;;
         --diagnose)
             trap - ERR
             shift

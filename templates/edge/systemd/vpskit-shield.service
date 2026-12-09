@@ -1,0 +1,39 @@
+[Unit]
+Description=VPSKit Shield Unix HTTP and event collector
+Requires=vpskit-shield-broker.socket
+After=vpskit-shield-broker.socket
+
+[Service]
+Type=simple
+User=vpskit-shield
+Group=vpskit-shield
+SupplementaryGroups=adm systemd-journal 20010
+UMask=0077
+StateDirectory=vpskit-shield
+StateDirectoryMode=0700
+RuntimeDirectory=vpskit-shield-http
+RuntimeDirectoryMode=0700
+# Keep the directory inode mounted by NPMplus across Shield restarts and stops.
+RuntimeDirectoryPreserve=yes
+EnvironmentFile=-/etc/vpskit-shield/proxy.env
+EnvironmentFile=-/etc/vpskit-shield/npmplus-timezone.env
+BindReadOnlyPaths=-/srv/logs/npmplus:/run/vpskit-shield-http/npmplus
+BindReadOnlyPaths=-/srv/data/vpskit-geoip:/run/vpskit-shield-http/geoip
+ExecStart=/usr/bin/python3 -B /usr/local/lib/vpskit-shield/current/lib/shield_cli.py serve --static /usr/local/lib/vpskit-shield/current/templates/shield/web --npm-logs /run/vpskit-shield-http/npmplus --country-db /run/vpskit-shield-http/geoip/current.mmdb
+ExecStopPost=-/usr/bin/rm -f /run/vpskit-shield-http/http.sock
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+InaccessiblePaths=-/srv/ops -/var/lib/vpskit-shield-broker -/var/lib/docker
+
+[Install]
+WantedBy=multi-user.target

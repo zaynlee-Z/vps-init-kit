@@ -293,6 +293,10 @@ run_module_security_audit() {
     fi
 
     # 6. Fail2ban 规则与转发链动作核查
+    if [[ -f /etc/systemd/system/vpskit-shield.service || -e /etc/vpskit-shield/proxy.env ]]; then
+        shield_cli audit && _audit_pass "VPSKit Shield 服务权限与审计链核验通过" \
+            || _audit_fail "VPSKit Shield 服务权限或审计链异常"
+    fi
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         _audit_pass "Fail2ban 入侵防御守护进程运行正常"
         _audit_ssh_fail2ban_whitelist

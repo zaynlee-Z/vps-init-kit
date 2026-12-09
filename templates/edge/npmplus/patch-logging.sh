@@ -8,7 +8,7 @@ test "$(grep -cF 'access_log off; # http' "$conf")" -eq 1
 awk '
   /^[[:space:]]*log_format alog / {
     print "  include /etc/vpskit-edge/http-base.conf;"
-    print "  log_format alog \047[$time_iso8601] peer=$vpskit_peer site=$vpskit_site method=$vpskit_method reason=$vpskit_reason status=$status\047;"
+    print "  log_format alog \047[$time_iso8601] peer=$vpskit_peer site=$vpskit_site service=$vpskit_service method=$vpskit_method reason=$vpskit_reason status=$status\047;"
     next
   }
   { print }

@@ -1,0 +1,13 @@
+[Unit]
+Description=VPSKit Shield Root Broker socket
+
+[Socket]
+ListenStream=/run/vpskit-shield/broker.sock
+SocketUser=root
+SocketGroup=vpskit-shield
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=VPSKit Shield Root Broker
+Requires=vpskit-shield-broker.socket
+After=vpskit-shield-broker.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+StateDirectory=vpskit-shield-broker
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /usr/local/lib/vpskit-shield/current/lib/shield_cli.py broker
+NoNewPrivileges=yes
+TimeoutStopSec=5min

@@ -26,7 +26,8 @@
         "ops-dg.__SRV_DOMAIN__",
         "ops-npm.__SRV_DOMAIN__",
         "ops-sui.__SRV_DOMAIN__",
-        "ops-cpa.__SRV_DOMAIN__"
+        "ops-cpa.__SRV_DOMAIN__",
+        "ops-kit.__SRV_DOMAIN__"
       ],
       "action": "route-options",
       "override_address": "__NPM_NET_IP__",
@@ -40,7 +41,8 @@
         "ops-dg.__SRV_DOMAIN__",
         "ops-npm.__SRV_DOMAIN__",
         "ops-sui.__SRV_DOMAIN__",
-        "ops-cpa.__SRV_DOMAIN__"
+        "ops-cpa.__SRV_DOMAIN__",
+        "ops-kit.__SRV_DOMAIN__"
       ],
       "action": "route",
       "outbound": "direct"
@@ -50,7 +52,8 @@
         "ops-dg.__SRV_DOMAIN__",
         "ops-npm.__SRV_DOMAIN__",
         "ops-sui.__SRV_DOMAIN__",
-        "ops-cpa.__SRV_DOMAIN__"
+        "ops-cpa.__SRV_DOMAIN__",
+        "ops-kit.__SRV_DOMAIN__"
       ],
       "action": "reject"
     },

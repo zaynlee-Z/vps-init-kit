@@ -33,6 +33,7 @@ services:
       - /srv/data/vpskit-geoip:/etc/vpskit-geoip:ro
       - /srv/data/npmplus:/data
       - /srv/logs/npmplus:/data/nginx/logs
+      - /run/vpskit-shield-http:/run/vpskit-shield-http
     networks:
       net_core:
         # 固定内网 IP，供 02-s-ui 管理员单账号直达（规避 Docker Hairpin NAT 坑）

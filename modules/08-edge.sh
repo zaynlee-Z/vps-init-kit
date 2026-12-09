@@ -8,6 +8,10 @@ edge_cli() {
     PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/edge_cli.py" "$@"
 }
 
+shield_cli() {
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/shield_cli.py" "$@"
+}
+
 edge_managed() {
     [[ -e /srv/ops/edge-runtime/state/enabled ]]
 }
@@ -206,6 +210,17 @@ _edge_print_dashboard() {
         "管理公网入口的黑名单、白名单、地区访问策略与边缘防护引擎。"
     printf '  引擎状态 : %b  |  地区策略: %s\n' "$phase_str" "$geo_line"
     printf '  黑名单   : %s 条 (%s)  |  白名单: %s 条\n' "$bl_cnt" "$auto_bl_desc" "$wl_cnt"
+    local shield_status="未安装"
+    if [[ -f /etc/systemd/system/vpskit-shield.service ]]; then
+        shield_status="已安装，未运行"
+        if systemctl is-active --quiet vpskit-shield.service 2>/dev/null; then
+            shield_status="Unix socket 运行中"
+        fi
+    fi
+    printf '  VPSKit Shield : %s\n' "$shield_status"
+    if [[ -f /etc/vpskit-shield/proxy.env ]]; then
+        printf '  Shield 网关  : 已配置 | 使用 --shield audit 核验权限\n'
+    fi
     echo "  ------------------------------------------------------------------"
 }
 
@@ -216,7 +231,7 @@ _edge_menu_geo() {
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 地区访问策略" \
             "基于 GeoIP 对公开站点生效；未知地区默认拦截，手工白名单始终优先放行。" \
-            "vpskit --geo <list|allow-only|deny|allow|reset>"
+            "vpskit --geo <list|allow-only|deny|allow|set-deny|reset>"
         _edge_run_ui --geo list || true
         echo ""
         echo "  [1] 仅开放中国大陆 (CN)"
@@ -224,6 +239,7 @@ _edge_menu_geo() {
         echo "  [3] 封禁指定国家/地区"
         echo "  [4] 放行指定国家/地区"
         echo "  [5] 重置为空黑名单 (需输入 YES)"
+        echo "  [6] 用所选国家码替换地区黑名单 (需输入 YES)"
         echo "  [0] 返回上级"
         echo ""
 
@@ -263,6 +279,13 @@ _edge_menu_geo() {
                     log_info "已取消重置。"
                 fi
                 ;;
+            6)
+                prompt_input "输入新的黑名单国家码（空格分隔，留空取消）" "" codes_raw
+                read -r -a codes_arr <<< "$codes_raw"
+                if [[ "${#codes_arr[@]}" -gt 0 ]] && prompt_confirm_yes "替换地区黑名单并运行探针"; then
+                    _edge_run_ui --geo set-deny "${codes_arr[@]}"
+                fi
+                ;;
             0|q|Q)
                 return 0
                 ;;
@@ -275,7 +298,7 @@ _edge_menu_geo() {
 
 # 子面板 [2]: 白名单管理（独立，进入即展示列表并支持增删与同步）
 _edge_menu_wl() {
-    local w_choice=""
+    local w_choice="" target=""
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 白名单管理" \
             "手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。" \
@@ -285,6 +308,7 @@ _edge_menu_wl() {
         echo "  [1] 添加白名单"
         echo "  [2] 删除白名单"
         echo "  [3] 立即同步生效"
+        echo "  [4] 一键解封并加白（7 天）"
         echo "  [0] 返回上级"
         echo ""
         w_choice=""
@@ -294,6 +318,12 @@ _edge_menu_wl() {
             2|del) _edge_menu_wl_del || true ;;
             3|sync)
                 _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已同步生效。"
+                ;;
+            4)
+                prompt_input "输入要解封并加白的单个 IP（留空取消）" "" target
+                if [[ -n "$target" ]] && prompt_confirm_yes "解封并加白 $target（7 天）"; then
+                    _edge_run_ui --edge-unban "$target" --whitelist --days 7
+                fi
                 ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${w_choice}" ;;
@@ -1067,6 +1097,59 @@ _edge_menu_bl() {
     done
 }
 
+_edge_menu_shield() {
+    require_root
+    local choice="" confirm="" recovery="" proxy_origin="" proxy_uid="" proxy_gid=""
+    local -a proxy_args=()
+    while true; do
+        ui_screen_header "VPSKit Shield 安全管控面板与急救箱" "双救援 HTTPS 网关、Unix Socket 控制台与 SSH 凭据恢复"
+        printf '%s\n' '  [1] 服务状态与审计' '  [2] SSH 双因素注册' '  [3] 启动服务' \
+            '  [4] 停用服务' '  [5] SSH 凭据急救' '  [6] 回滚并移除服务' \
+            '  [7] /srv 服务栈' '  [8] 安全合规体检' '  [9] 最近 50 条脱敏审计流水' \
+            '  [p] 配置 NPMplus 双救援域名代理 (proxy-config)' '  [0] 返回上级'
+        prompt_input "请选择操作" "0" choice
+        case "$choice" in
+            1) shield_cli audit || true; shield_cli ssh status || true ;;
+            2) shield_cli ssh enroll || true ;;
+            3) shield_cli start || true ;;
+            4) shield_cli stop || true ;;
+            5)
+                prompt_input "输入 reset-password / reset-2fa / revoke-sessions / unlock" "" recovery
+                case "$recovery" in
+                    reset-password|reset-2fa|revoke-sessions|unlock)
+                        if prompt_confirm_yes "执行 Shield SSH 凭据急救"; then
+                            shield_cli ssh "$recovery" || true
+                        fi
+                        ;;
+                esac
+                ;;
+            6)
+                if prompt_confirm_yes "停用并移除 Shield 服务"; then
+                    shield_cli rollback --yes || true
+                fi
+                ;;
+            7) shield_cli stacks || true ;;
+            8) shield_cli compliance || true ;;
+            9) shield_cli audit-log || true ;;
+            p|P)
+                prompt_input "HTTPS 代理 Origin（留空使用 /srv 主域名）" "" proxy_origin
+                prompt_input "NPMplus 代理 UID" "20010" proxy_uid
+                prompt_input "NPMplus 代理 GID" "$proxy_uid" proxy_gid
+                proxy_args=(--proxy-uid "$proxy_uid" --proxy-gid "$proxy_gid")
+                if [[ -n "$proxy_origin" ]]; then
+                    proxy_args+=(--origin "$proxy_origin")
+                fi
+                if prompt_confirm_yes "保存手工代理配置并重启已启用的 Shield 服务"; then
+                    shield_cli proxy-config "${proxy_args[@]}" || true
+                fi
+                ;;
+            0|q|Q) return ;;
+            *) log_warn "无效选项: $choice" ;;
+        esac
+        prompt_input "按回车返回 Shield 菜单" "" confirm
+    done
+}
+
 # 模块 08 交互式总入口（主菜单 [4] 访问控制）
 run_module_edge_menu() {
     require_root
@@ -1078,6 +1161,7 @@ run_module_edge_menu() {
         printf '  %b[4]%b 规则升级与情报同步\n' "$C_CYAN" "$C_RESET"
         printf '  %b[5]%b 边缘审计与探针\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[6]%b 迁移与回滚\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[7]%b VPSKit Shield\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
 
@@ -1090,6 +1174,7 @@ run_module_edge_menu() {
             4) _edge_menu_upgrade_and_sync ;;
             5) _edge_menu_diagnostics ;;
             6) _edge_menu_lifecycle ;;
+            7) _edge_menu_shield ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
         esac

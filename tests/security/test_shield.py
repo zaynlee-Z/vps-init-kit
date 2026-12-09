@@ -1,0 +1,1379 @@
+"""Offline validation of the Shield backend, web release, and toolbox integration."""
+
+import asyncio
+import configparser
+from datetime import datetime, timezone
+import gzip
+from html.parser import HTMLParser
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import edge_cli
+import edge_runtime as edge_runtime
+import shield_cli
+import shield_lifecycle as lifecycle
+from edge_access_log import LEGACY_FORMAT, SERVICE_FORMAT, NPM_ACCESS_LOG
+from shield_auth import Auth, AuthError, Locked, new_seed, otpauth_uri, totp, totp_counter
+from shield_broker import Broker, BrokerClient, RPCError
+from shield_collector import Broadcast, Collector, FileSource, JournalSource, parse_event
+from shield_geo import CountryDB, CountryLookup, MARKER
+from shield_http import HTTPServer, SECURITY
+from shield_lifecycle import UNITS, WEB_ROOT, install, stop
+from shield_qr import SIZE, codewords, product, qr_matrix, svg_qr, terminal_qr
+from shield_store import DAY, GIB, Cursor, Event, Store, canonical
+
+PEER = "45.141.233.18"
+SEED = b"12345678901234567890"
+PASSWORD = "12345678"
+KEY = b"a" * 32
+
+
+class ShieldHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+        self.inline = []
+        self.script = False
+
+    def handle_starttag(self, tag, values):
+        attrs = dict(values)
+        self.tags.append((tag, attrs))
+        if tag == "style" or any(key == "style" or key.startswith("on") for key in attrs):
+            self.inline.append(tag)
+        if tag == "script":
+            self.script = True
+            if not attrs.get("src"):
+                self.inline.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.script = False
+
+    def handle_data(self, data):
+        if self.script and data.strip():
+            self.inline.append("script body")
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1780646400
+
+    def __call__(self):
+        return self.now
+
+
+class Workspace:
+    def setup_workspace(self):
+        temp = tempfile.TemporaryDirectory(prefix="shield-", dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.clock = Clock()
+
+
+async def inline_thread(fn, /, *args, **kwargs):
+    # Restricted runners can deny the event loop's cross-thread socket wakeup.
+    return fn(*args, **kwargs)
+
+
+class MemoryWriter:
+    """Exercise complete framed RPC and HTTP handlers when Unix I/O is restricted."""
+
+    def __init__(self, reader):
+        self.reader, self.closed = reader, False
+
+    def get_extra_info(self, name):
+        return self if name == "socket" else None
+
+    def getsockopt(self, level, option, size):
+        assert (level, option, size) == (socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        return struct.pack("3i", os.getpid(), os.geteuid(), os.getegid())
+
+    def write(self, message):
+        self.reader.feed_data(message)
+
+    async def drain(self):
+        pass
+
+    def is_closing(self):
+        return self.closed
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.reader.feed_eof()
+
+    async def wait_closed(self):
+        pass
+
+
+class StorageTests(Workspace, unittest.TestCase):
+    def setUp(self):
+        self.setup_workspace()
+        self.store = Store(self.root / "test.sqlite", audit_key=KEY, clock=self.clock)
+        self.addCleanup(self.store.close)
+
+    def event(self, ago=0, **kwargs):
+        return Event(self.clock() - ago, kwargs.pop("ip", PEER), "npm",
+                     kwargs.pop("service", "cpa-api"), "api", **kwargs)
+
+    def test_wal_ten_second_pulse_and_search_pagination(self):
+        self.assertEqual(self.store.hard_limit, 10 * GIB)
+        self.assertEqual(self.store.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(self.store.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+        self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
+        self.store.ingest([self.event(status=444, reason="guard", blocked=True, country="US")] * 200)
+        self.clock.now += 9
+        self.store.ingest([self.event(status=444, reason="guard", blocked=True, country="US"),
+                           self.event(status=200, country="JP")])
+        self.clock.now += 1
+        self.store.ingest([self.event(status=444, reason="guard", blocked=True, country="US")])
+        rows = self.store.search(ip="45.141.233.0/24", service="cpa-api", status="4xx", blocked=True, limit=1)
+        self.assertEqual(rows["items"][0]["hits"], 1)
+        self.assertEqual(self.store.search(before=rows["next"], status=444)["items"][0]["hits"], 201)
+        self.assertEqual(self.store.search(ip="2001:db8::/32")["items"], [])
+        self.assertEqual(self.store.overview()["hits_90d"], 203)
+        analytics = self.store.analytics(group="country")
+        self.assertEqual({row["dimension"]: row["hits"] for row in analytics}, {"US": 202, "JP": 1})
+
+    def test_30_90_day_retention_and_historical_archive(self):
+        self.store.ingest([self.event(29 * DAY), self.event(31 * DAY), self.event(89 * DAY), self.event(91 * DAY)])
+        self.assertEqual(len(self.store.search()["items"]), 1)
+        self.assertEqual(sum(row["hits"] for row in self.store.analytics(interval="day")), 3)
+        self.clock.now += 2 * DAY
+        self.store.maintain(batch=1)
+        self.assertEqual(self.store.search()["items"], [])
+        self.assertEqual(self.store.analytics(interval="hour"), [])
+        self.assertEqual(self.store.top(days=90)[0]["hits"], 2)
+
+    def test_quota_cleanup_and_atomic_failure(self):
+        limited = Store(self.root / "quota.sqlite", soft_limit=220_000, hard_limit=550_000, clock=self.clock)
+        self.addCleanup(limited.close)
+        cursor = Cursor("log", 1, 2, 30, "fingerprint")
+        self.store.db.execute("CREATE TRIGGER stop_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.ingest([self.event()], [cursor])
+        self.assertIsNone(self.store.cursor("log", 1, 2))
+        self.assertEqual(self.store.overview()["hits_90d"], 0)
+
+        limited.ingest([self.event()] * 200, [cursor])
+        self.clock.now += 32 * DAY
+        self.assertEqual(limited.maintain(batch=1), limited.usage())
+        self.assertEqual(limited.search()["items"], [])
+        self.assertEqual(limited.overview()["hits_90d"], 200)
+        self.assertEqual(limited.cursor("log", 1, 2), cursor)
+        limited.hard_limit = limited.usage() - 1
+        with self.assertRaisesRegex(sqlite3.OperationalError, "hard limit"):
+            limited.ingest([self.event()], [Cursor("log", 1, 2, 60, "updated")])
+        self.assertEqual(limited.cursor("log", 1, 2), cursor)
+
+    def test_audit_chain_retention_pinning_and_tampering(self):
+        for action in ("ban", "unban", "blacklist.add"):
+            self.store.record_operation(action, PEER, "operator", "applied")
+        self.assertEqual(self.store.priors(PEER), {"ban": 1, "unban": 1, "blacklist.add": 1})
+        self.assertTrue(self.store.verify_audit_chain())
+        self.clock.now += 179 * DAY
+        self.store.record_operation("whitelist.add", PEER, "operator", "applied")
+        self.clock.now += 2 * DAY
+        self.assertTrue(self.store.expire_audit(batch=2))
+        self.assertTrue(self.store.expire_audit())
+        self.assertTrue(self.store.verify_audit_chain())
+        self.store.maintain()
+        self.assertEqual(self.store.priors(PEER), {"whitelist.add": 1})
+        with self.store.db:
+            self.store.db.execute("UPDATE audit_log SET payload='{}'")
+        self.assertFalse(self.store.verify_audit_chain())
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.store.record_operation("ban", PEER, "operator", "pending")
+        with self.store.db:
+            self.store.db.execute("DELETE FROM audit_log")
+            self.store.db.execute("DELETE FROM audit_state")
+        self.assertFalse(self.store.verify_audit_chain())
+
+    def test_audit_retention_rejects_moving_the_anchor_to_a_valid_row(self):
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        self.clock.now += 181 * DAY
+        self.store.record_operation("unban", PEER, "operator", "applied")
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        self.assertTrue(self.store.expire_audit())
+        self.assertTrue(self.store.verify_audit_chain())
+        with self.store.db:
+            self.store.db.execute("UPDATE audit_state SET id=2,hash=(SELECT entry_hash FROM audit_log WHERE id=2) "
+                                  "WHERE name='anchor'")
+            self.store.db.execute("DELETE FROM audit_log WHERE id<=2")
+        self.assertFalse(self.store.verify_audit_chain())
+
+    def test_audit_append_pins_the_anchor_from_its_verified_transaction(self):
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        append = self.store._append
+
+        def tamper_after_append(*args):
+            result = append(*args)
+            with sqlite3.connect(self.store.path) as db:
+                db.execute("INSERT INTO audit_state SELECT 'anchor',id,entry_hash FROM audit_log WHERE id=1")
+                db.execute("DELETE FROM audit_log WHERE id=1")
+            return result
+
+        with patch.object(self.store, "_append", side_effect=tamper_after_append):
+            self.store.record_operation("unban", PEER, "operator", "applied")
+        self.assertFalse(self.store.verify_audit_chain())
+
+    def test_audit_retention_pin_recovers_after_commit_and_authenticates_its_anchor(self):
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        self.clock.now += 181 * DAY
+        self.store.record_operation("unban", PEER, "operator", "applied")
+        pin = self.store._pin
+
+        def interrupted(head, anchor, *, pending=None):
+            if pending is None:
+                raise OSError("pin finalization interrupted")
+            pin(head, anchor, pending=pending)
+
+        with patch.object(self.store, "_pin", side_effect=interrupted), self.assertRaises(OSError):
+            self.store.expire_audit()
+        self.assertTrue(self.store.verify_audit_chain())
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        self.assertTrue(self.store.verify_audit_chain())
+        data = json.loads(self.store.audit_pin.read_bytes())
+        data[1][0] += 1
+        self.store.audit_pin.write_text(canonical(data))
+        self.assertFalse(self.store.verify_audit_chain())
+
+    def test_audit_legacy_unpruned_pin_is_upgraded_but_cannot_authorize_a_trim(self):
+        self.store.record_operation("ban", PEER, "operator", "applied")
+        head = self.store._audit_position("head")
+        legacy = canonical([*head, self.store._pin_signature(head, legacy=True)])
+        self.store.audit_pin.write_text(legacy)
+        self.assertTrue(self.store.verify_audit_chain())
+        self.store.record_operation("unban", PEER, "operator", "applied")
+        self.assertNotEqual(self.store.audit_pin.read_text(), legacy)
+        self.clock.now += 181 * DAY
+        self.assertTrue(self.store.expire_audit())
+        head = self.store._audit_position("head")
+        self.store.audit_pin.write_text(canonical([*head, self.store._pin_signature(head, legacy=True)]))
+        self.assertFalse(self.store.verify_audit_chain())
+
+    def test_country_db_no_network_and_immutable_version_swap(self):
+        def encode(value):
+            if isinstance(value, str):
+                data = value.encode()
+                return bytes([64 | len(data)]) + data
+            if isinstance(value, int):
+                return bytes([0xc1, value])
+            return bytes([0xe0 | len(value)]) + b"".join(encode(k) + encode(v) for k, v in value.items())
+
+        path = self.root / "geo.mmdb"
+        metadata = dict(node_count=1, record_size=24, ip_version=4, binary_format_major_version=2)
+        path.write_bytes(b"\x00\x00\x11\x00\x00\x01" + b"\x00" * 16 +
+                         encode({"country": {"iso_code": "JP"}}) + MARKER + encode(metadata))
+        lookup = CountryLookup(path)
+        self.addCleanup(lookup.close)
+        self.assertEqual(lookup(PEER), "JP")
+        self.assertIsNone(lookup("2001:4860::1"))
+        replacement = path.with_name("new.mmdb")
+        replacement.write_bytes(path.read_bytes().replace(b"JP", b"US"))
+        replacement.replace(path)
+        lookup.check_after = 0
+        self.assertEqual(lookup(PEER), "US")
+        sample_path = self.root / "sample.mmdb"
+        sample_path.write_bytes(b"\x00\x00\x01\x00\x00\x11" + b"\x00" * 16 +
+                                encode({"country": {"iso_code": "NZ"}}) + MARKER + encode(metadata))
+        sample_db = CountryDB(sample_path)
+        self.addCleanup(sample_db.close)
+        self.assertEqual(sample_db.probe_address({"NZ"}, [ipaddress.ip_network("128.0.0.0/24")]),
+                         ["128.0.1.0", "NZ"])
+        self.assertIsNone(sample_db.probe_address({"US"}, []))
+
+
+class AuthTests(Workspace, unittest.TestCase):
+    def setUp(self):
+        self.setup_workspace()
+        self.path = self.root / "auth.sqlite"
+        self.auth = Auth(self.path, clock=self.clock)
+        self.addCleanup(self.auth.close)
+        self.codes = self.auth.enroll(PASSWORD, SEED)
+        self.identity = (PEER, "ssh-test")
+
+    def login(self):
+        return self.auth.login(PASSWORD, *self.identity)["challenge"]
+
+    def factor(self):
+        return self.auth.factor(self.login(), totp(SEED, self.clock()), *self.identity)
+
+    def test_totp_rfc_replay_and_hashed_recovery(self):
+        self.assertEqual(totp(SEED, 59), "287082")
+        self.assertEqual(totp(SEED, 1111111109), "081804")
+        self.assertEqual(totp_counter(SEED, totp(SEED, self.clock() - 30), self.clock()), self.clock() // 30 - 1)
+        self.assertIsNone(totp_counter(SEED, totp(SEED, self.clock() - 60), self.clock()))
+        old = self.factor()
+        with self.assertRaises(AuthError):
+            self.auth.factor(self.login(), totp(SEED, self.clock()), *self.identity)
+        self.assertEqual(len(set(self.codes)), 8)
+        recovery = self.auth.factor(self.login(), self.codes[0], *self.identity, recovery=True)
+        with self.assertRaises(AuthError):
+            self.auth.session(old["session"], *self.identity)
+        with self.assertRaises(AuthError):
+            self.auth.factor(self.login(), self.codes[0], *self.identity, recovery=True)
+        self.assertEqual(self.auth.ssh_status()["recovery_remaining"], 7)
+        with sqlite3.connect(self.path) as db:
+            values = dict(db.execute("SELECT name,value FROM settings"))
+            self.assertEqual(len(bytes.fromhex(values["salt"])), 16)
+            self.assertNotEqual(values["password"], PASSWORD)
+            self.assertNotIn(self.codes[0], [row[0] for row in db.execute("SELECT digest FROM recovery")])
+        self.assertTrue(self.auth.session(recovery["session"], *self.identity)["authenticated"])
+
+    def test_session_limits_context_csrf_and_step_revocation(self):
+        data = self.factor()
+        token, csrf = data["session"], data["csrf"]
+        with self.assertRaises(AuthError):
+            self.auth.session(token, "1.1.1.1", self.identity[1])
+        with self.assertRaises(AuthError):
+            self.auth.session(token, PEER, "other")
+        with self.assertRaises(AuthError):
+            self.auth.step_up(token, *self.identity, csrf, totp(SEED, self.clock()))
+        self.clock.now += 30
+        with self.assertRaises(AuthError):
+            self.auth.step_up(token, *self.identity, "x" * 43, totp(SEED, self.clock()))
+        grant = self.auth.step_up(token, *self.identity, csrf, totp(SEED, self.clock()))
+        self.assertEqual(grant["expires"], self.clock() + 300)
+        self.clock.now += 299
+        self.assertTrue(self.auth.require_step(token, *self.identity, csrf, grant["token"]))
+        self.clock.now += 1
+        with self.assertRaises(AuthError):
+            self.auth.require_step(token, *self.identity, csrf, grant["token"])
+        grant = self.auth.step_up(token, *self.identity, csrf, totp(SEED, self.clock()))
+        self.auth.lock_step(token, *self.identity, csrf)
+        with self.assertRaises(AuthError):
+            self.auth.require_step(token, *self.identity, csrf, grant["token"])
+        for _ in range(47):
+            self.clock.now += 900
+            self.auth.session(token, *self.identity)
+        self.clock.now += 570
+        with self.assertRaises(AuthError):
+            self.auth.session(token, *self.identity)
+
+    def test_ssh_recovery_lockout_password_2fa_and_idle_expiry(self):
+        with self.assertRaisesRegex(ValueError, "at least 8"):
+            self.auth.ssh_reset_password("short")
+        for _ in range(5):
+            with self.assertRaises(AuthError):
+                self.auth.login("bad-password", *self.identity)
+        with self.assertRaises(Locked):
+            self.login()
+        self.auth.ssh_unlock(PEER)
+        old = self.factor()
+        self.auth.ssh_reset_password("new-password")
+        with self.assertRaises(AuthError):
+            self.auth.session(old["session"], *self.identity)
+        seed = new_seed()
+        self.assertEqual(len(self.auth.ssh_reset_2fa(seed)), 8)
+        challenge = self.auth.login("new-password", *self.identity)["challenge"]
+        fresh = self.auth.factor(challenge, totp(seed, self.clock()), *self.identity)
+        self.clock.now += 1800
+        with self.assertRaises(AuthError):
+            self.auth.session(fresh["session"], *self.identity)
+        self.clock.now += 30
+        challenge = self.auth.login("new-password", *self.identity)["challenge"]
+        fresh = self.auth.factor(challenge, totp(seed, self.clock()), *self.identity)
+        self.auth.ssh_revoke_sessions()
+        with self.assertRaises(AuthError):
+            self.auth.session(fresh["session"], *self.identity)
+
+    def test_qr_codewords_and_renderers(self):
+        uri = otpauth_uri(SEED, "shield-admin")
+        words = codewords(uri.encode())
+        self.assertEqual(len(words), 172)
+        for block in (words[::2], words[1::2]):
+            root = 1
+            for _ in range(18):
+                syndrome = 0
+                for word in block:
+                    syndrome = product(syndrome, root) ^ word
+                self.assertEqual(syndrome, 0)
+                root = product(root, 2)
+        matrix = qr_matrix(uri)
+        self.assertEqual((len(matrix), len(matrix[0])), (SIZE, SIZE))
+        self.assertTrue(all(type(v) is bool for row in matrix for v in row))
+        self.assertTrue(matrix[SIZE - 8][8])
+        self.assertIn("▀", terminal_qr(uri))
+        self.assertIn('viewBox="0 0 49 49"', svg_qr(uri))
+        self.assertNotIn(SEED.decode(), svg_qr(uri))
+
+
+def access_line(ts, *, service="cpa-api", code=200):
+    when = datetime.fromtimestamp(ts, timezone.utc).isoformat()
+    field = f" service={service}" if service is not None else ""
+    return f"[{when}] peer={PEER} site=api{field} method=GET reason=none status={code}\n"
+
+
+class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.setup_workspace()
+        worker = patch("asyncio.to_thread", inline_thread)
+        worker.start()
+        self.addCleanup(worker.stop)
+        self.store = Store(self.root / "test.sqlite", clock=self.clock)
+        self.addCleanup(self.store.close)
+        self.path = self.root / "access.log"
+        self.broadcast = Broadcast()
+        self.collector = Collector(self.store, [FileSource("npm", self.path)], self.broadcast)
+
+    async def test_rotation_restart_copytruncate_and_sse_event_order(self):
+        record = access_line(self.clock())
+        old_format = access_line(self.clock(), service=None)
+        self.path.write_text(record)
+        with self.broadcast.subscribe() as subscriber:
+            self.assertEqual(await self.collector.poll(), 1)
+            self.assertEqual((await subscriber.get())["service"], "cpa-api")
+        one = self.path.with_name("access.log.1")
+        self.path.rename(one)
+        self.path.write_text(old_format)
+        with one.open("a") as stream:
+            stream.write(record)
+        restarted = Collector(self.store, [FileSource("npm", self.path)], self.broadcast)
+        self.assertEqual(await restarted.poll(), 2)
+        with gzip.open(self.path.with_name("access.log.2.gz"), "wb") as stream:
+            stream.write(one.read_bytes())
+        one.unlink()
+        self.assertEqual(await restarted.poll(), 0)
+        shutil.copyfile(self.path, one)
+        self.path.write_text(access_line(self.clock(), service="komari"))
+        self.assertEqual(await restarted.poll(), 1)
+        self.assertEqual(self.store.overview()["hits_90d"], 4)
+        self.assertEqual(self.store.search(service="unknown")["items"][0]["hits"], 1)
+
+    async def test_partial_and_overlong_lines_resume_safely(self):
+        record = access_line(self.clock())
+        self.path.write_text(record[:-1])
+        self.assertEqual(await self.collector.poll(), 0)
+        with self.path.open("a") as stream:
+            stream.write("\n" + "x" * 8193 + record)
+        self.assertEqual(await self.collector.poll(), 1)
+        self.assertEqual(await self.collector.poll(), 0)
+
+    async def test_journal_cursor_moves_only_with_committed_events(self):
+        source = JournalSource("sshd")
+        row = {"__CURSOR": "cursor-fixture", "__REALTIME_TIMESTAMP": str(self.clock() * 1_000_000),
+               "MESSAGE": f"Accepted publickey for admin from {PEER} port 49152 ssh2"}
+        invocations = []
+
+        async def spawn(*args, **_):
+            invocations.append(args)
+            stdout = asyncio.StreamReader()
+            if len(invocations) == 1:
+                stdout.feed_data(json.dumps(row).encode() + b"\n")
+            stdout.feed_eof()
+            async def wait():
+                return 0
+            return Mock(stdout=stdout, wait=wait, returncode=0)
+
+        collector = Collector(self.store, [source], self.broadcast)
+        with patch("asyncio.create_subprocess_exec", spawn):
+            self.assertEqual(await collector.poll(), 1)
+            self.assertEqual(await collector.poll(), 0)
+        self.assertIn("--since=-24h", invocations[0])
+        self.assertIn("--after-cursor", invocations[1])
+        self.assertIn("cursor-fixture", invocations[1])
+        self.assertEqual(self.store.search()["items"][0]["reason"], "accepted")
+
+    async def test_journal_batch_limit_drains_stdout_before_waiting_for_exit(self):
+        source = JournalSource("sshd")
+        row = {"__CURSOR": "in-batch", "__REALTIME_TIMESTAMP": str(self.clock() * 1_000_000),
+               "MESSAGE": f"Accepted publickey for admin from {PEER} port 49152 ssh2"}
+        drained = asyncio.Event()
+        proc = Mock(returncode=None)
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(json.dumps(row).encode() + b"\n" + b"x" * (256 * 1024))
+        stdout.feed_eof()
+        proc.stdout = stdout
+
+        async def wait():
+            if stdout.at_eof():
+                drained.set()
+            await drained.wait()
+            return -9
+
+        proc.wait = wait
+        with patch("asyncio.create_subprocess_exec", return_value=proc):
+            records, positions = await asyncio.wait_for(source.read(self.store, 1), .5)
+        proc.kill.assert_called_once()
+        self.assertEqual(records, [(row["MESSAGE"], self.clock())])
+        self.assertEqual(positions[0].fingerprint, "in-batch")
+        self.assertTrue(stdout.at_eof())
+
+    async def test_journal_cleanup_timeout_does_not_stop_other_sources(self):
+        journal = JournalSource("sshd")
+        self.path.write_text(access_line(self.clock()))
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b"invalid JSON\n")
+        stdout.feed_eof()
+        proc = Mock(returncode=None, stdout=stdout, wait=asyncio.Event().wait)
+        collector = Collector(self.store, [journal, FileSource("npm", self.path)], self.broadcast)
+        with (patch("asyncio.create_subprocess_exec", return_value=proc),
+              patch.object(journal, "CLEANUP_TIMEOUT", .01)):
+            self.assertEqual(await asyncio.wait_for(collector.poll(), .5), 1)
+        self.assertEqual(collector.last_errors, {"sshd": "TimeoutError"})
+        self.assertIsNone(self.store.cursor(journal.key, 0, 0))
+
+    async def test_file_sources_parse_naive_times_in_their_own_zones(self):
+        npm = self.root / "error.log"
+        fail2ban = self.root / "fail2ban.log"
+        npm.write_text(f"2026/06/05 09:00:00 [info] 20#20: *11 handshake rejected while SSL handshaking, "
+                       f"client: {PEER}, server: _\n")
+        fail2ban.write_text(f"2026-06-05 08:00:00,001 fail2ban.actions [31]: NOTICE [sshd] Ban {PEER}\n")
+        instant = int(datetime(2026, 6, 5, tzinfo=timezone.utc).timestamp())
+        self.clock.now = instant + 60
+        self.path.write_text(access_line(instant))
+        sources = [FileSource("npm-error", npm, zone=ZoneInfo("Asia/Tokyo")),
+                   FileSource("fail2ban", fail2ban, zone=ZoneInfo("Asia/Shanghai")),
+                   FileSource("npm", self.path, zone=ZoneInfo("Asia/Tokyo"))]
+        collector = Collector(self.store, sources, self.broadcast)
+        self.assertEqual(await collector.poll(), 3)
+        self.assertEqual({row["last_seen"] for row in self.store.search()["items"]}, {instant})
+
+    def test_only_structured_redacted_fields_and_multi_source_reasons(self):
+        fixtures = (
+            ("npm", access_line(self.clock(), service=None, code=451), "geo", "unknown"),
+            ("npm-fallback", access_line(self.clock(), service="fallback", code=429), "rate_limit", "fallback"),
+            ("npm-error", f"2026/12/06 19:30:00 [info] 20#20: *11 handshake rejected while SSL handshaking, client: {PEER}, server: _, request: \"secret\"", "tls_probe", "fallback"),
+            ("sshd", f"Accepted publickey for secret-user from {PEER} port 49152 ssh2", "accepted", "ssh"),
+            ("sshd", f"Failed password for invalid user secret-user from {PEER} port 4100 ssh2", "auth_failed", "ssh"),
+            ("ufw", f"[UFW BLOCK] IN=eth0 OUT= SRC={PEER} DST=8.8.8.8 PROTO=TCP DPT=3389", "port_scan", "firewall"),
+            ("s-ui", f"REALITY: processed invalid connection from {PEER}:8443", "reality_probe", "s-ui"),
+            ("fail2ban", f"2026-12-06 19:30:00,120 fail2ban.actions [31]: NOTICE [sshd] Restore Ban {PEER}", "ban", "fail2ban"),
+        )
+        for source, message, reason, service in fixtures:
+            with self.subTest(source=source, reason=reason):
+                event = parse_event(source, message, self.clock())
+                self.assertEqual((event.ip, event.reason, event.service), (PEER, reason, service))
+                self.assertNotIn("secret", repr(event))
+        for port in (80, 443, 123):
+            self.assertIsNone(parse_event("ufw", f"[UFW BLOCK] IN=eth0 SRC={PEER} PROTO=UDP DPT={port}"))
+        self.assertIsNone(parse_event("npm", access_line(self.clock(), service="private.example.com")))
+        self.assertIsNone(parse_event("npm", access_line(self.clock()).rstrip() + " request=/secret"))
+
+
+class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        asyncio.get_running_loop().slow_callback_duration = .5
+        self.setup_workspace()
+        self.auth = Auth(self.root / "auth.sqlite", clock=self.clock)
+        self.auth.enroll(PASSWORD, SEED)
+        self.store = Store(self.root / "events.sqlite", clock=self.clock)
+        self.ledger = Store(self.root / "ledger.sqlite", clock=self.clock, audit_key=KEY)
+        for store in (self.auth, self.store, self.ledger):
+            self.addCleanup(store.close)
+        self.edge = Mock()
+        self.edge.state = self.root / "state"
+        self.edge.state.mkdir()
+        (self.edge.state / "enabled").touch()
+        self.edge.bans.return_value = [{"ip": PEER, "kind": "guard"}]
+        self.broker = Broker(self.edge, self.auth, self.ledger, allowed_uids=[os.geteuid()],
+                             path=self.root / "broker.sock")
+        self.addAsyncCleanup(self.broker.close)
+        self.rpc = BrokerClient(self.broker.path, timeout=5)
+        self.broadcast = Broadcast()
+        self.http = HTTPServer(self.store, self.rpc, self.broadcast, path=self.root / "http.sock",
+                               static=ROOT / WEB_ROOT)
+        self.addAsyncCleanup(self.http.close)
+        self.memory = False
+        self.handlers = {}
+        self.tasks = []
+        try:
+            await self.broker.start()
+        except PermissionError:
+            self.memory = True
+            for target, value in (("asyncio.to_thread", inline_thread),
+                                  ("asyncio.open_unix_connection", self.memory_connect)):
+                worker = patch(target, value)
+                worker.start()
+                self.addCleanup(worker.stop)
+        await self.register(self.broker, started=not self.memory)
+        await self.register(self.http)
+
+    async def register(self, component, *, started=False):
+        if self.memory:
+            self.handlers[str(component.path)] = component.handle
+        elif not started:
+            await component.start()
+
+    async def memory_connect(self, path, **_):
+        server, client = asyncio.StreamReader(), asyncio.StreamReader()
+        task = asyncio.create_task(self.handlers[path](server, MemoryWriter(client)))
+        self.tasks.append(task)
+        return client, MemoryWriter(server)
+
+    async def asyncTearDown(self):
+        if self.tasks:
+            await asyncio.wait_for(asyncio.gather(*self.tasks), 5)
+
+    async def request(self, method, path, body=None, headers=None, *, stream=False, raw_body=False, host="localhost"):
+        reader, writer = await asyncio.open_unix_connection(str(self.http.path))
+        content = json.dumps(body).encode() if body is not None else b""
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {host}"]
+        if body is not None:
+            lines += ["Content-Type: application/json", f"Content-Length: {len(content)}"]
+        lines += [f"{key}: {value}" for key, value in (headers or {}).items()]
+        writer.write("\r\n".join(lines).encode() + b"\r\n\r\n" + content)
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        status = int(raw.split()[1])
+        if stream:
+            return status, raw, reader, writer
+        result = await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        await writer.wait_closed()
+        return status, raw, result if raw_body else json.loads(result)
+
+    async def session(self, **request_options):
+        status, _, response = await self.request("POST", "/api/auth/login", {"password": PASSWORD}, **request_options)
+        self.assertEqual(status, 200)
+        challenge = response["data"]["challenge"]
+        status, raw, response = await self.request("POST", "/api/auth/2fa", {
+            "challenge": challenge, "code": totp(SEED, self.clock()),
+        }, **request_options)
+        self.assertEqual(status, 200)
+        cookie = next(row for row in raw.decode().splitlines() if row.startswith("Set-Cookie: __Host-shield="))
+        self.assertIn("Secure; SameSite=Strict; HttpOnly", cookie)
+        return {"Cookie": cookie.split(": ", 1)[1].split(";", 1)[0], "X-CSRF-Token": response["data"]["csrf"]}
+
+    async def test_proxy_auth_static_and_both_sse_paths(self):
+        self.http.origin = "https://ops-kit.example.org"
+        self.http.authority = "ops-kit.example.org"
+        self.http.proxy_uids = {20010}
+        forwarded = {"X-Real-IP": "100.64.0.9", "X-Forwarded-Proto": "https", "Origin": self.http.origin}
+        host = self.http.authority
+        with patch("shield_http.peer_uid", return_value=20010):
+            status, _, page = await self.request("GET", "/", host=host, raw_body=True)
+            self.assertEqual(status, 200)
+            self.assertIn(b"/app.js", page)
+            self.assertEqual((await self.request("GET", "/api/auth/status", headers=forwarded))[0], 403)
+            self.assertEqual((await self.request("GET", "/api/auth/status", host=host))[0], 403)
+            auth = await self.session(host=host, headers=forwarded)
+            for path in ("/api/events", "/api/stream"):
+                status, raw, reader, writer = await self.request(
+                    "GET", path, headers=forwarded | auth, host=host, stream=True,
+                )
+                try:
+                    self.assertEqual(status, 200)
+                    self.assertIn(b"Content-Type: text/event-stream", raw)
+                    self.assertIn(b"X-Accel-Buffering: no", raw)
+                    self.assertIn(b": connected", await asyncio.wait_for(reader.readuntil(b"\n\n"), 2))
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        with patch("shield_http.peer_uid", return_value=20011):
+            status, _, _ = await self.request("GET", "/api/auth/session", headers=forwarded | auth, host=host)
+            self.assertEqual(status, 401)
+
+    async def test_http_auth_sse_and_audited_write_flow(self):
+        status, _, _ = await self.request("GET", "/api/search")
+        self.assertEqual(status, 401)
+        denied, _, _ = await self.request("POST", "/api/auth/login", {"password": PASSWORD},
+                                          {"Origin": "https://elsewhere.invalid"})
+        self.assertEqual(denied, 403)
+        headers = await self.session()
+        self.clock.now += 30
+        status, raw, result = await self.request("POST", "/api/step-up/unlock", {
+            "code": totp(SEED, self.clock()),
+        }, headers)
+        self.assertEqual(status, 200)
+        for header in (b"Content-Security-Policy:", b"X-Frame-Options: DENY", b"Referrer-Policy: no-referrer"):
+            self.assertIn(header, raw)
+        headers["X-Shield-Step-Up"] = result["data"]["token"]
+
+        def guard(target, caller):
+            self.assertEqual(str(target.network_address), PEER)
+            self.assertEqual(caller, "127.0.0.1")
+            self.assertEqual(self.ledger.history()[0]["result"], "pending")
+
+        self.edge.shield_block_guard.side_effect = guard
+        status, _, result = await self.request("POST", "/api/operations/ban", {"ip": PEER}, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"]["result"], "applied")
+        self.edge.ticket.assert_called_once_with("ban", "guard", PEER, 3600, source="shield")
+        self.assertTrue(self.ledger.verify_audit_chain())
+
+        event = Event(self.clock(), PEER, "npm", "cpa-api", "api", status=200)
+        self.store.ingest([event])
+        status, _, result = await self.request("GET", "/api/search?service=cpa-api&status=2xx", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"]["items"][0]["ip"], PEER)
+        status, raw, reader, writer = await self.request("GET", "/api/events", headers=headers, stream=True)
+        try:
+            self.assertEqual(status, 200)
+            self.assertIn(b"X-Accel-Buffering: no", raw)
+            await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+            self.broadcast.publish([event])
+            output = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+            self.assertIn(b"event: access", output)
+            self.assertIn(b'"service":"cpa-api"', output)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        status, _, _ = await self.request("POST", "/api/step-up/lock", {}, headers)
+        self.assertEqual(status, 200)
+        status, _, _ = await self.request("POST", "/api/operations/unban", {"ip": PEER}, headers)
+        self.assertEqual(status, 401)
+        self.edge.unban.assert_not_called()
+
+    async def test_strict_unban_reports_static_publication_failure(self):
+        headers = await self.session()
+        self.clock.now += 30
+        _, _, data = await self.request("POST", "/api/step-up/unlock", {"code": totp(SEED, self.clock())}, headers)
+        headers["X-Shield-Step-Up"] = data["data"]["token"]
+
+        def unban(addr, *, strict=False):
+            if strict:
+                raise RuntimeError("static blacklist synchronization failed")
+
+        self.edge.unban.side_effect = unban
+        status, _, reply = await self.request("POST", "/api/operations/unban", {"ip": PEER}, headers)
+        self.assertEqual(status, 409)
+        self.assertEqual(reply["error"]["code"], "operation_failed")
+        self.edge.unban.assert_called_once_with(PEER, strict=True)
+        self.assertEqual(self.ledger.history()[0]["result"], "failed")
+        self.assertTrue(self.ledger.verify_audit_chain())
+
+    async def test_peer_credential_rejection_and_audit_fail_closed(self):
+        denied = Broker(self.edge, self.auth, self.ledger, allowed_uids=[os.geteuid() + 1],
+                        path=self.root / "deny.sock")
+        await self.register(denied)
+        self.addAsyncCleanup(denied.close)
+        with self.assertRaises(RPCError) as error:
+            await BrokerClient(denied.path).call("auth.status")
+        self.assertEqual(error.exception.code, "peer")
+        context = {"ip": PEER, "channel": "test"}
+        with self.assertRaises(RPCError):
+            await self.rpc.call("shell", context=context, argv=["echo"])
+        login = await self.rpc.call("auth.login", context=context, password=PASSWORD)
+        session = await self.rpc.call("auth.factor", context=context, challenge=login["challenge"],
+                                      code=totp(SEED, self.clock()))
+        context.update(session=session["session"], csrf=session["csrf"])
+        self.clock.now += 30
+        grant = await self.rpc.call("step.unlock", context=context, code=totp(SEED, self.clock()))
+        context["step"] = grant["token"]
+        with patch.object(self.ledger, "record_operation", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(RPCError) as error:
+                await self.rpc.call("unban", context=context, ip=PEER)
+            self.assertEqual(error.exception.code, "audit")
+        self.edge.unban.assert_not_called()
+
+    async def test_stage_two_spa_http_and_asset_mime(self):
+        status, headers, index = await self.request("GET", "/", raw_body=True)
+        self.assertEqual(status, 200)
+        self.assertIn(f"Content-Security-Policy: {SECURITY['Content-Security-Policy']}\r\n".encode(), headers)
+        self.assertIn(b"Content-Type: text/html; charset=utf-8", headers)
+        self.assertIn(b'<script src="/app.js" type="module"></script>', index)
+        for path in ("/login", "/overview", "/traffic", "/radar", "/regions", "/audit"):
+            status, _, data = await self.request("GET", path, raw_body=True)
+            self.assertEqual((status, data), (200, index))
+        for filename, mime in (("app.js", "text/javascript"), ("styles.css", "text/css"), ("icons.svg", "image/svg+xml")):
+            status, headers, data = await self.request("HEAD", "/" + filename, raw_body=True)
+            self.assertEqual((status, data), (200, b""))
+            self.assertIn(f"Content-Type: {mime}".encode(), headers)
+        for path in ("/api", "/api/typo", "/missing.js", "/%2e%2e/lib/shield_auth.py"):
+            self.assertEqual((await self.request("GET", path))[0], 404)
+
+    async def test_stage_two_authenticated_reads_and_redacted_audit(self):
+        edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        self.broker.edge = edge
+        stack = edge.root / "srv/stacks/03-cpa"
+        stack.mkdir(parents=True)
+        (stack / "compose.yaml").write_text("services: {}\n")
+        (stack / ".env").write_text("API_SECRET=never-display-this")
+        for path in ("stacks", "compliance", "audit-log", "overview"):
+            self.assertEqual((await self.request("GET", "/api/" + path))[0], 401)
+        headers = await self.session()
+        status, _, reply = await self.request("GET", "/api/stacks", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(reply["data"]), 10)
+        self.assertEqual(reply["data"][3], {"id": "03-cpa", "installed": True, "running": None, "uid": 20030,
+                                           "service": "cpa", "url": "https://ops-cpa.example.com"})
+        self.assertNotIn("never-display-this", json.dumps(reply))
+        status, _, reply = await self.request("GET", "/api/compliance", headers=headers)
+        self.assertEqual(status, 200)
+        checks = {item["id"]: item for item in reply["data"]["items"]}
+        self.assertEqual(set(checks), {"kernel", "rescue", "units", "sockets", "two_factor", "audit_chain", "storage"})
+        self.assertEqual(checks["two_factor"]["state"], "pass")
+        self.assertEqual(checks["audit_chain"]["state"], "pass")
+        self.assertEqual(checks["storage"]["quota_bytes"], 10 * GIB)
+        self.ledger.record_operation("ban", PEER, "private-actor", "pending", details={"secret": "private-note"})
+        status, _, reply = await self.request("GET", "/api/audit-log", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["data"], [
+            {"id": 1, "operation": 1, "ts": self.clock(), "action": "ban", "result": "pending"}
+        ])
+        self.assertEqual((await self.request("GET", "/api/geo", headers=headers))[2]["data"]["mode"], "global")
+        self.assertEqual((await self.request("GET", "/api/sites", headers=headers))[2]["data"]["items"][0],
+                         {"role": "api", "host": "api.example.com"})
+
+    async def test_stage_two_overview_ranges_and_mitigation_families(self):
+        now = self.clock()
+        self.store.ingest([
+            Event(now, PEER, "npm", "cpa-api", status=444, reason="guard", blocked=True),
+            Event(now, "45.141.233.19", "npm", "cpa-api", status=401, reason="auth", blocked=True),
+            Event(now, "45.141.232.19", "npm", "cpa-api", status=451, reason="geo", blocked=True),
+            Event(now, PEER, "npm", "cpa-api", status=200),
+            Event(now - 2 * DAY, PEER, "s-ui", "s-ui", reason="reality_probe", blocked=True),
+            Event(now - 9 * DAY, PEER, "sshd", "ssh", reason="ssh_probe", blocked=True),
+            Event(now - 40 * DAY, "45.141.233.50", "ufw", "firewall", reason="port_scan", blocked=True),
+        ])
+        headers = await self.session()
+        for window, total, blocked, points in (("24h", 4, 3, 24), ("7d", 5, 4, 7), ("30d", 6, 5, 30), ("90d", 7, 6, 90)):
+            status, _, reply = await self.request("GET", "/api/overview?window=" + window, headers=headers)
+            self.assertEqual(status, 200)
+            result = reply["data"]
+            self.assertEqual((result["total_requests"], result["blocked_total"], result["allowed_total"]),
+                             (total, blocked, 1))
+            self.assertEqual((result["window"], result["quota_bytes"], len(result["trend"])), (window, 10 * GIB, points))
+            self.assertAlmostEqual(sum(item["share"] for item in result["mitigation_share"]), 1)
+            self.assertEqual([r["cidr"] for r in result["top_subnets"]], ["45.141.233.0/24"])
+            self.assertEqual(result["top_subnets"][0]["hits"], blocked - 1)
+        for window in ("2h", "7d&window=24h", ""):
+            self.assertEqual((await self.request("GET", "/api/overview?window=" + window, headers=headers))[0], 400)
+
+    async def test_stage_two_writes_require_grant_and_audit(self):
+        headers = await self.session()
+        operations = {
+            "unban.whitelist": {"ip": PEER, "note": "confirmed"},
+            "site.add": {"host": "health.example.com", "role": "status"},
+            "site.del": {"host": "health.example.com", "role": "status"},
+            "blacklist.auto": {"source": "45.141.233.0/24"},
+            "blacklist.clear_auto": {},
+            "geo.set-deny": {"countries": ["JP"]},
+        }
+        for method, payload in operations.items():
+            status, _, _ = await self.request("POST", "/api/operations/" + method, payload, headers)
+            self.assertEqual(status, 401, method)
+        self.assertEqual(self.ledger.audit_list(), [])
+        self.edge.unban_whitelist.assert_not_called()
+        self.edge.sites.assert_not_called()
+        self.clock.now += 30
+        _, _, data = await self.request("POST", "/api/step-up/unlock", {"code": totp(SEED, self.clock())}, headers)
+        headers["X-Shield-Step-Up"] = data["data"]["token"]
+        self.edge.shield_policy_change.side_effect = lambda _, action: action()
+        self.edge.shield_block_check.return_value = lambda target: str(target) == "45.141.233.0/24"
+        no_csrf = {key: value for key, value in headers.items() if key != "X-CSRF-Token"}
+        self.assertEqual((await self.request("POST", "/api/operations/site.del", operations["site.del"], no_csrf))[0], 401)
+        for method, payload in operations.items():
+            status, _, reply = await self.request("POST", "/api/operations/" + method, payload, headers)
+            self.assertEqual(status, 200, method)
+            self.assertEqual(reply["data"]["result"], "applied")
+        self.edge.unban_whitelist.assert_called_once_with(PEER, days=7, note="confirmed", exempt=False)
+        self.edge.sites.assert_any_call("add", "health.example.com", "status")
+        self.edge.sites.assert_any_call("del", "health.example.com", "status")
+        self.edge.geo.assert_called_once_with("set-deny", ["JP"])
+        self.edge.bl_clear_auto.assert_called_once()
+        args = self.edge.bl_auto.call_args.kwargs
+        self.assertEqual((args["source"], args["days"], args["max_add"], args["include_ips"]),
+                         ("45.141.233.0/24", 30, 20, False))
+        self.assertTrue(args["candidate_check"](ipaddress.ip_network("45.141.233.0/24")))
+        self.assertFalse(args["candidate_check"](ipaddress.ip_network("45.141.232.0/24")))
+        self.assertFalse(args["candidate_check"](ipaddress.ip_network("2001:db8::/64")))
+        self.assertTrue(self.ledger.verify_audit_chain())
+        result = self.ledger.audit_list()
+        self.assertEqual(len(result), 2 * len(operations))
+        self.assertEqual({row["action"] for row in result}, set(operations))
+        self.assertNotIn("confirmed", json.dumps(result))
+        for method, payload in (("site.add", {"host": "https://example.com", "role": "admin"}),
+                                ("unban.whitelist", {"ip": PEER, "days": 0}),
+                                ("blacklist.auto", {"source": "45.141.233.0/25"}),
+                                ("blacklist.auto", {"max_add": 21})):
+            self.assertEqual((await self.request("POST", "/api/operations/" + method, payload, headers))[0], 400)
+        (self.edge.state / "rollback.json").write_text("{}")
+        self.assertEqual((await self.request("POST", "/api/operations/blacklist.clear_auto", {}, headers))[0], 409)
+        self.clock.now += 300
+        self.assertEqual((await self.request("POST", "/api/operations/blacklist.clear_auto", {}, headers))[0], 401)
+
+    async def test_inherited_socket_remains_owned_by_systemd_and_broker_idles(self):
+        path = self.root / "inherited.sock"
+        original = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(original.close)
+        broker = Broker(self.edge, self.auth, self.ledger, allowed_uids=[os.geteuid()], path=path, idle=.05)
+        if self.memory:
+            duplicate = original.dup()
+            self.addCleanup(duplicate.close)
+            server = Mock()
+            async def start(_handler, **options):
+                self.assertIs(options["sock"], duplicate)
+                return server
+            async def closed():
+                pass
+            server.wait_closed = closed
+            with patch("asyncio.start_unix_server", start):
+                await asyncio.wait_for(broker.run(duplicate), 1)
+            server.close.assert_called_once()
+            self.assertIsNone(broker.socket_identity)
+        else:
+            original.bind(str(path))
+            original.listen()
+            await asyncio.wait_for(broker.run(original.dup()), 1)
+            self.assertTrue(path.is_socket())
+            self.assertGreater(original.fileno(), -1)
+
+
+class IntegrationTests(Workspace, unittest.TestCase):
+    def setUp(self):
+        self.setup_workspace()
+
+    def test_render_release_and_rollback_preserve_data(self):
+        self.assertTrue(install(self.root))
+        self.assertFalse(install(self.root))
+        for unit in UNITS:
+            self.assertTrue((self.root / "etc/systemd/system" / unit).is_file())
+        self.assertTrue((self.root / "usr/local/lib/vpskit-shield/current/lib/shield_cli.py").is_file())
+        published = self.root / "usr/local/lib/vpskit-shield/current" / WEB_ROOT
+        for name in ("index.html", "styles.css", "i18n.js", "charts.js", "api.js", "app.js", "shield.svg", "icons.svg"):
+            self.assertEqual((published / name).read_bytes(), (ROOT / WEB_ROOT / name).read_bytes())
+            self.assertEqual((published / name).stat().st_mode & 0o777, 0o644)
+        self.assertIn("--static /usr/local/lib/vpskit-shield/current/templates/shield/web",
+                      (self.root / "etc/systemd/system" / UNITS[2]).read_text())
+        state = self.root / "var/lib/vpskit-shield"
+        state.mkdir(parents=True)
+        stop(Mock(), remove=True, root=self.root)
+        self.assertTrue(state.is_dir())
+        self.assertFalse((self.root / "etc/systemd/system" / UNITS[0]).exists())
+        self.assertFalse(published.exists())
+        result = subprocess.run(["bash", str(ROOT / "vpskit.sh"), "--shield", "--help"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("broker", result.stdout)
+        self.assertIn("audit-log", result.stdout)
+
+    def test_gateway_template_routing_and_guard_logging(self):
+        templates = ROOT / "templates/srv"
+        guard = (templates / "nginx-snippets/admin-shield-guard.conf").read_text()
+        self.assertIn('if ($vpskit_peer = "__SUI_NET_IP__")', guard)
+        self.assertIn(r'if ($vpskit_peer ~ "^100\.', guard)
+        self.assertIn('if ($vpskit_peer = "127.0.0.1")', guard)
+        self.assertIn('if ($vpskit_peer = "::1")', guard)
+        self.assertIn("return 444;", guard)
+        self.assertNotIn("$http_x_forwarded_for", guard)
+        self.assertNotIn("$remote_addr", guard)
+        locations = dict(re.findall(r"^location ([^\n]+) \{\n(.*?)\n\}", guard, re.M | re.S))
+        self.assertEqual(list(locations), ["/", "= /api/events", "= /api/stream"])
+        for scope, block in locations.items():
+            for directive in ("proxy_pass http://unix:/run/vpskit-shield-http/http.sock:;",
+                              "proxy_http_version 1.1;", "proxy_set_header Host $http_host;",
+                              "proxy_set_header X-Real-IP $vpskit_peer;", "proxy_set_header X-Forwarded-Proto https;",
+                              'proxy_set_header Connection "";'):
+                self.assertIn(directive, block)
+            if scope != "/":
+                for directive in ("proxy_buffering off;", "proxy_cache off;", "proxy_read_timeout 3600s;",
+                                  "chunked_transfer_encoding on;"):
+                    self.assertIn(directive, block)
+        routes = json.loads((templates / "s-ui-snippets/routing-and-warp.json").read_text())["rules"]
+        admin = [rule for rule in routes if "ops-kit.__SRV_DOMAIN__" in rule.get("domain", [])]
+        self.assertEqual([rule["action"] for rule in admin], ["route-options", "route", "reject"])
+        self.assertTrue(all(rule["auth_user"] == ["__SUI_ADMIN_USER__"] for rule in admin[:2]))
+        self.assertNotIn("auth_user", admin[2])
+        maps = edge_runtime.base_http("example.org", ["ops-kit"], ["_", "localhost"])
+        self.assertIn('"ops-kit.example.org" admin;', maps)
+        self.assertIn('"ops-kit.example.org" vpskit-shield;', maps)
+        self.assertIn("):444$ guard;", maps)
+
+    def test_gateway_render_proxy_config_and_rollback(self):
+        ops = self.root / "srv/ops"
+        ops.mkdir(parents=True)
+        (ops / "ports.env").write_text('SRV_DOMAIN="example.org"\nSUI_NET_IP=172.22.0.20\n'
+                                       'NPM_NET_IP=172.22.0.10\nWARP_NET_IP=172.22.0.80\nSUI_ADMIN_USER="owner#1"\n')
+        self.assertEqual(lifecycle.srv_domain(self.root), "example.org")
+        self.assertTrue(lifecycle.render_gateway(self.root, "example.org"))
+        proxy = self.root / lifecycle.PROXY_ENV.relative_to("/")
+        self.assertEqual(proxy.read_text(), "SHIELD_ORIGIN=https://ops-kit.example.org\n"
+                                           "SHIELD_PROXY_UID=20010\nSHIELD_PROXY_GID=20010\n"
+                                           "SHIELD_PROXY_MANAGED=auto\n")
+        self.assertEqual(stat.S_IMODE(proxy.stat().st_mode), 0o644)
+        self.assertEqual((proxy.stat().st_uid, proxy.stat().st_gid), (os.geteuid(), os.getegid()))
+        guard = ops / "nginx-snippets/admin-shield-guard.conf"
+        self.assertIn('if ($vpskit_peer = "172.22.0.20")', guard.read_text())
+        self.assertNotIn("__SRV_DOMAIN__", guard.read_text())
+        routes = json.loads((ops / "s-ui-snippets/routing-and-warp.json").read_text())["rules"]
+        self.assertEqual(routes[2]["auth_user"], ["owner#1"])
+        self.assertIn("ops-kit.example.org", routes[2]["domain"])
+        self.assertTrue(lifecycle.write_proxy_config(self.root, "https://explicit.example.org", 20010))
+        self.assertFalse(lifecycle.render_gateway(self.root, "example.org"))
+        self.assertIn("https://explicit.example.org", proxy.read_text())
+        self.assertIn("SHIELD_PROXY_MANAGED=manual", proxy.read_text())
+        with self.assertRaises(ValueError):
+            lifecycle.write_proxy_config(self.root, "http://example.org", 20010)
+        with patch.object(lifecycle, "check_mode", return_value=SimpleNamespace(st_gid=0)) as check:
+            self.assertEqual(lifecycle.audit_proxy_env(proxy)["SHIELD_PROXY_UID"], "20010")
+            check.assert_called_once_with(proxy, 0, 0o644, kind=stat.S_ISREG)
+        stop(Mock(), remove=True, root=self.root)
+        self.assertFalse(proxy.exists())
+
+    def test_edge_render_refreshes_only_managed_auto_origins(self):
+        args = ["--edge-render", "--root", str(self.root)]
+        path = self.root / lifecycle.PROXY_ENV.relative_to("/")
+        with patch("builtins.print"):
+            edge_cli.main(args)
+            self.assertIn("https://ops-kit.example.com", path.read_text())
+            self.assertIn("SHIELD_PROXY_MANAGED=auto", path.read_text())
+            edge_cli.main([*args, "--domain", "new.example.org"])
+            self.assertIn("https://ops-kit.new.example.org", path.read_text())
+            lifecycle.write_proxy_config(self.root, "https://custom.example.org", 20012)
+            manual = path.read_text()
+            edge_cli.main([*args, "--domain", "replacement.example.org"])
+            self.assertEqual(path.read_text(), manual)
+            legacy = manual.replace("SHIELD_PROXY_MANAGED=manual\n", "")
+            path.write_text(legacy)
+            edge_cli.main([*args, "--domain", "replacement.example.net"])
+            self.assertEqual(path.read_text(), legacy)
+
+    def test_shield_menu_applies_custom_proxy_settings_after_confirmation(self):
+        script = '''
+source modules/08-edge.sh
+require_root() { :; }
+ui_screen_header() { :; }
+prompt_input() {
+    case "$3" in
+        choice) saved_count=$((saved_count + 1))
+            if [[ "$saved_count" -eq 1 ]]; then printf -v "$3" p; else printf -v "$3" 0; fi ;;
+        proxy_origin) printf -v "$3" https://ops-kit.example.org ;;
+        proxy_uid) printf -v "$3" 20550 ;;
+        proxy_gid) printf -v "$3" 20551 ;;
+    esac
+    return 0
+}
+prompt_confirm_yes() { [[ "$1" == *Shield* && "$ALLOW_TEST_CONFIRM" == yes ]]; }
+shield_cli() { printf 'CALL %s\\n' "$*"; }
+saved_count=0
+_edge_menu_shield
+'''
+        for answer in ("yes", "no"):
+            result = subprocess.run(["bash", "-c", script], cwd=ROOT, check=True, capture_output=True, text=True,
+                                    env=os.environ | {"ALLOW_TEST_CONFIRM": answer}, timeout=5)
+            call = "CALL proxy-config --proxy-uid 20550 --proxy-gid 20551 --origin https://ops-kit.example.org"
+            self.assertEqual(call in result.stdout, answer == "yes")
+
+    def test_proxy_config_command_and_cli_environment_priority(self):
+        configured = Mock(return_value=True)
+        systemctl = Mock(return_value="ActiveState=inactive\nUnitFileState=enabled\n")
+        with (patch("shield_cli.os.geteuid", return_value=0),
+              patch("shield_cli.write_proxy_config", configured), patch("shield_cli.run", systemctl),
+              patch("shield_cli.Path") as filesystem):
+            filesystem.return_value.__truediv__.return_value.is_file.return_value = True
+            shield_cli.main(["proxy-config", "--origin", "https://ops-kit.example.org", "--proxy-uid", "20010"])
+        self.assertEqual(configured.call_args.args[1:], ("https://ops-kit.example.org", 20010, None))
+        self.assertEqual(systemctl.call_args_list[0].args, ("systemctl", "daemon-reload"))
+        systemctl.assert_called_with("systemctl", "restart", UNITS[2])
+        env = {"SHIELD_ORIGIN": "https://from-env.example.org", "SHIELD_PROXY_UID": "20010", "SHIELD_PROXY_GID": "20011"}
+        for flags, expected in (
+            ([], ("https://from-env.example.org", [20010], 20011)),
+            (["--origin", "https://cli.example.org", "--proxy-uid", "20012", "--proxy-gid", "20013"],
+             ("https://cli.example.org", [20012], 20013)),
+        ):
+            args = shield_cli.parser().parse_args(["serve", *flags])
+            self.assertEqual(lifecycle.proxy_settings(args.origin, args.proxy_uid, args.proxy_gid, env=env), expected)
+        self.assertEqual(lifecycle.audit_proxy_gid(Mock(return_value="serve"), env), 20011)
+        self.assertEqual(lifecycle.audit_proxy_gid(Mock(return_value="serve --proxy-gid=20013"), env), 20013)
+
+    def test_custom_proxy_group_is_installed_audited_and_removed(self):
+        unit_dir = self.root / "etc/systemd/system"
+        dropin = unit_dir / lifecycle.PROXY_GROUP
+        proxy = self.root / lifecycle.PROXY_ENV.relative_to("/")
+        lifecycle.write_proxy_config(self.root, "https://ops-kit.example.org", 20550, 20551)
+        self.assertEqual(dropin.read_text(), "[Service]\nSupplementaryGroups=20551\n")
+        self.assertEqual(stat.S_IMODE(dropin.stat().st_mode), 0o644)
+        self.assertTrue(install(self.root))
+        dropin.unlink()
+        self.assertTrue(install(self.root))
+        self.assertFalse(install(self.root))
+        with patch.object(lifecycle, "check_mode", return_value=SimpleNamespace(st_gid=0)):
+            systemctl = Mock(return_value="adm systemd-journal 20010 20551\n")
+            lifecycle.audit_proxy_group(systemctl, unit_dir, 20551)
+            systemctl.return_value = "adm systemd-journal 20010\n"
+            with self.assertRaisesRegex(ValueError, "loaded systemd unit"):
+                lifecycle.audit_proxy_group(systemctl, unit_dir, 20551)
+            dropin.write_text("[Service]\nSupplementaryGroups=20552\n")
+            with self.assertRaisesRegex(ValueError, "configuration drift"):
+                lifecycle.audit_proxy_group(systemctl, unit_dir, 20551)
+        original = proxy.read_text()
+        lifecycle.write_proxy_config(self.root, "https://ops-kit.example.org", 20010)
+        lifecycle.audit_proxy_group(Mock(), unit_dir, 20010)
+        proxy.write_text(original)
+        self.assertTrue(install(self.root))
+        other = dropin.with_name("90-local.conf")
+        other.write_text("[Service]\n")
+        stop(Mock(), remove=True, root=self.root)
+        self.assertFalse(dropin.exists())
+        self.assertTrue(other.is_file())
+
+    def test_http_socket_custom_group_must_be_available_before_binding(self):
+        uid, gid, custom = 503, 504, 20551
+        path = self.root / "http" / "http.sock"
+        app = HTTPServer(None, None, None, path=path, origin="https://ops-kit.example.org",
+                         proxy_uids=[20550], proxy_gid=custom)
+        with (patch("shield_http.os.geteuid", return_value=uid), patch("shield_http.os.getegid", return_value=gid),
+              patch("shield_http.os.getgroups", return_value=[20010]) as groups):
+            with self.assertRaisesRegex(PermissionError, str(custom)):
+                app._bind(Mock())
+            self.assertFalse(path.parent.exists())
+            groups.return_value.append(custom)
+            sock = Mock()
+            sock.bind.side_effect = lambda filename: os.mknod(filename, stat.S_IFSOCK | 0o600)
+            with (patch("shield_http.os.fstat", return_value=SimpleNamespace(st_uid=uid)),
+                  patch("shield_http.os.fchown") as chown_dir, patch("shield_http.os.chown") as chown_socket):
+                app._bind(sock)
+            self.assertEqual(chown_dir.call_args.args[1:], (-1, custom))
+            chown_socket.assert_called_once_with(path, -1, custom, follow_symlinks=False)
+            asyncio.run(app.close())
+
+    def test_npmplus_timezone_reads_private_stack_env_and_publishes_only_tz(self):
+        stack_env = self.root / lifecycle.NPM_STACK_ENV
+        stack_env.parent.mkdir(parents=True)
+        stack_env.write_text("SECRET=private-fixture\nTZ='Asia/Tokyo' # container zone\n")
+        stack_env.chmod(0o600)
+        env = self.root / lifecycle.NPM_TIMEZONE_ENV.relative_to("/")
+        self.assertTrue(install(self.root))
+        self.assertEqual(env.read_text(), "SHIELD_NPM_TIMEZONE=Asia/Tokyo\n")
+        self.assertEqual(stat.S_IMODE(stack_env.stat().st_mode), 0o600)
+        host = ZoneInfo("Asia/Shanghai")
+        for direct, inherited, expected in (
+            ("Asia/Tokyo", "UTC", "Asia/Tokyo"),
+            (None, "Asia/Tokyo", "Asia/Tokyo"),
+            (None, "Invalid/Zone", "Asia/Shanghai"),
+        ):
+            with (patch("shield_cli.npm_timezone_name", return_value=direct),
+                  patch.dict(os.environ, {"SHIELD_NPM_TIMEZONE": inherited})):
+                sources = shield_cli.http_sources(self.root, host)
+                self.assertEqual(sources[2].zone.key, expected)
+                self.assertEqual(sources[3].zone.key, expected)
+                self.assertIs(sources[4].zone, host)
+        stack_env.write_text("TZ=UTC\n")
+        self.assertTrue(install(self.root))
+        self.assertEqual(env.read_text(), "SHIELD_NPM_TIMEZONE=UTC\n")
+        stack_env.write_text("TZ=Invalid/Zone\n")
+        self.assertTrue(install(self.root))
+        self.assertFalse(env.exists())
+        stack_env.write_text("TZ=Asia/Tokyo\n")
+        install(self.root)
+        stop(Mock(), remove=True, root=self.root)
+        self.assertFalse(env.exists())
+
+    def test_http_readiness_checks_socket_before_start_audit(self):
+        path = Mock()
+        path.lstat.side_effect = [FileNotFoundError(), SimpleNamespace(st_mode=stat.S_IFSOCK)]
+        systemctl = Mock(return_value="active\n")
+        with (patch("shield_cli.run", systemctl), patch("shield_cli.time.sleep") as sleep,
+              patch("shield_cli.socket.socket") as client):
+            shield_cli.wait_for_http(path)
+            self.assertEqual(systemctl.call_count, 2)
+            self.assertGreater(systemctl.call_args.kwargs["timeout"], 0)
+            client.return_value.__enter__.return_value.connect.assert_called_once_with(str(path))
+            sleep.assert_called_once()
+            sleep.reset_mock()
+            systemctl.return_value = "failed\n"
+            with self.assertRaisesRegex(ValueError, "failed before"):
+                shield_cli.wait_for_http(path)
+            sleep.assert_not_called()
+        with (patch("shield_cli.run", return_value="activating\n"),
+              patch("shield_cli.time.monotonic", side_effect=[0, .05, .1, .2]),
+              patch("shield_cli.time.sleep"), self.assertRaisesRegex(RuntimeError, "timed out")):
+            shield_cli.wait_for_http(path, timeout=.15)
+
+        (self.root / "auth.sqlite3").touch()
+        flow = Mock()
+        with (patch("shield_cli.ROOT_DATA", self.root), patch("shield_cli.os.geteuid", return_value=0),
+              patch("shield_cli.Auth"), patch("shield_cli.signing_key"), patch("shield_cli.install"),
+              patch("shield_cli.refresh"), patch("shield_cli.run", flow.run),
+              patch("shield_cli.wait_for_http", flow.ready), patch("shield_cli.audit", flow.audit),
+              patch("builtins.print")):
+            flow.audit.return_value = {}
+            shield_cli.main(["start"])
+        self.assertEqual([call[0] for call in flow.mock_calls], ["run", "run", "ready", "audit"])
+        self.assertEqual(flow.run.call_args.args, ("systemctl", "enable", "--now", *lifecycle.ENABLED_UNITS))
+
+    def test_shield_socket_modes_and_preserved_directory(self):
+        uid, gid = os.geteuid(), os.getegid()
+        user = SimpleNamespace(pw_uid=uid, pw_gid=gid)
+        path = self.root / "http" / "http.sock"
+        inode = None
+        for proxy in (False, True, False):
+            with self.subTest(proxy=proxy):
+                proxy_gid = (gid or 20010) if proxy else None
+                app = HTTPServer(None, None, None, path=path, origin="https://ops-kit.example.org",
+                                 proxy_uids=[20010] if proxy else [], proxy_gid=proxy_gid)
+                sock = Mock()
+                sock.bind.side_effect = lambda filename: os.mknod(filename, stat.S_IFSOCK | 0o600)
+                app._bind(sock)
+                inode = inode or path.parent.stat().st_ino
+                lifecycle.audit_socket(path, user, panel=True, proxy_gid=proxy_gid)
+                asyncio.run(app.close())
+                self.assertFalse(path.exists())
+                self.assertEqual(path.parent.stat().st_ino, inode)
+
+    def test_edge_upgrade_stages_npmplus_mount_without_overwriting_custom_compose(self):
+        relative = Path("srv/stacks/01-npmplus/compose.yaml")
+        template = (ROOT / "templates" / relative).read_text()
+        path = self.root / relative
+        path.parent.mkdir(parents=True)
+        old = template.replace(lifecycle.NPMPLUS_SOCKET_VOLUME, "")
+        self.assertNotEqual(template, old)
+        path.write_text(old)
+        lifecycle.stage_npmplus_mount(self.root)
+        self.assertEqual(path.read_text(), template)
+        path.write_text(old + "# custom\n")
+        lifecycle.stage_npmplus_mount(self.root)
+        self.assertEqual(path.read_text(), old + "# custom\n")
+
+    def test_panel_aliases_and_systemd_unit_verification(self):
+        expected = {"init": "ssh enroll", "reset-pw": "ssh reset-password", "reset-2fa": "ssh reset-2fa",
+                    "unlock": "ssh unlock"}
+        for name in ("status", "start", "stop", "audit", "proxy-config", "rollback"):
+            expected[name] = name
+        for alias, target in expected.items():
+            with self.subTest(alias=alias):
+                result = subprocess.run(["bash", str(ROOT / "vpskit.sh"), "--panel", alias, "--help"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"usage: vpskit --shield {target}", result.stdout)
+        unit_dir = ROOT / "templates/edge/systemd"
+        unit = (unit_dir / UNITS[2]).read_text()
+        self.assertIn("EnvironmentFile=-/etc/vpskit-shield/proxy.env", unit)
+        self.assertIn("RuntimeDirectoryPreserve=yes", unit)
+        self.assertRegex(unit, r"SupplementaryGroups=.*\b20010\b")
+        verify = subprocess.run(["systemd-analyze", "verify", *[str(unit_dir / name) for name in UNITS]],
+                                capture_output=True, text=True)
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_static_assets_are_same_origin_and_csp_compatible(self):
+        web = ROOT / WEB_ROOT
+        parser = ShieldHTML()
+        parser.feed((web / "index.html").read_text())
+        self.assertEqual(parser.inline, [])
+        self.assertEqual([attrs["lang"] for tag, attrs in parser.tags if tag == "html"], ["zh-CN"])
+        for _, attrs in parser.tags:
+            for key in ("src", "href"):
+                if key in attrs:
+                    value = attrs[key]
+                    self.assertTrue(value.startswith(("/", "#")) and not value.startswith("//"), value)
+                    if value.startswith("/"):
+                        self.assertTrue((web / value[1:]).is_file(), value)
+        for asset in [*web.glob("*.css"), *web.glob("*.js"), *web.glob("*.svg")]:
+            data = asset.read_text()
+            self.assertNotRegex(data, r"(?i)@import|<style\b|<script\b|\bonclick\s*=|\.style\.")
+            self.assertNotRegex(data, r"""(?i)(?:from\s+|url\(\s*|src\s*=\s*)["']?(?:https?:)?//""")
+
+    def test_unban_whitelist_publishes_before_unban_and_preserves_grants(self):
+        edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "enabled").touch()
+        path = edge.ops / "source-whitelist.conf"
+        calls = []
+        def publish():
+            calls.append("policy")
+            exempt = [f"{PEER}/32"] if "scope=source-exempt" in path.read_text() else []
+            edge_runtime.switch_link(edge.ng / "current", "published")
+            (edge.state / "policy.json").write_text(json.dumps(
+                {"geo": [f"{PEER}/32"], "exempt": exempt, "version": "published"}
+            ))
+
+        with (
+            patch.object(edge, "policy", side_effect=publish) as policy,
+            patch.object(edge, "unban", side_effect=lambda ip, *, strict: calls.append((ip, strict))) as unban,
+        ):
+            edge.unban_whitelist(PEER, note="confirmation")
+            self.assertEqual(calls, ["policy", (PEER, True)])
+            self.assertIn("# confirmation", path.read_text())
+            path.write_text(f"{PEER} scope=source-exempt\n")
+            calls.clear()
+            edge.unban_whitelist(PEER)
+            self.assertEqual(calls, ["policy", (PEER, True)])
+            calls.clear()
+            edge.unban_whitelist(PEER)
+            self.assertEqual(calls, [(PEER, True)])
+            self.assertEqual(path.read_text(), f"{PEER} scope=source-exempt\n")
+            edge_runtime.switch_link(edge.ng / "current", edge_runtime.BOOT)
+            calls.clear()
+            edge.unban_whitelist(PEER)
+            self.assertEqual(calls, ["policy", (PEER, True)])
+            (edge.state / "policy.json").unlink()
+            policy.side_effect = None
+            unban.reset_mock()
+            with self.assertRaisesRegex(ValueError, "missing from the published"):
+                edge.unban_whitelist(PEER)
+            unban.assert_not_called()
+
+    def test_web_subscription_filter_matches_the_access_log_service(self):
+        web = ROOT / WEB_ROOT
+        identifier = edge_runtime.service_map("example.org", {"sub.example.org": "sub"})["sub.example.org"]
+        event = parse_event("npm", access_line(self.clock(), service=identifier))
+        services = re.search(r"const services = \[(.*?)\];", (web / "app.js").read_text(), re.S)[1]
+        self.assertEqual(event.service, "s-ui-sub")
+        self.assertIn(f"'{event.service}'", services)
+        self.assertIn(f"'service.{event.service}':", (web / "i18n.js").read_text())
+
+    def test_safely_whitelisted_service_map_and_in_place_upgrade(self):
+        config = edge_runtime.base_http("example.com", ["ops-npm"], ["_", "localhost"],
+                                        {"api": ["api"], "status": ["custom.elsewhere.org", "weird_label"]})
+        self.assertIn('"api.example.com" cpa-api;', config)
+        self.assertIn('"custom.elsewhere.org" custom;', config)
+        self.assertIn('"weird_label.example.com" unknown;', config)
+        self.assertIn('"localhost" fallback;', config)
+        self.assertNotIn("$host", config)
+        initial = f"http {{\n  log_format alog '{LEGACY_FORMAT}';\n}}\n"
+        with patch.object(edge_runtime, "run", return_value=initial) as run, patch.object(edge_runtime, "npm_nginx") as nginx:
+            self.assertTrue(edge_runtime.switch_access_log(True))
+        rewritten = next(call.kwargs["data"] for call in run.call_args_list if "data" in call.kwargs)
+        self.assertIn(SERVICE_FORMAT, rewritten)
+        self.assertEqual(nginx.call_args_list[0].args[:2], ("-t", "-c"))
+        self.assertEqual(nginx.call_args_list[-1].args, ("-s", "reload"))
+        self.assertIsNone(NPM_ACCESS_LOG.fullmatch(access_line(self.clock(), service="evil.example").rstrip()))
+
+    def test_fail2ban_filters_preserve_safe_statuses_during_cutover(self):
+        directory = ROOT / "templates/srv/fail2ban"
+        for name, site, reason, hit in (("guard", "admin", "guard", 444), ("slow-scan", "admin", "guard", 444),
+                                         ("transition", "admin", "guard", 444), ("scan", "admin", "guard", 444),
+                                         ("auth-scan", "api", "auth", 401)):
+            cfg = configparser.RawConfigParser()
+            cfg.read(directory / f"filter-npmplus-{name}.conf")
+            regexes = [re.compile(line.replace("<ADDR>", r"[\da-fA-F:.]+").replace("<HOST>", r"\S+"))
+                       for line in cfg["Definition"]["failregex"].splitlines() if line.strip()]
+            for extra in ("", " service=cpa-admin"):
+                log = f" peer={PEER} site={site}{extra} method=GET reason={reason} status="
+                self.assertTrue(any(regex.search(log + str(hit)) for regex in regexes))
+                for status in (200, 302, 429, 451, 499):
+                    self.assertFalse(any(regex.search(log + str(status)) for regex in regexes))
+
+    def test_shield_block_reuses_protected_lists_success_and_probes(self):
+        edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "policy.json").write_text(json.dumps({"version": "test", "probes": ["allow", "deny", "unknown"]}))
+        (edge.ops / "source-whitelist.conf").write_text("45.141.233.88\n")
+        safe = {"hard_safe_nets": set(), "active_safe_ips": {ipaddress.ip_address("5.5.5.5")}}
+        with patch.object(edge, "protected", return_value=[ipaddress.ip_network("6.6.6.6")]), \
+             patch.object(edge_runtime, "run", return_value="0 0 1.1.1.1:22 7.7.7.7:12345"), \
+             patch.object(edge, "_collect_security_intel", return_value=safe), \
+             patch.object(edge, "probe") as probe:
+            for source in ("127.0.0.1", "100.64.0.1", "172.22.0.1", "45.141.233.0/24",
+                           "5.5.5.5", "6.6.6.6", "7.7.7.7", "8.8.8.8"):
+                with self.subTest(source=source), self.assertRaises(ValueError):
+                    edge.shield_block_guard(ipaddress.ip_network(source), "8.8.8.8")
+            probe.assert_not_called()
+            edge.shield_block_guard(ipaddress.ip_network("9.9.9.9"), "8.8.8.8")
+            probe.assert_called_once_with("test", ["allow", "deny", "unknown"], "active")
+
+
+if __name__ == "__main__":
+    unittest.main()

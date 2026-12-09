@@ -382,7 +382,9 @@ srv_npmplus_repair true
         self.assertIn("7) ssh_manage_users_menu ;;", text)
         self.assertIn("8) status_and_audit_menu ;;", text)
         self.assertIn("9) backup_and_migration_menu ;;", text)
-        self.assertIn("s|S) new_server_init_menu ;;", text)
+        self.assertIn("s|S) _edge_menu_shield ;;", text)
+        self.assertIn("i|I) new_server_init_menu ;;", text)
+        self.assertIn('prompt_input "请输入选项 (回车或 0 退出)" "0" choice', text)
         self.assertIn("u|U) toolbox_update_menu ;;", text)
         # Main menu banner must never expose SSH port
         main_menu_block = text.split("run_interactive_menu()", 1)[1].split("backup_policy_menu()", 1)[0]

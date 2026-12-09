@@ -622,7 +622,6 @@ _render_srv_snippet() {
     local src="$1"
     local dst="$2"
     local safe_domain="${SRV_DOMAIN:-example.com}"
-    local safe_admin="${SUI_ADMIN_USER:-YOUR_ADMIN_USER}"
     local safe_sub="${SUI_SUB_PATH:-/sub/}"
     local safe_n100_ip="${N100_TS_IP:-100.64.0.254}"
     local safe_prom_tok="${PROM_SCRAPE_TOKEN:-}"
@@ -630,7 +629,7 @@ _render_srv_snippet() {
 
     # 剥离可能破坏 sed 分隔符的字符
     safe_domain="${safe_domain//[|&\\]/}"
-    safe_admin="${safe_admin//[|&\\]/}"
+    safe_domain="${safe_domain,,}"
     safe_sub="${safe_sub//[|&\\]/}"
     safe_n100_ip="${safe_n100_ip//[|&\\]/}"
     safe_prom_tok="${safe_prom_tok//[|&\\]/}"
@@ -643,7 +642,6 @@ _render_srv_snippet() {
             -e "s|__NPM_NET_IP__|${NPM_NET_IP}|g" \
             -e "s|__WARP_NET_IP__|${WARP_NET_IP}|g" \
             -e "s|__SRV_DOMAIN__|${safe_domain}|g" \
-            -e "s|__SUI_ADMIN_USER__|${safe_admin}|g" \
             -e "s|__SUI_SUB_PATH__|${safe_sub}|g" \
             -e "s|__N100_TS_IP__|${safe_n100_ip}|g" \
             -e "s|__PROM_SCRAPE_TOKEN__|${safe_prom_tok}|g" \
@@ -710,15 +708,15 @@ _render_stack_files() {
         fi
     fi
 
-    # 渲染全套 Nginx 边缘防护片段与 s-ui 一键导入路由 JSON (权限全部 0600)
+    # 补齐 Nginx 边缘防护片段；--edge-render 已生成 s-ui 路由 JSON。
     _render_srv_snippet "${tpl_base}/nginx-snippets/cpa-v1-guard.conf"        "${SRV_ROOT}/ops/nginx-snippets/cpa-v1-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-rescue-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-rescue-guard.conf"
+    _render_srv_snippet "${tpl_base}/nginx-snippets/admin-shield-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-shield-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-sui-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-sui-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-cpa-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-cpa-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/sui-sub-guard.conf"       "${SRV_ROOT}/ops/nginx-snippets/sui-sub-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/subboost-guard.conf"      "${SRV_ROOT}/ops/nginx-snippets/subboost-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/geoip-region-example.conf" "${SRV_ROOT}/ops/nginx-snippets/geoip-region-example.conf"
-    _render_srv_snippet "${tpl_base}/s-ui-snippets/routing-and-warp.json"     "${SRV_ROOT}/ops/s-ui-snippets/routing-and-warp.json"
 
     # 幂等写入各服务的 .env (已存在则绝不覆盖用户手改过的参数)
     _write_env_once "${SRV_ROOT}/stacks/00-dockge/.env" <<EOF
@@ -957,8 +955,8 @@ _generate_srv_runbook() {
 
 ## 一、 架构访问边界总览
 
-1. **四大管理后台（双救援通道：Tailscale 私网 ⇄ s-ui 唯一管理员账号域名，对等互备）**
-   - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**。
+1. **管理后台（双救援通道：Tailscale 私网 ⇄ s-ui 唯一管理员账号域名，对等互备）**
+   - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**、**VPSKit Shield**。
    - **公网陌生人**：高位端口由 \`inet vpskit_edge\` WAN 原始目的规则与 UFW 丢弃；管理域名基于真实对端 \`\$vpskit_peer\` 白名单校验，陌生人一律返回 \`444\` 静默断连并进入独立 \`f2b_guard\` 集合封禁（绝不连坐 SSH）。
    - **非管理员节点用户**：在 \`s-ui\` 路由层直接 \`reject\` 拦截，无法触达管理域与内网 IP。
    - *(💡 本地代理提示：若本地电脑开启了系统代理连 \`s-ui\`，请在本地代理规则中将 Tailscale 网段 \`100.64.0.0/10\` 设为 \`DIRECT\` 直连，否则访问 TS 地址会被远端 \`ip_is_private\` 规则拒绝。)*
@@ -1015,6 +1013,7 @@ _generate_srv_runbook() {
    - \`ops-npm.<你的主域名>\` -> \`https://npmplus:81\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
    - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | 开 WebSockets | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
    - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`，并同源挂载 \`/keeper/\` 用量面板)
+   - \`ops-kit.${SRV_DOMAIN}\` | 转发地址填 \`http://127.0.0.1:80\` 占位、Custom Locations 留空 | Advanced 完整粘贴 \`admin-shield-guard.conf\`，由它接管 Unix Socket 转发。首次执行 \`sudo vpskit --shield ssh enroll && sudo vpskit --shield start\` 激活。Tailscale 客户端应将该域名解析到宿主机 Tailscale IPv4，并通过私网直连。
    - \`sub.<你的主域名>\` -> \`http://s-ui:2096\` | Advanced 粘贴 \`sui-sub-guard.conf\` *(⚠️ 务必与 s-ui 订阅路径前缀一致)*
    - \`boost.<你的主域名>\` -> \`http://subboost:3000\` | Advanced 粘贴 \`subboost-guard.conf\` *(首次初始化请用底部附录的 Setup 链接创建管理员；若拉取本机 \`http://s-ui:2096...\` 内网源请在 SubBoost 设置开启允许本地/内网订阅源)*
    - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`

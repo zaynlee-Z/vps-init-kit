@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 
+from edge_access_log import NPM_ACCESS_LOG, access_service
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 REDACT_PATTERNS = (
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
@@ -42,10 +44,6 @@ CORE_SOURCES = ("ssh", "npm", "sui", "f2b", "fw", "cpa", "derp")
 EXTRA_CONTAINERS = ("filebrowser", "subboost", "vaultwarden", "dockge", "komari", "cpa-keeper")
 ALL_KNOWN_SOURCES = CORE_SOURCES + EXTRA_CONTAINERS
 
-NPM_STRUCTURED_RE = re.compile(
-    r"^\[[^\]]+\]\s+peer=(?P<peer>\S+)\s+site=(?P<site>\S+)\s+method=(?P<method>\S+)\s+"
-    r"reason=(?P<reason>\S+)\s+status=(?P<status>\d+)"
-)
 IP_EXTRACT_RE = re.compile(
     r"(?:\bfrom\s+\[?(?P<from>[0-9a-fA-F:.]+)\]?|"
     r"\bSRC=(?P<src>[0-9a-fA-F:.]+)|"
@@ -193,10 +191,10 @@ def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> Forma
         # `tail -F` header lines like `==> /srv/logs/npmplus/access.log <==`
         if text.startswith("==> ") and text.endswith(" <=="):
             return None
-        m = NPM_STRUCTURED_RE.match(text)
+        m = NPM_ACCESS_LOG.fullmatch(text)
         if m:
             status = int(m.group("status"))
-            peer = m.group("peer")
+            peer = m.group("ip")
             site = m.group("site")
             method = m.group("method")
             reason = m.group("reason")
@@ -217,7 +215,7 @@ def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> Forma
                 sev, is_deny = "warn", True
             else:
                 sev, is_deny = "ok", False
-            summary = f"site={site} method={method} reason={reason}{note}"
+            summary = f"site={site} service={access_service(m)} method={method} reason={reason}{note}"
             return FormattedEvent("npm", sev, f"{status:<4d}", peer, summary, is_deny)
         if NPM_ERR_KEEP_RE.search(text):
             return FormattedEvent("npm", "deny", "ERR ", extract_ip(text), text, True)

@@ -1,0 +1,621 @@
+"""Unix peer-authenticated broker for a fixed set of VPSKit edge operations."""
+
+import asyncio
+from contextlib import redirect_stdout, suppress
+import io
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+from threading import RLock
+import time
+
+from edge_policy import DNS_NAME, ISO, PUBLIC_ROLES, blacklist, countries, read_json, role_sites, site_host, whitelist
+import edge_runtime
+from edge_runtime import BAN_KINDS, lock
+import shield_lifecycle as lifecycle
+from shield_auth import AuthError, Locked, TOKEN_RE
+from shield_store import DEFAULT_DB, address, canonical, database_usage, network, quota_check
+
+BROKER_SOCKET = Path("/run/vpskit-shield/broker.sock")
+MAX_FRAME = 256 * 1024
+FRAME = struct.Struct(">I")
+CREDENTIALS = struct.Struct("3i")
+PROFILE = re.compile(r"[a-zA-Z0-9_-]{1,48}")
+ERROR_NUMBERS = {"method": -32601, "invalid": -32602, "peer": -32001, "auth": -32002,
+                 "locked": -32003, "inactive": -32004, "audit": -32005, "operation_failed": -32006}
+
+
+class RPCError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def error_response(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {
+        "code": ERROR_NUMBERS.get(code, -32603), "message": message, "data": {"code": code},
+    }}
+
+
+def peer_uid(writer):
+    sock = writer.get_extra_info("socket")
+    _, uid, _ = CREDENTIALS.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size))
+    return uid
+
+
+async def read_frame(reader):
+    length = FRAME.unpack(await reader.readexactly(FRAME.size))[0]
+    if not 0 < length <= MAX_FRAME:
+        raise ValueError("invalid message length")
+    return json.loads(await reader.readexactly(length))
+
+
+async def write_frame(writer, payload):
+    payload = canonical(payload).encode()
+    if len(payload) > MAX_FRAME:
+        raise ValueError("response exceeds broker limit")
+    writer.write(FRAME.pack(len(payload)) + payload)
+    await writer.drain()
+
+
+def activation_socket(path):
+    if os.environ.get("LISTEN_PID") != str(os.getpid()):
+        return None
+    if os.environ.get("LISTEN_FDS") != "1":
+        raise ValueError("expected exactly one systemd activation socket")
+    for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        os.environ.pop(name, None)
+    sock = socket.socket(fileno=3)
+    try:
+        if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM or
+                not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) or sock.getsockname() != str(path)):
+            raise ValueError("unexpected systemd activation socket")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def fields(values, required=(), optional=()):
+    if not isinstance(values, dict) or set(required) - values.keys() or values.keys() - set((*required, *optional)):
+        raise ValueError("unexpected or missing parameters")
+    return values
+
+
+def string(value, size=256, pattern=None):
+    if not isinstance(value, str) or len(value) > size or (pattern and not re.fullmatch(pattern, value)):
+        raise ValueError("invalid string parameter")
+    return value
+
+
+def integer(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("integer parameter out of range")
+    return value
+
+
+def boolean(value):
+    if type(value) is not bool:
+        raise ValueError("expected a Boolean")
+    return value
+
+
+def context(value, *, session=False, csrf=False):
+    fields(value, ("ip", "channel"), ("session", "csrf", "step"))
+    ip = str(address(string(value["ip"], 64)))
+    channel = string(value["channel"], 48, PROFILE)
+    items = [ip, channel]
+    if session:
+        token = value.get("session")
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            raise AuthError("authentication required")
+        items.insert(0, token)
+    if csrf:
+        token = value.get("csrf")
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            raise AuthError("invalid CSRF token")
+        items.append(token)
+    return items
+
+
+READS = {
+    "edge.status", "edge.bans", "edge.whitelist", "edge.blacklist", "edge.geo",
+    "edge.sites", "edge.diagnose", "edge.suggestions", "history.list", "history.priors", "audit.verify",
+    "edge.stacks", "edge.compliance", "audit.list",
+}
+WRITES = {
+    "ban", "unban", "blacklist.add", "blacklist.del", "whitelist.add", "whitelist.del",
+    "geo.deny", "geo.allow", "geo.allow-only", "geo.reset", "geo.set-deny", "policy.sync", "drop.sync",
+    "unban.whitelist", "site.add", "site.del", "blacklist.auto", "blacklist.clear_auto",
+}
+
+STACKS = (
+    ("00-dockge", "dockge", None, "ops-dg"),
+    ("01-npmplus", "npmplus", 20010, "ops-npm"),
+    ("02-s-ui", "s-ui", None, "ops-sui"),
+    ("03-cpa", "cpa", 20030, "ops-cpa"),
+    ("04-komari", "komari", 20040, "status"),
+    ("05-vaultwarden", "vaultwarden", 20050, "vault"),
+    ("06-filebrowser", "filebrowser", 20060, "pan"),
+    ("07-derper", "derper", None, "derp"),
+    ("08-warp", "warp", None, None),
+    ("09-subboost", "subboost", None, "boost"),
+)
+
+
+def stack_inventory(edge):
+    domain = read_json(edge.ops / "edge.json", {}).get("domain", "")
+    stacks = edge.root / "srv/stacks"
+    inventory = [
+        {"id": stack, "service": service, "uid": uid,
+         "installed": any((stacks / stack / name).is_file() for name in ("compose.yaml", "compose.yml")),
+         "running": None,
+         "url": f"https://{prefix}.{domain}" if prefix and DNS_NAME.fullmatch(domain) else None}
+        for stack, service, uid, prefix in STACKS
+    ]
+    if any(row["installed"] for row in inventory) and edge.root == Path("/"):
+        with suppress(OSError, subprocess.SubprocessError):
+            result = subprocess.run(
+                ["docker", "--host", "unix:///var/run/docker.sock", "ps", "--format", "{{.Names}}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=True,
+            )
+            running = set(result.stdout.splitlines())
+            for row in inventory:
+                if row["installed"]:
+                    row["running"] = row["service"] in running
+    return inventory
+
+
+def compliance(edge, *, enrolled, verify):
+    checks = []
+
+    def check(key, probe):
+        try:
+            state = "pass" if probe() else "warn"
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError):
+            state = "warn"
+        checks.append({"id": key, "state": state})
+
+    def permissions():
+        unit_dir = edge.etc / "systemd/system"
+        lifecycle.audit_units(unit_dir)
+        lifecycle.audit_web(edge.root / lifecycle.RUNTIME.relative_to("/"))
+        env = lifecycle.audit_proxy_env(edge.root / lifecycle.PROXY_ENV.relative_to("/"))
+        _, _, gid = lifecycle.proxy_settings(env=env)
+        lifecycle.audit_proxy_group(edge_runtime.run if edge.root == Path("/") else None, unit_dir, gid)
+        lifecycle.audit_managed_file(edge.root / lifecycle.NPM_TIMEZONE_ENV.relative_to("/"),
+                                     lifecycle.npm_timezone_config(edge.root))
+        return True
+
+    def sockets():
+        user = lifecycle.service_user()
+        proxy_gid = None
+        if edge.root == Path("/"):
+            proxy_gid = lifecycle.audit_proxy_gid(edge_runtime.run, lifecycle.audit_proxy_env())
+        for path in (lifecycle.BROKER_SOCKET, lifecycle.PANEL_SOCKET):
+            panel = path == lifecycle.PANEL_SOCKET
+            lifecycle.audit_socket(edge.root / path.relative_to("/"), user, panel=panel,
+                                   proxy_gid=proxy_gid if panel else None)
+        return True
+
+    def rescue():
+        config = read_json(edge.ops / "edge.json", {})
+        snippets = edge.ops / "nginx-snippets"
+        if not config.get("admin_sites"):
+            return False
+        for name in ("admin-rescue-guard.conf", "admin-cpa-guard.conf", "admin-sui-guard.conf"):
+            contents = (snippets / name).read_text()
+            if ("__SUI_NET_IP__" in contents or "return 444;" not in contents or
+                    r'^100\.' not in contents or "set $admin_rescue_allowed 1;" not in contents):
+                return False
+        return True
+
+    check("kernel", lambda: edge.root == Path("/") and edge_runtime.table_exists())
+    check("rescue", rescue)
+    check("units", permissions)
+    check("sockets", sockets)
+    check("two_factor", lambda: enrolled)
+    check("audit_chain", verify)
+    checks.append(quota_check(database_usage(edge.root / DEFAULT_DB.relative_to("/"))))
+    return checks
+
+
+class Broker:
+    def __init__(self, edge, auth, ledger, *, allowed_uids, path=BROKER_SOCKET, idle=120):
+        self.edge, self.auth, self.ledger = edge, auth, ledger
+        self.allowed_uids = frozenset(allowed_uids)
+        self.path, self.idle = Path(path), idle
+        self.server = None
+        self.active = 0
+        self.last_request = 0
+        self.connections = set()
+        self.tasks = set()
+        self.sync = RLock()
+        self.socket_identity = None
+
+    def dispatch(self, method, params):
+        if not isinstance(method, str) or not isinstance(params, dict):
+            raise ValueError("invalid RPC call")
+        if method == "auth.status":
+            fields(params)
+            return {"enrolled": self.auth.ssh_status()["enrolled"]}
+        request = dict(params)
+        ctx = request.pop("context", None)
+        if method == "auth.login":
+            fields(request, ("password",))
+            return self.auth.login(string(request["password"], 1024), *context(ctx))
+        if method == "auth.factor":
+            fields(request, ("challenge", "code"), ("recovery",))
+            return self.auth.factor(
+                string(request["challenge"], 43), string(request["code"], 32), *context(ctx),
+                recovery=boolean(request.get("recovery", False)),
+            )
+        if method == "auth.session":
+            fields(request, (), ("touch",))
+            return self.auth.session(*context(ctx, session=True), touch=boolean(request.get("touch", True)))
+        if method in ("step.unlock", "step.lock", "auth.logout"):
+            args = context(ctx, session=True, csrf=True)
+            if method == "step.unlock":
+                fields(request, ("code",))
+                return self.auth.step_up(*args, string(request["code"], 6))
+            fields(request)
+            with self.sync:
+                self.auth.lock_step(*args, logout=method == "auth.logout")
+            return {}
+        if method in READS:
+            if method == "edge.stacks":
+                self.auth.session(*context(ctx, session=True))
+                fields(request)
+                return stack_inventory(self.edge)
+            with self.sync:
+                self.auth.session(*context(ctx, session=True))
+                return self._read(method, request, ctx)
+        if method in WRITES:
+            target, action = self._write(method, request, ctx)
+            # Authorize again after taking the same host lock used by the CLI and timers.
+            with self.sync, lock(self.edge.state / "publish.lock"):
+                args = context(ctx, session=True, csrf=True)
+                self.auth.session(*args[:3], csrf=args[3], touch=False)
+                grant = ctx.get("step", "")
+                if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+                    raise AuthError("step-up required")
+                actor = self.auth.require_step(*args, grant)
+                if method != "unban" and (not (self.edge.state / "enabled").is_file() or
+                                          (self.edge.state / "rollback.json").exists()):
+                    raise RPCError("inactive", "edge protection is inactive or rolling back")
+                try:
+                    operation = self.ledger.record_operation(method, target, actor, "pending", details=request)
+                except (OSError, ValueError, sqlite3.Error):
+                    raise RPCError("audit", "audit write failed") from None
+                output = io.StringIO()
+                try:
+                    with redirect_stdout(output):
+                        action()
+                    result = "applied"
+                    details = None
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+                    result = "failed"
+                    details = {"error": type(error).__name__}
+                try:
+                    self.ledger.record_operation(method, target, actor, result, operation=operation, details=details)
+                except (OSError, ValueError, sqlite3.Error):
+                    raise RPCError("audit", "audit write failed") from None
+                if result == "failed":
+                    raise RPCError("operation_failed", "edge operation failed")
+                return {"operation": operation, "result": result}
+        raise RPCError("method", "unknown broker method")
+
+    def _read(self, method, params, ctx):
+        if method in ("history.list", "history.priors"):
+            fields(params, ("target",) if method.endswith("priors") else (), ("limit",) if method.endswith("list") else ())
+            target = string(params["target"], 128) if "target" in params else None
+            if target:
+                try:
+                    target = str(network(target))
+                except ValueError:
+                    pass
+            if method.endswith("priors"):
+                return self.ledger.priors(target)
+            return self.ledger.history(target=target, limit=integer(params.get("limit", 100), 1, 200))
+        if method == "audit.verify":
+            fields(params)
+            return {"valid": self.ledger.verify_audit_chain()}
+        if method == "audit.list":
+            fields(params)
+            return self.ledger.audit_list()
+        edge = self.edge
+        if method == "edge.compliance":
+            fields(params)
+            return {"items": compliance(edge, enrolled=self.auth.ssh_status()["enrolled"],
+                                        verify=self.ledger.verify_audit_chain)}
+        if method == "edge.status":
+            fields(params)
+            enabled = (edge.state / "enabled").exists()
+            policy = read_json(edge.state / "migration.json", {})
+            return {"enabled": enabled, "phase": policy.get("phase", "observation"),
+                    "rollback_pending": (edge.state / "rollback.json").exists(), "broker": True,
+                    "client_ip": context(ctx)[0], "pools": BAN_KINDS}
+        if method == "edge.bans":
+            fields(params, (), ("ip",))
+            target = network(string(params["ip"], 64), strict=False) if "ip" in params else None
+            return [row for row in edge.bans() if target is None or address(row["ip"]) in target][:300]
+        if method == "edge.whitelist":
+            fields(params)
+            return whitelist((edge.ops / "source-whitelist.conf").read_text())[:300]
+        if method == "edge.blacklist":
+            fields(params)
+            return blacklist((edge.ops / "source-blacklist.conf").read_text())[:300]
+        if method == "edge.suggestions":
+            fields(params, (), ("hours", "min_ips"))
+            return edge.bl_suggest(hours=integer(params.get("hours", 24), 1, 48),
+                                   min_ips=integer(params.get("min_ips", 4), 3, 100), quiet=True)[:30]
+        if method == "edge.sites":
+            fields(params)
+            config = edge.conf()
+            sites = [{"role": role, "host": site_host(host, config["domain"])}
+                     for role in (*PUBLIC_ROLES, "admin") for host in role_sites(config, role)]
+            return {"items": sites, "summary": "".join(f"{row['role']} {row['host']}\n" for row in sites)}
+        if method == "edge.geo":
+            fields(params)
+            raw = (edge.ops / "geo-deny-countries.conf").read_text()
+            denied = countries(raw)
+            allowed = sorted(ISO - set(denied))
+            allow_only = any(line.lstrip().startswith("!") for line in raw.splitlines())
+            policy = read_json(edge.state / "policy.json", {})
+            publication = read_json(edge.state / "publish.json", {})
+            active = (bool(policy.get("version")) and (edge.state / "enabled").is_file() and
+                      not (edge.state / "rollback.json").exists() and
+                      (edge.ng / "current").resolve().name == policy["version"] and
+                      policy.get("countries") == denied and publication.get("stage") == "active" and
+                      publication.get("desired") == policy["version"])
+            with redirect_stdout(io.StringIO()) as output:
+                edge.geo("list")
+            return {"mode": "allow-only" if allow_only else "blacklist" if denied else "global",
+                    "allowed": allowed if allow_only else [], "denied": denied if not allow_only else [],
+                    "countries": sorted(ISO), "published": active,
+                    "probes": [{"name": name, "country": country, "status": 451 if deny else 200}
+                               for name, _, country, deny in policy.get("probes", [])] if active else [],
+                    "summary": output.getvalue()[:12000]}
+        fields(params, ("ip",))
+        ip = str(address(string(params["ip"], 64)))
+        with redirect_stdout(io.StringIO()) as output:
+            layers = edge.diagnose(ip)
+        return {"ip": ip, "layers": layers, "summary": output.getvalue()[:12000]}
+
+    def _write(self, method, params, ctx):
+        edge = self.edge
+        if method == "unban":
+            fields(params, ("ip",))
+            addr = str(address(string(params["ip"], 64)))
+            return str(network(addr)), lambda: edge.unban(addr, strict=True)
+        if method == "unban.whitelist":
+            fields(params, ("ip",), ("days", "note", "exempt"))
+            addr = str(address(string(params["ip"], 64)))
+            days = integer(params.get("days", 7), 1, 90)
+            note = string(params.get("note", ""), 200)
+            if any(not ch.isprintable() for ch in note):
+                raise ValueError("invalid note")
+            exempt = boolean(params.get("exempt", False))
+            return str(network(addr)), lambda: edge.unban_whitelist(addr, days=days, note=note, exempt=exempt)
+        if method.startswith("site."):
+            operation = method.split(".")[1]
+            fields(params, ("host", "role") if operation == "add" else ("host",), ("role",) if operation == "del" else ())
+            host = string(params["host"], 253, DNS_NAME).lower()
+            role = string(params["role"], 12) if "role" in params else None
+            if role is not None and role not in PUBLIC_ROLES:
+                raise ValueError("invalid site role")
+            return host, lambda: edge.sites(operation, host, role)
+        if method == "blacklist.clear_auto":
+            fields(params)
+            return "", lambda: edge.shield_policy_change("source-blacklist.conf", edge.bl_clear_auto)
+        if method == "blacklist.auto":
+            fields(params, (), ("source", "days", "max_add"))
+            target = network(string(params["source"], 64)) if "source" in params else None
+            if target is not None and (target.version, target.prefixlen) != (4, 24):
+                raise ValueError("expected an IPv4 /24")
+            days = integer(params.get("days", 30), 1, 90)
+            cap = integer(params.get("max_add", 20), 1, 20)
+
+            def aggregate():
+                is_safe = edge.shield_block_check(context(ctx)[0], require_access_logs=True)
+                edge.shield_policy_change("source-blacklist.conf", lambda: edge.bl_auto(
+                    days=days, max_add=cap, include_ips=False, source=str(target) if target else None,
+                    candidate_check=lambda net: net.version == 4 and net.prefixlen == 24 and is_safe(net),
+                ))
+
+            return str(target) if target else "", aggregate
+        if method == "ban":
+            fields(params, ("ip",), ("seconds", "kind"))
+            addr = str(address(string(params["ip"], 64)))
+            duration = integer(params.get("seconds", 3600), 1, 86400)
+            kind = string(params.get("kind", "guard"), 16)
+            if kind not in BAN_KINDS:
+                raise ValueError("invalid ban kind")
+            target = network(addr)
+
+            def ban():
+                edge.shield_block_guard(target, context(ctx)[0])
+                edge.ticket("ban", kind, addr, duration, source="shield")
+
+            return str(target), ban
+        if method.startswith(("blacklist.", "whitelist.")):
+            allow = method.startswith("whitelist.")
+            operation = method.split(".")[1]
+            optional = ("days", "exempt", "note") if allow and operation == "add" else ("days",) if operation == "add" else ()
+            fields(params, ("source",), optional)
+            source = string(params["source"], 253)
+            net = None
+            try:
+                net = network(source)
+                source = str(net)
+            except ValueError:
+                if not allow or not DNS_NAME.fullmatch(source):
+                    raise
+                source = source.lower()
+            days = integer(params["days"], 1, 90) if "days" in params else None
+            if allow:
+                exempt = boolean(params.get("exempt", False))
+                note = string(params.get("note", ""), 200)
+                if any(not ch.isprintable() for ch in note):
+                    raise ValueError("invalid note")
+                return source, lambda: edge.shield_policy_change(
+                    "source-whitelist.conf", lambda: edge.wl(operation, source, exempt=exempt, days=days, note=note)
+                )
+
+            def block():
+                if operation == "add":
+                    edge.shield_block_guard(net, context(ctx)[0])
+                edge.shield_policy_change("source-blacklist.conf", lambda: edge.bl(operation, source, days=days or 30))
+
+            return source, block
+        if method.startswith("geo."):
+            operation = method.split(".")[1]
+            fields(params, () if operation == "reset" else ("countries",))
+            countries = params.get("countries", [])
+            if not isinstance(countries, list) or len(countries) > len(ISO) or any(
+                string(cc, 2) not in ISO for cc in countries
+            ):
+                raise ValueError("invalid ISO country codes")
+            return ",".join(countries), lambda: edge.shield_policy_change(
+                "geo-deny-countries.conf", lambda: edge.geo(operation, countries)
+            )
+        fields(params)
+        return "", edge.policy if method == "policy.sync" else edge.drop
+
+    async def handle(self, reader, writer):
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        self.connections.add(writer)
+        request_id = None
+        try:
+            if peer_uid(writer) not in self.allowed_uids:
+                with suppress(OSError):
+                    await write_frame(writer, error_response(None, "peer", "peer denied"))
+                return
+            if self.active >= 16:
+                return
+            self.active += 1
+            try:
+                request = await asyncio.wait_for(read_frame(reader), timeout=5)
+                fields(request, ("jsonrpc", "id", "method", "params"))
+                if request["jsonrpc"] != "2.0" or type(request["id"]) is not int:
+                    raise ValueError("invalid RPC envelope")
+                request_id = request["id"]
+                result = await asyncio.to_thread(self.dispatch, request["method"], request["params"])
+                await asyncio.wait_for(write_frame(writer, {"jsonrpc": "2.0", "id": request_id, "result": result}), 5)
+            finally:
+                self.active -= 1
+                self.last_request = time.monotonic()
+        except (OSError, asyncio.IncompleteReadError, TimeoutError):
+            pass
+        except (AuthError, RPCError, ValueError, sqlite3.Error, RuntimeError, RecursionError, TypeError, KeyError) as error:
+            if isinstance(error, Locked):
+                code, message = "locked", str(error)
+            elif isinstance(error, AuthError):
+                code, message = "auth", str(error)
+            elif isinstance(error, RPCError):
+                code, message = error.code, str(error)
+            elif isinstance(error, (sqlite3.Error, RuntimeError)):
+                code, message = "unavailable", "broker operation unavailable"
+            else:
+                code, message = "invalid", "invalid broker parameters"
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(write_frame(
+                    writer, error_response(request_id, code, message)
+                ), 5)
+        finally:
+            self.tasks.discard(task)
+            self.connections.discard(writer)
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def start(self, inherited=None):
+        if inherited is None:
+            # A systemd socket survives broker exit. Direct mode owns and removes its own socket.
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(self.path))
+                self.path.chmod(0o600)
+                info = self.path.lstat()
+                self.socket_identity = (info.st_dev, info.st_ino)
+                sock.listen(32)
+            except Exception:
+                sock.close()
+                raise
+        else:
+            sock = inherited
+        options = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
+        self.server = await asyncio.start_unix_server(self.handle, sock=sock, limit=MAX_FRAME, **options)
+        self.last_request = time.monotonic()
+        return self.server
+
+    async def run(self, inherited=None, terminate=None):
+        await self.start(inherited)
+        terminate = terminate or asyncio.Event()
+        cleanup = time.monotonic() + 3600
+        try:
+            while not terminate.is_set():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(terminate.wait(), min(1, self.idle))
+                if self.active == 0 and time.monotonic() - self.last_request >= self.idle:
+                    break
+                if time.monotonic() >= cleanup:
+                    with suppress(OSError, sqlite3.Error):
+                        await asyncio.to_thread(self.ledger.maintain_ledger)
+                    cleanup = time.monotonic() + 3600
+        finally:
+            await self.close()
+
+    async def close(self):
+        if self.server is not None:
+            self.server.close()
+        if self.tasks:
+            await asyncio.gather(*tuple(self.tasks), return_exceptions=True)
+        for writer in tuple(self.connections):
+            writer.close()
+        if self.server is not None:
+            await self.server.wait_closed()
+        if self.socket_identity is not None:
+            with suppress(FileNotFoundError):
+                info = self.path.lstat()
+                if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self.socket_identity:
+                    self.path.unlink()
+
+
+class BrokerClient:
+    def __init__(self, path=BROKER_SOCKET, *, timeout=30, expected_uid=None):
+        self.path, self.timeout = path, timeout
+        self.expected_uid = expected_uid
+
+    async def call(self, method, **params):
+        try:
+            async with asyncio.timeout(max(self.timeout, 240) if method in WRITES else self.timeout):
+                reader, writer = await asyncio.open_unix_connection(str(self.path), limit=MAX_FRAME)
+                try:
+                    if self.expected_uid is not None and peer_uid(writer) != self.expected_uid:
+                        raise RPCError("peer", "unexpected broker UID")
+                    await write_frame(writer, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                    response = await read_frame(reader)
+                finally:
+                    writer.close()
+                    with suppress(OSError):
+                        await writer.wait_closed()
+        except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError) as error:
+            raise RPCError("unavailable", "broker unavailable") from error
+        if not isinstance(response, dict) or response.get("id") not in (None, 1) or response.get("jsonrpc") != "2.0":
+            raise RPCError("unavailable", "invalid broker response")
+        if "error" in response:
+            error = response["error"]
+            raise RPCError(error["data"]["code"], error["message"])
+        if response["id"] != 1 or "result" not in response:
+            raise RPCError("unavailable", "invalid broker response")
+        return response["result"]

@@ -9,6 +9,7 @@ import time
 
 from edge_policy import PUBLIC_ROLES, require
 from edge_runtime import Edge, lock, run
+import shield_lifecycle
 
 
 def main(argv):
@@ -17,7 +18,7 @@ def main(argv):
     if action == "edge-render":
         parser.add_argument("--root", type=Path, default=Path("/"))
         parser.add_argument("--config", type=Path)
-        parser.add_argument("--domain", default="example.com")
+        parser.add_argument("--domain")
     elif action == "edge-init-from-srv":
         parser.add_argument("--root", type=Path, default=Path("/"))
         parser.add_argument("--domain")
@@ -37,6 +38,10 @@ def main(argv):
         parser.add_argument("start", type=float, nargs="?")
     elif action == "edge-unban":
         parser.add_argument("address", nargs="?", default="self")
+        parser.add_argument("--whitelist", action="store_true", help="publish a trusted exception before unbanning")
+        parser.add_argument("--days", type=int, help="trusted entry lifetime, 1–90 days (default: 7)")
+        parser.add_argument("--note", default="", help="optional trusted entry note")
+        parser.add_argument("--exempt", action="store_true", help="also exempt public web connections from DROP")
     elif action == "edge-diagnose":
         parser.add_argument("address", nargs="?")
     elif action == "edge-anomalies":
@@ -91,7 +96,7 @@ def main(argv):
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
-        for gop in ("allow-only", "deny", "allow"):
+        for gop in ("allow-only", "deny", "allow", "set-deny"):
             gp = sub.add_parser(gop)
             gp.add_argument("countries", nargs="+")
             gp.add_argument("--no-sync", action="store_true")
@@ -102,7 +107,14 @@ def main(argv):
     require(root != Path("/") or os.geteuid() == 0, "root required")
     edge = Edge(root)
     if action == "edge-render":
-        edge.render(args.config, args.domain)
+        domain = args.domain or shield_lifecycle.srv_domain(root) or "example.com"
+        edge.render(args.config, domain)
+        if (edge.ops / "edge.json").is_file():
+            domain = edge.conf()["domain"]
+        proxy_changed = shield_lifecycle.render_gateway(root, domain)
+        changed = shield_lifecycle.install(root)
+        if root == Path("/") and (changed or proxy_changed):
+            shield_lifecycle.refresh(run, True, restart=True)
         print(edge.base)
         return
     if action == "edge-init-from-srv":
@@ -113,12 +125,18 @@ def main(argv):
             require("=" in item, "--web expects IFACE=IP")
             iface, addr = item.split("=", 1)
             web_override.append((iface, addr))
+        proxy_env = root / shield_lifecycle.PROXY_ENV.relative_to("/")
+        previous_proxy = proxy_env.read_bytes() if proxy_env.is_file() else None
         cfg = edge.init_from_srv(
             wan_override=args.wan or None,
             domain_override=args.domain,
             web_override=web_override or None,
             install_units=not args.no_units,
         )
+        if not args.no_units:
+            changed = shield_lifecycle.install(root)
+            if root == Path("/"):
+                shield_lifecycle.refresh(run, changed or proxy_env.read_bytes() != previous_proxy, restart=True)
         print(
             json.dumps(
                 {
@@ -142,6 +160,13 @@ def main(argv):
         )
         return
     emergency = action == "edge-rollback" and args.force
+    if action == "edge-rollback":
+        try:
+            shield_lifecycle.stop(run, remove=args.finish or args.force)
+        except (OSError, RuntimeError) as error:
+            if not emergency:
+                raise
+            print(f"WARN Shield 回滚：{error}", file=sys.stderr)
     if emergency:
         try:
             edge.state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -166,6 +191,7 @@ def main(argv):
                 file=sys.stderr,
             )
         return
+    shield_changed = False
     with lock(edge.state / "publish.lock"):
         if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade"):
             require(
@@ -176,6 +202,10 @@ def main(argv):
             edge.restore()
         elif action == "edge-upgrade":
             edge.upgrade_runtime()
+            proxy_changed = shield_lifecycle.render_gateway(root, edge.conf()["domain"])
+            shield_lifecycle.stage_npmplus_mount(root)
+            shield_changed = shield_lifecycle.install(root)
+            shield_changed = shield_changed or proxy_changed
         elif action == "edge-migrate":
             edge.migrate(args.commit)
         elif action == "edge-rollback":
@@ -185,7 +215,14 @@ def main(argv):
         elif action == "sync-drop":
             edge.drop()
         elif action == "edge-unban":
-            edge.unban(args.address)
+            if args.whitelist:
+                days = 7 if args.days is None else args.days
+                require(1 <= days <= 90, "--days must be between 1 and 90")
+                require(len(args.note) <= 200 and all(ch.isprintable() for ch in args.note), "invalid note")
+                edge.unban_whitelist(args.address, days=days, note=args.note, exempt=args.exempt)
+            else:
+                require(not (args.exempt or args.note or args.days is not None), "expected --whitelist")
+                edge.unban(args.address)
         elif action == "edge-bans":
             import time
 
@@ -204,6 +241,7 @@ def main(argv):
             edge.check_logs()
         elif action == "edge-audit":
             edge.audit()
+            print("Shield", shield_lifecycle.audit(run, chain=True))
         elif action == "edge-diagnose":
             edge.diagnose(args.address)
         elif action == "edge-anomalies":
@@ -247,6 +285,8 @@ def main(argv):
             edge.geo(args.op, getattr(args, "countries", ()), not getattr(args, "no_sync", False))
         else:
             parser.error("unknown operation")
+    if action == "edge-upgrade":
+        shield_lifecycle.refresh(run, shield_changed, restart=True)
 
 
 if __name__ == "__main__":

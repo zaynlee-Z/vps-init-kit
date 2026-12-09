@@ -28,7 +28,7 @@
    - 同时支持将已有官方 Go 版 Agent 一键平滑替换为 Zig Agent，以及在主控机上通过 Docker Compose 快速拉起 [`komari-monitor/komari`](https://github.com/komari-monitor/komari) 服务端面板。
 6. **企业级 `/srv` 容器编排、双救援管理白名单与隔离 WARP 防送中 (`07-srv-stacks.sh`)**
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
-   - **管理后台双救援（零单点故障）**：4 大管理后台（Dockge / NPMplus / s-ui / CPA）同时支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
+   - **管理后台双救援**：Dockge / NPMplus / s-ui / CPA / VPSKit Shield 支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
    - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 8 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`〔默认停用〕/ `request-viewer`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。内存上限 512 MiB，预留 128 MiB。默认每周日 04:30 起随机延迟最多 10 分钟，仅重启运行中的 warp；`WARP_RESTART_CALENDAR` 留空可跳过定时器安装。
@@ -157,6 +157,24 @@ sudo vpskit --restore-srv /root/vpskit-srv-backup-YYYYMMDD-HHMMSS.tar.gz.gpg
 > **💡 换新机 vs 老机重配 `08-edge` 提示**：
 > - **换新机器**：新机无旧内核表，跑完 `--restore-srv` 后直接执行 `sudo vpskit --edge-init-from-srv` 即可自动探测新网卡与新公网 IP 并重建配置。
 > - **已激活 `08-edge` 的老机器**：若要修改网卡、公网 IP、后台高位端口或原地执行 `--restore-srv` 回档，须先执行 `sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish` 卸表，再重新运行 `--edge-init-from-srv` 或恢复操作（交互模式下工具箱也会自动检测并提示引导卸表）。
+
+#### VPSKit Shield 面板与 SSH 急救
+
+主菜单 `[s]` 打开 Shield，`[i]` 进入新机初始化。桌面和 H5 共用 `https://ops-kit.<主域名>`。NPMplus 复用现有 HTTPS 443，后端走 Unix Socket，Shield 无需新增公网监听端口。
+
+1. 新机运行 `--init-srv` 或 `--edge-init-from-srv` 时，已知主域名会预填代理配置。存量 edge 主机运行 `sudo vpskit --edge-upgrade` 更新后台分类、代理配置和模板。升级会为标准 NPMplus 编排补上 Socket 目录挂载；自定义编排在 `volumes` 中加入 `/run/vpskit-shield-http:/run/vpskit-shield-http`。现有容器在维护时从 `/srv/stacks/01-npmplus` 执行 `sudo docker compose up -d --no-deps npmplus` 应用挂载。
+2. 在 NPMplus 新建 `ops-kit.<主域名>`，Forward 填 `http://127.0.0.1:80` 占位，绑定对应的泛域名 SSL 证书，Access List 使用 `Publicly Accessible`，Custom Locations 留空。Advanced 完整粘贴 `/srv/ops/nginx-snippets/admin-shield-guard.conf`。
+3. 在 s-ui 导入 `/srv/ops/s-ui-snippets/routing-and-warp.json`，或将其中三条管理域规则合并到现有自定义路由，再保存生效。使用 s-ui 唯一管理员节点访问面板域名。走 Tailscale 时，用私网 DNS 或客户端 hosts 将同一域名解析到 VPS 的 Tailscale IPv4，并让流量直连 Tailscale。两条通道均使用相同 HTTPS 域名和证书。
+4. 通过 root SSH 终端执行 `sudo vpskit --panel init && sudo vpskit --panel start`，使用主密码和 TOTP 登录。通过 `sudo vpskit --panel audit` 核验服务与 Socket 权限。
+
+| CLI 用法 | 功能 |
+|---|---|
+| `--panel init` | SSH 注册主密码和双因素，对应 `--shield ssh enroll` |
+| `--panel reset-pw` / `--panel reset-2fa` | SSH 重置密码或双因素，对应 `--shield ssh reset-password` / `--shield ssh reset-2fa` |
+| `--panel unlock [IP]` | SSH 清除登录锁定，对应 `--shield ssh unlock [IP]` |
+| `--panel status` / `--panel start` / `--panel stop` / `--panel audit` | 查看、启动、停用或审计 Shield |
+| `--panel proxy-config [--origin https://ops-kit.<主域名>] [--proxy-uid 20010] [--proxy-gid GID]` | 写入手工代理配置。省略域名时依次读取 `edge.json` 和 `ports.env`。菜单入口为 `[s] → [p]` |
+| `--panel rollback --yes` | 停用并移除 Shield 服务和代理配置，可在 NPMplus 禁用该 Proxy Host |
 
 ### 3. 公网边缘防护：地区放行/封禁、手工白名单与封禁雷达 (`08-edge`)
 
