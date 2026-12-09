@@ -78,14 +78,15 @@ def main(argv):
         sub.add_parser("sync")
         sug_p = sub.add_parser("suggest")
         sug_p.add_argument("--hours", type=int, default=24)
-        sug_p.add_argument("--min-ips", type=int, default=5)
+        sug_p.add_argument("--min-ips", type=int, default=4, help="distinct sources per IPv4 /24 or IPv6 /64 (default: 4)")
         sug_p.add_argument("--json", action="store_true")
         auto_p = sub.add_parser("auto")
         auto_p.add_argument("--hours", type=int, default=24)
-        auto_p.add_argument("--min-ips", type=int, default=5)
+        auto_p.add_argument("--min-ips", type=int, default=4, help="distinct sources per IPv4 /24 or IPv6 /64 (default: 4)")
         auto_p.add_argument("--days", type=int, default=30)
-        auto_p.add_argument("--max-add", type=int, default=20)
+        auto_p.add_argument("--max-add", type=int, default=20, help="limit for each of subnets and single IPs (default: 20)")
         auto_p.add_argument("--dry-run", action="store_true")
+        auto_p.add_argument("--no-single-ip", action="store_true", help="only add subnet candidates")
         sub.add_parser("clear-auto")
     elif action == "geo":
         sub = parser.add_subparsers(dest="op", required=True)
@@ -229,6 +230,7 @@ def main(argv):
                     days=args.days,
                     max_add=args.max_add,
                     dry_run=args.dry_run,
+                    include_ips=not args.no_single_ip,
                 )
             elif args.op == "clear-auto":
                 edge.bl_clear_auto()

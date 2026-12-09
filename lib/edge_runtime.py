@@ -1,8 +1,10 @@
 """Apply validated policy to the single VPSKit table and the pinned NPMplus image."""
 
+from collections import Counter, defaultdict
 import contextlib
 from datetime import datetime, timezone
 import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from edge_policy import (
     BASE,
@@ -19,6 +22,7 @@ from edge_policy import (
     ISO,
     FAMILIES,
     DNS_NAME,
+    PROTECTED,
     PUBLIC_ROLES,
     active_blacklist,
     atomic,
@@ -28,6 +32,7 @@ from edge_policy import (
     countries,
     firewall,
     ip,
+    is_global_unicast,
     manual_block_drop_rules,
     memberships,
     parse_bans,
@@ -59,9 +64,12 @@ JAILS = {
     "npmplus-auth-scan": "scan",
     "sui-reality-scan": "proxy",
     "ufw-port-scan": "portscan",
+    "ufw-udp-scan": "portscan",
+    "ufw-trap-scan": "recidive",
     "npmplus-slow-scan": "recidive",
     "vpskit-recidive": "recidive",
     "sshd": "ssh",
+    "sshd-intrusion": "recidive",
 }
 BAN_KINDS = tuple(dict.fromkeys(JAILS.values()))
 BOOT = "observation"
@@ -93,6 +101,9 @@ EXTRA_FILTERS = (
     ("fail2ban/filter.d/ufw-port-scan.conf", "filter-ufw-port-scan.conf", "ufw-port-scan.conf"),
     ("fail2ban/filter.d/npmplus-slow-scan.conf", "filter-npmplus-slow-scan.conf", "npmplus-slow-scan.conf"),
     ("fail2ban/filter.d/vpskit-recidive.conf", "filter-vpskit-recidive.conf", "vpskit-recidive.conf"),
+    ("fail2ban/filter.d/ufw-trap-scan.conf", "filter-ufw-trap-scan.conf", "ufw-trap-scan.conf"),
+    ("fail2ban/filter.d/ufw-udp-scan.conf", "filter-ufw-udp-scan.conf", "ufw-udp-scan.conf"),
+    ("fail2ban/filter.d/sshd-intrusion.conf", "filter-sshd-intrusion.conf", "sshd-intrusion.conf"),
 )
 FILES = {f"filter.d/npmplus-{n}.conf": FB / f"filter-npmplus-{n}.conf" for n in ("guard", "auth-scan")}
 FILES.update(
@@ -102,6 +113,41 @@ FILES.update(
         "jail.d/99-vpskit-edge.local": FB / "jail-vpskit-edge.local",
     }
 )
+
+
+TRAP_PORTS = {21, 22, 23, 25, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017}
+MALICIOUS_TAGS = {"fw", "fw_trap", "tls", "npm444", "npm400", "ssh", "ssh_intrusion", "reality", "f2b"}
+UFW_SCAN_LOG = re.compile(
+    r"\[UFW(?:6?\s+DOCKER)?\s+BLOCK\]\s+.*\bSRC=(?P<ip>\S+)"
+    r"\s+.*\bPROTO=(?P<protocol>TCP|UDP)\b.*\bDPT=(?P<port>\d+)\b"
+)
+SSH_INTRUSION_LOG = re.compile(
+    r"Invalid user|not allowed|ROOT LOGIN REFUSED|Failed (?:password|keyboard-interactive)|authentication failure",
+    re.I,
+)
+SSH_PROBE_LOG = re.compile(r"Unable to negotiate|Did not receive identification|banner exchange|maximum authentication", re.I)
+SSH_PEER_LOG = re.compile(r"\b(?:from\s+|by\s+|with\s+|rhost=)([\da-f:.]+)(?=\s|$)", re.I)
+SUI_PEER_LOG = re.compile(r"\bfrom\s+(\[[\da-f:.]+\]|[\d.]+):\d+\b", re.I)
+NPM_ACCESS_LOG = re.compile(
+    r"^\[(?P<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d))\]\s+"
+    r"peer=(?P<ip>\S+)\s+site=(?P<site>\S+)\s+method=(?P<method>\S+)\s+"
+    r"reason=(?P<reason>\S+)\s+status=(?P<status>\d{3})$"
+)
+NPM_PROTOCOL_LOG = re.compile(
+    r"^(?P<time>\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)\s+\[\w+\]\s+\d+#\d+:\s+\*\d+\s+"
+    r"(?:handshake rejected while SSL handshaking|SSL_do_handshake\(\) failed \([^)]*WRONG_VERSION_NUMBER[^)]*\)"
+    r" while SSL handshaking|client sent (?:invalid (?:method|request)|plain HTTP request to HTTPS port)"
+    r" while reading client request (?:line|header)),\s+client:\s+(?P<ip>[\da-fA-F:.]+),"
+    r"\s+server:\s+(?:_|\S+:443)(?:,\s+.*)?$"
+)
+F2B_BAN_LOG = re.compile(
+    r"^(?P<time>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?)\s+"
+    r".*?\bNOTICE\s+\[[^\]]+\]\s+(?:Restore\s+)?Ban\s+(?P<ip>[\da-fA-F:.]+)\s*$"
+)
+
+
+def in_networks(addr, nets):
+    return any(addr in net for net in nets)
 
 
 def run(*args, data=None):
@@ -870,6 +916,8 @@ http {
             exempt = intersect(prev["exempt"], exempt)
             codes = prev["countries"]
         atomic(cachepath, cache)
+        if not invalid:
+            self._sync_blacklist_best_effort(c)
         old_geo = prev.get("geo", [])
         retained = intersect(old_geo, geo)
         actual, _ = read_static("source_exempt_web")
@@ -938,7 +986,6 @@ http {
             self._sync_fail2ban_whitelist(retained if prev else [])
             raise
         self._sync_fail2ban_whitelist(geo)
-        self._sync_blacklist_best_effort(c)
         keep = {version, recovery, BOOT}
         for child in self.ng.iterdir():
             if re.fullmatch("[0-9a-f]{24}", child.name) and child.name not in keep:
@@ -1090,13 +1137,27 @@ http {
             pass
         return nets
 
+    def _active_whitelist_nets(self, c):
+        with contextlib.suppress(ValueError, OSError):
+            geo, _, _ = memberships(
+                whitelist((self.ops / "source-whitelist.conf").read_text()),
+                read_json(self.state / "ddns.json", {}), time.time(),
+                c.get("bridge_gateway", "172.22.0.1"),
+                lookup=lambda _: ("temporary", []),
+            )
+            return geo
+        return []
+
     def _active_manual_blocks(self, c, *, strict=True):
         path = self.ops / "source-blacklist.conf"
         if not path.exists():
             return []
         try:
             records = blacklist(path.read_text())
-            return active_blacklist(records, time.time(), self._protected_for_blacklist(c))
+            return active_blacklist(
+                records, time.time(), self._protected_for_blacklist(c),
+                whitelist_nets=self._active_whitelist_nets(c),
+            )
         except (ValueError, OSError):
             if strict:
                 raise
@@ -1138,13 +1199,33 @@ http {
             sets = {obj["set"]["name"] for obj in objects if "set" in obj}
             if "manual_block_v4" not in sets or "manual_block_v6" not in sets:
                 return
-            blocks = active_blacklist(records, time.time(), self._protected_for_blacklist(c))
+            blocks = active_blacklist(
+                records, time.time(), self._protected_for_blacklist(c),
+                whitelist_nets=self._active_whitelist_nets(c),
+            )
             batch = static_batch("manual_block", blocks)
             nft(batch, check=True)
             nft(batch)
             atomic(marker, dict(active=blocks, time=int(time.time())))
         except (RuntimeError, OSError, ValueError, TypeError, KeyError):
             pass
+
+    def _active_auto_unbanned(self, now):
+        entries = read_json(self.state / "auto-unbanned.json", {})
+        require(isinstance(entries, dict), "invalid auto-unbanned state")
+        return {ip.ip_network(source): expiry for source, expiry in entries.items() if expiry > now}
+
+    def _update_auto_unbanned(self, *, sources=(), overlap=None):
+        path = self.state / "auto-unbanned.json"
+        if not sources and not path.exists():
+            return
+        now = time.time()
+        entries = self._active_auto_unbanned(now)
+        if overlap is not None:
+            entries = {net: expiry for net, expiry in entries.items() if not overlap.overlaps(net)}
+        entries.update(dict.fromkeys(sources, now + 86400))
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic(path, {str(net): expiry for net, expiry in entries.items()})
 
     def bl(self, op, source=None, days=None, expires=None, note="", sync=True):
         path = self.ops / "source-blacklist.conf"
@@ -1170,14 +1251,24 @@ http {
             return
         require(source, "source required")
         target = blacklist(source)[0]["source"]
+        target_net = ip.ip_network(target)
+        removed = {target}
+        if op == "del" and not any(r["source"] == target for r in records):
+            now = time.time()
+            removed = {
+                r["source"] for r in records
+                if target_net.num_addresses == 1
+                and (r["expiry"] is None or r["expiry"] > now)
+                and target_net.network_address in ip.ip_network(r["source"])
+            }
+            require(removed, f"{target}: not in blacklist")
         kept = []
         for line in raw.splitlines():
             body = line.partition("#")[0].strip()
-            if body and blacklist(body)[0]["source"] == target:
+            if body and blacklist(body)[0]["source"] in removed:
                 continue
             kept.append(line)
         if op == "add":
-            target_net = ip.ip_network(target)
             ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
             if ssh:
                 caller_ip = None
@@ -1210,328 +1301,286 @@ http {
             kept.append(entry)
             print("blacklist added:", entry)
         elif op == "del":
-            require(any(r["source"] == target for r in records), f"{target}: not in blacklist")
-            print("blacklist removed:", target)
+            if target in removed:
+                print("blacklist removed:", target)
+            else:
+                print(f"blacklist removed covering subnets for {target_net.network_address}: {', '.join(sorted(removed))}")
         else:
             raise ValueError("unknown blacklist operation")
         self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
+        if op == "del":
+            self._update_auto_unbanned(sources=tuple(map(ip.ip_network, removed | {target})))
+        else:
+            self._update_auto_unbanned(overlap=target_net)
         if sync and (self.state / "enabled").exists():
             require(not (self.state / "rollback.json").exists(), "edge rolling back")
             blocks = self.sync_blacklist()
             print(f"blacklist synced ({len(blocks)} active entries)")
 
-    def bl_suggest(self, *, hours=24, min_ips=5, as_json=False, quiet=False):
-        require(hours > 0 and min_ips > 0, "hours and min_ips must be positive")
+    def _collect_security_intel(self, *, hours=24):
+        require(hours > 0, "hours must be positive")
         c = read_json(self.ops / "edge.json", {})
-        protected = self._protected_for_blacklist(c) if c else [
-            ip.ip_network("127.0.0.0/8"),
-            ip.ip_network("100.64.0.0/10"),
-            ip.ip_network("172.16.0.0/12"),
-        ]
-        safe_ips = set()
-        # Exclude current SSH session IP
+        protected = self._protected_for_blacklist(c) if c else []
+        hard_safe = {*PROTECTED, *protected}
+        # memberships() includes source-exempt entries in its geo result.
+        hard_safe.update(map(ip.ip_network, self._active_whitelist_nets(c)))
+
+        def address(value):
+            try:
+                addr = ip.ip_address(value.strip("[]"))
+            except ValueError:
+                return None
+            if addr.version == 6 and addr.ipv4_mapped is not None:
+                return addr.ipv4_mapped
+            return addr
+
         ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
-        if ssh:
-            safe_ips.add(ssh[0].removeprefix("::ffff:"))
-        # Exclude manual whitelist entries
-        wl_path = self.ops / "source-whitelist.conf"
-        if wl_path.exists():
-            with contextlib.suppress(ValueError, OSError):
-                gateway = c.get("bridge_gateway", "172.22.0.1") if c else "172.22.0.1"
-                geo_nets, exempt_nets, _ = memberships(
-                    whitelist(wl_path.read_text()), read_json(self.state / "ddns.json", {}), time.time(), gateway
-                )
-                safe_ips.update(geo_nets)
-                safe_ips.update(exempt_nets)
-        existing_bl = []
-        bl_path = self.ops / "source-blacklist.conf"
-        if bl_path.exists():
-            with contextlib.suppress(ValueError, OSError):
-                now = time.time()
-                existing_bl = [
-                    r["source"]
-                    for r in blacklist(bl_path.read_text())
-                    if r["expiry"] is None or r["expiry"] > now
-                ]
+        if ssh and (caller := address(ssh[0])) is not None:
+            hard_safe.add(ip.ip_network(caller))
 
-        events = []
+        now = time.time()
+        hard_safe.update(self._active_auto_unbanned(now))
+        cutoff = now - hours * 3600
         since = f"{hours} hours ago"
-        # 1) Kernel [UFW BLOCK] (ignoring 80/443/123)
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "-k", "--no-pager", "--since", since, "-o", "cat")
-            for line in out.splitlines():
-                if "[UFW BLOCK]" not in line or re.search(r"\bDPT=(?:80|443|123)\b", line):
-                    continue
-                m = re.search(r"\bSRC=([0-9.]+)\b", line)
-                if m:
-                    events.append((m.group(1), "fw"))
-        # 2) SSH accepted -> safe_ips
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "-t", "sshd", "-t", "sshd-session")
-            for line in out.splitlines():
-                if "Accepted " in line:
-                    m = re.search(r"\bfrom\s+([0-9.]+)\b", line)
-                    if m:
-                        safe_ips.add(m.group(1))
-        # 2b) s-ui authenticated inbound clients -> safe_ips (never auto-blacklist active node ISP /24)
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "CONTAINER_NAME=s-ui")
-            for line in out.splitlines():
-                m = re.search(
-                    r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+\[?([0-9a-fA-F:.]+)\]?:\d+",
-                    line,
-                )
-                if m:
-                    safe_ips.add(m.group(1))
-        # 3) NPMplus access logs: 2xx/3xx -> safe_ips; 444 guard -> events
-        cutoff = time.time() - hours * 3600
-        for name in ("access", "fallback_access"):
-            lp = self.root / f"srv/logs/npmplus/{name}.log"
-            if not lp.is_file():
-                continue
-            with contextlib.suppress(OSError):
-                for line in lp.read_text(errors="replace").splitlines()[-20000:]:
-                    m = re.match(
-                        r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)\]\s+peer=(\S+)\s+site=\S+\s+method=\S+\s+reason=(\S+)\s+status=(\d{3})$",
-                        line,
-                    )
-                    if not m:
-                        continue
-                    with contextlib.suppress(ValueError):
-                        if datetime.fromisoformat(m.group(1)).timestamp() < cutoff:
-                            continue
-                    peer, reason, status = m.group(2), m.group(3), int(m.group(4))
-                    if 200 <= status < 400:
-                        safe_ips.add(peer)
-                    elif status == 444 and reason == "guard":
-                        events.append((peer, "npm444"))
-        # 4) NPMplus error.log: 443 TLS reject -> events
-        err_log = self.root / "srv/logs/npmplus/error.log"
-        if err_log.is_file():
-            with contextlib.suppress(OSError):
-                for line in err_log.read_text(errors="replace").splitlines()[-20000:]:
-                    if "handshake rejected while SSL handshaking" not in line and "WRONG_VERSION_NUMBER" not in line:
-                        continue
-                    m_ts = re.match(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)", line)
-                    if m_ts:
-                        with contextlib.suppress(ValueError):
-                            if datetime.strptime(m_ts.group(1), "%Y/%m/%d %H:%M:%S").timestamp() < cutoff:
-                                continue
-                    m_ip = re.search(r"client:\s*([0-9.]+),\s*server:\s*\S+:443\b", line)
-                    if m_ip:
-                        events.append((m_ip.group(1), "tls"))
-        # 5) Fail2ban bans -> events
-        f2b_log = self.root / "var/log/fail2ban.log"
-        if f2b_log.is_file():
-            with contextlib.suppress(OSError):
-                for line in f2b_log.read_text(errors="replace").splitlines()[-20000:]:
-                    m = re.search(r"NOTICE\s+\[[^\]]+\]\s+(?:Restore\s+)?Ban\s+([0-9.]+)\s*$", line)
-                    if m:
-                        events.append((m.group(1), "f2b"))
+        existing_bl = []
+        with contextlib.suppress(ValueError, OSError):
+            existing_bl = [
+                r["source"] for r in blacklist((self.ops / "source-blacklist.conf").read_text())
+                if r["expiry"] is None or r["expiry"] > now
+            ]
 
-        ranked = suggest_blacklist_subnets(
-            events,
-            safe_ips=safe_ips,
-            protected_nets=protected,
-            existing_blacklist=existing_bl,
-            min_ips=min_ips,
+        active_safe = set()
+        by_ip = defaultdict(Counter)
+
+        def record(value, tag):
+            addr = address(value)
+            if addr is not None:
+                by_ip[addr][tag] += 1
+
+        def mark_safe(value):
+            addr = address(value)
+            if addr is not None and not addr.is_loopback:
+                active_safe.add(addr)
+
+        def journal(*args):
+            with contextlib.suppress(RuntimeError, OSError):
+                return run("journalctl", *args, "--no-pager", "--since", since, "-o", "cat").splitlines()
+            return []
+
+        def log_lines(path):
+            current = self.root / path
+            for log in (current, *current.parent.glob(current.name + ".[0-9]*")):
+                with contextlib.suppress(OSError, EOFError):
+                    if log != current and log.stat().st_mtime < cutoff:
+                        continue
+                    if log.suffix == ".gz":
+                        with gzip.open(log, "rt", errors="replace") as stream:
+                            yield from stream
+                    else:
+                        with log.open(errors="replace") as stream:
+                            yield from stream
+
+        for line in journal("-k"):
+            match = UFW_SCAN_LOG.search(line)
+            if not match:
+                continue
+            port = int(match["port"])
+            if port in {80, 443, 123, 41641}:
+                continue
+            trap = match["protocol"] == "TCP" and port in TRAP_PORTS
+            record(match["ip"], "fw_trap" if trap else "fw")
+
+        for line in journal("-t", "sshd", "-t", "sshd-session"):
+            if line.lstrip().startswith("Accepted "):
+                match = re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I)
+                if match:
+                    mark_safe(match[1])
+                continue
+            intrusion = SSH_INTRUSION_LOG.search(line)
+            if not intrusion and not SSH_PROBE_LOG.search(line):
+                continue
+            match = SSH_PEER_LOG.search(line)
+            if match:
+                record(match[1], "ssh_intrusion" if intrusion else "ssh")
+
+        for line in journal("CONTAINER_NAME=s-ui"):
+            if "REALITY: processed invalid connection" in line:
+                match = SUI_PEER_LOG.search(line)
+                if match:
+                    record(match[1], "reality")
+            elif re.search(r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+", line):
+                match = SUI_PEER_LOG.search(line)
+                if match:
+                    mark_safe(match[1])
+
+        for name in ("access", "fallback_access"):
+            for line in log_lines(f"srv/logs/npmplus/{name}.log"):
+                match = NPM_ACCESS_LOG.fullmatch(line.rstrip())
+                if not match:
+                    continue
+                try:
+                    if datetime.fromisoformat(match["time"]).timestamp() < cutoff:
+                        continue
+                except ValueError:
+                    continue
+                peer, site, method, reason = (match[k] for k in ("ip", "site", "method", "reason"))
+                status = int(match["status"])
+                if 200 <= status < 400:
+                    mark_safe(peer)
+                elif status == 444 and reason == "guard":
+                    record(peer, "npm444")
+                elif status == 400 and site == "fallback" and method == "OTHER":
+                    record(peer, "npm400")
+                elif status in (401, 403) and reason == "auth":
+                    record(peer, "npm_auth")
+                elif status == 451:
+                    record(peer, "npm451")
+
+        npm_tz = None
+        with contextlib.suppress(OSError, ValueError, ZoneInfoNotFoundError):
+            tz = parse_ports_env((self.ops / "ports.env").read_text()).get("TZ")
+            if tz:
+                npm_tz = ZoneInfo(tz)
+        for line in log_lines("srv/logs/npmplus/error.log"):
+            match = NPM_PROTOCOL_LOG.fullmatch(line.rstrip())
+            if match:
+                with contextlib.suppress(ValueError):
+                    logged = datetime.strptime(match["time"], "%Y/%m/%d %H:%M:%S").replace(tzinfo=npm_tz)
+                    if logged.timestamp() >= cutoff:
+                        record(match["ip"], "tls")
+
+        for line in log_lines("var/log/fail2ban.log"):
+            match = F2B_BAN_LOG.search(line)
+            if match:
+                with contextlib.suppress(ValueError):
+                    if datetime.fromisoformat(match["time"]).timestamp() >= cutoff:
+                        record(match["ip"], "f2b")
+
+        return dict(
+            hard_safe_nets=hard_safe,
+            active_safe_ips=active_safe,
+            existing_bl=existing_bl,
+            existing_bl_nets=[ip.ip_network(net) for net in existing_bl],
+            events=by_ip,
         )
+
+    def _subnet_suggestions(self, intel, min_ips):
+        events = (
+            (str(addr), "fw" if tag == "fw_trap" else tag)
+            for addr, counts in intel["events"].items()
+            for tag, hits in counts.items()
+            if tag in MALICIOUS_TAGS
+            for _ in range(hits)
+        )
+        return suggest_blacklist_subnets(
+            events,
+            safe_ips=intel["hard_safe_nets"] | intel["active_safe_ips"],
+            existing_blacklist=intel["existing_bl"],
+            min_ips=min_ips,
+            min_burst_ips=3 if min_ips <= 4 else None,
+            min_burst_hits=10,
+        )
+
+    def bl_suggest(self, *, hours=24, min_ips=4, as_json=False, quiet=False):
+        require(min_ips > 0, "min_ips must be positive")
+        ranked = self._subnet_suggestions(self._collect_security_intel(hours=hours), min_ips)
         if quiet:
             return ranked
         if as_json:
             print(json.dumps(ranked, ensure_ascii=False))
             return ranked
         if not ranked:
-            print(f"近 {hours}h 未发现满足条件（同 /24 恶意 IP >= {min_ips} 且无正常访问）的高危扫描网段。")
+            print(f"近 {hours}h 未发现满足条件且无正常访问的高危 /24 或 /64 网段。")
             return ranked
-        print(f"=== 高危扫描 /24 网段建议（近 {hours}h | 同段恶意 IP >= {min_ips} | 已自动排除全部有正常访问/白名单/保护段）===")
+        threshold = f"同段恶意 IP ≥ {min_ips}"
+        if min_ips <= 4:
+            threshold += " 或 3 个 IP 累计 ≥ 10 次"
+        print(f"=== 高危扫描 /24 与 /64 网段建议（近 {hours}h | {threshold}）===")
         for idx, row in enumerate(ranked, 1):
             src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
             print(f"  [{idx}] {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | 命中 {row['hits']:4d} 次 | 来源: {src_desc}")
-        print("提示：确认无误后可执行 sudo vpskit --bl add <CIDR> --note 高危扫段 永久拉黑，或在边缘菜单 [k] -> [4] 批量勾选。")
+        print("提示：可在访问控制的黑名单菜单中挑选网段，也可执行 sudo vpskit --bl add <CIDR>。")
         return ranked
 
+    def bl_suggest_ips(self, *, hours=24):
+        intel = self._collect_security_intel(hours=hours)
+        excluded = [*intel["hard_safe_nets"], *intel["existing_bl_nets"]]
+        rows = []
+        for addr, counts in intel["events"].items():
+            if not is_global_unicast(addr) or in_networks(addr, excluded):
+                continue
+            active = addr in intel["active_safe_ips"]
+            tags = MALICIOUS_TAGS if active else MALICIOUS_TAGS - {"f2b"}
+            malicious = sum(counts[tag] for tag in tags)
+            categories = sum(counts[tag] > 0 for tag in tags)
+            reason = None
+            if counts["fw_trap"] >= (2 if active else 1):
+                reason = "fw_trap"
+            elif counts["ssh_intrusion"] >= (2 if active else 1):
+                reason = "ssh_intrusion"
+            elif not active and counts["f2b"]:
+                reason = "f2b"
+            elif not active and counts["npm400"] >= 2:
+                reason = "npm400"
+            elif not active and counts["npm_auth"] >= 10:
+                reason = "npm_auth"
+            elif categories >= 2 and malicious >= (6 if active else 2):
+                reason = "multiple"
+            elif malicious >= (12 if active else 4):
+                reason = "repeated"
+            if reason:
+                rows.append(dict(ip=str(addr), hits=counts.total() - counts["npm451"], reason=reason))
+        return sorted(rows, key=lambda row: (-row["hits"], row["ip"]))
+
     def anomalies(self, *, hours=24, top=20, as_json=False):
-        require(hours > 0 and top > 0, "hours and top must be positive")
-        c = read_json(self.ops / "edge.json", {})
-        protected = self._protected_for_blacklist(c) if c else [
-            ip.ip_network("127.0.0.0/8"),
-            ip.ip_network("100.64.0.0/10"),
-            ip.ip_network("172.16.0.0/12"),
-        ]
-        safe_ips = set()
-        ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
-        if ssh:
-            safe_ips.add(ssh[0].removeprefix("::ffff:"))
-        wl_path = self.ops / "source-whitelist.conf"
-        if wl_path.exists():
-            with contextlib.suppress(ValueError, OSError):
-                gateway = c.get("bridge_gateway", "172.22.0.1") if c else "172.22.0.1"
-                geo_nets, exempt_nets, _ = memberships(
-                    whitelist(wl_path.read_text()), read_json(self.state / "ddns.json", {}), time.time(), gateway
-                )
-                safe_ips.update(geo_nets)
-                safe_ips.update(exempt_nets)
-        existing_bl = []
-        bl_path = self.ops / "source-blacklist.conf"
-        if bl_path.exists():
-            with contextlib.suppress(ValueError, OSError):
-                now = time.time()
-                existing_bl = [
-                    r["source"]
-                    for r in blacklist(bl_path.read_text())
-                    if r["expiry"] is None or r["expiry"] > now
-                ]
-        existing_bl_nets = []
-        for item in existing_bl:
-            with contextlib.suppress(ValueError):
-                existing_bl_nets.append(ip.ip_network(item, strict=False))
+        require(top > 0, "top must be positive")
+        intel = self._collect_security_intel(hours=hours)
+        by_ip = intel["events"]
+        by_cat = Counter()
+        ips_by_cat = defaultdict(set)
+        for addr, counts in by_ip.items():
+            by_cat.update(counts)
+            for tag in counts:
+                ips_by_cat[tag].add(addr)
 
         banned_kinds = {}
         with contextlib.suppress(RuntimeError, OSError, ValueError):
             for r in self.bans():
                 banned_kinds.setdefault(r["ip"], set()).add(r["kind"])
 
-        since = f"{hours} hours ago"
-        cutoff = time.time() - hours * 3600
-        # Per-IP breakdown and per-category stats
-        by_cat = {}
-        by_ip = {}
-        subnet_events = []
-
-        def record(addr_str, cat, *, for_subnet=False):
-            try:
-                norm = str(ip.ip_address(addr_str))
-            except ValueError:
-                return
-            c_ent = by_cat.setdefault(cat, {"hits": 0, "ips": set()})
-            c_ent["hits"] += 1
-            c_ent["ips"].add(norm)
-            p_ent = by_ip.setdefault(norm, {})
-            p_ent[cat] = p_ent.get(cat, 0) + 1
-            if for_subnet:
-                subnet_events.append((norm, cat))
-
-        # 1) NPMplus access logs (444 / 401-403 / 451 + 2xx/3xx safe_ips)
-        for name in ("access", "fallback_access"):
-            lp = self.root / f"srv/logs/npmplus/{name}.log"
-            if not lp.is_file():
-                continue
-            with contextlib.suppress(OSError):
-                for line in lp.read_text(errors="replace").splitlines()[-50000:]:
-                    m = re.match(
-                        r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)\]\s+peer=(\S+)\s+site=\S+\s+method=\S+\s+reason=(\S+)\s+status=(\d{3})$",
-                        line,
-                    )
-                    if not m:
-                        continue
-                    with contextlib.suppress(ValueError):
-                        if datetime.fromisoformat(m.group(1)).timestamp() < cutoff:
-                            continue
-                    peer, reason, status = m.group(2), m.group(3), int(m.group(4))
-                    if 200 <= status < 400:
-                        safe_ips.add(peer)
-                    elif status == 444 and reason == "guard":
-                        record(peer, "npm444", for_subnet=True)
-                    elif status in (401, 403) and reason == "auth":
-                        record(peer, "npm_auth")
-                    elif status == 451:
-                        record(peer, "npm451")
-
-        # 2) NPMplus error.log 443 TLS reject
-        err_log = self.root / "srv/logs/npmplus/error.log"
-        if err_log.is_file():
-            with contextlib.suppress(OSError):
-                for line in err_log.read_text(errors="replace").splitlines()[-50000:]:
-                    if "handshake rejected while SSL handshaking" not in line and "WRONG_VERSION_NUMBER" not in line:
-                        continue
-                    m_ts = re.match(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)", line)
-                    if m_ts:
-                        with contextlib.suppress(ValueError):
-                            if datetime.strptime(m_ts.group(1), "%Y/%m/%d %H:%M:%S").timestamp() < cutoff:
-                                continue
-                    m_ip = re.search(r"client:\s*([0-9a-fA-F:.]+),\s*server:\s*\S+:443\b", line)
-                    if m_ip:
-                        record(m_ip.group(1), "tls", for_subnet=True)
-
-        # 3) Kernel [UFW BLOCK] (ignoring 80/443/123)
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "-k", "--no-pager", "--since", since, "-o", "cat")
-            for line in out.splitlines():
-                if "[UFW BLOCK]" not in line or re.search(r"\bDPT=(?:80|443|123)\b", line):
-                    continue
-                m = re.search(r"\bSRC=([0-9a-fA-F:.]+)\b", line)
-                if m:
-                    record(m.group(1), "fw", for_subnet=True)
-
-        # 4) SSH failed/probing & accepted safe_ips
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "-t", "sshd", "-t", "sshd-session")
-            for line in out.splitlines():
-                if "Accepted " in line:
-                    m = re.search(r"\bfrom\s+([0-9a-fA-F:.]+)\b", line)
-                    if m:
-                        safe_ips.add(m.group(1))
-                elif re.search(r"Failed |Invalid user|not allowed|Unable to negotiate|Did not receive identification|banner exchange|maximum authentication", line, re.I):
-                    m = re.search(r"\bfrom\s+([0-9a-fA-F:.]+)\b", line)
-                    if m:
-                        record(m.group(1), "ssh", for_subnet=True)
-
-        # 5) s-ui: authenticated inbound clients -> safe_ips; Reality invalid connection scans -> events
-        with contextlib.suppress(RuntimeError, OSError):
-            out = run("journalctl", "--no-pager", "--since", since, "-o", "cat", "CONTAINER_NAME=s-ui")
-            for line in out.splitlines():
-                m_ok = re.search(
-                    r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+\[?([0-9a-fA-F:.]+)\]?:\d+",
-                    line,
-                )
-                if m_ok:
-                    safe_ips.add(m_ok.group(1))
-                    continue
-                if "REALITY: processed invalid connection" not in line:
-                    continue
-                m = re.search(r"from\s+\[?([0-9a-fA-F:.]+)\]?:\d+", line)
-                if m:
-                    record(m.group(1), "reality", for_subnet=True)
-
         cat_labels = {
             "fw": "UFW 随机端口扫段",
+            "fw_trap": "UFW 高危诱饵端口",
             "tls": "NPM 443 TLS 拒绝",
             "npm444": "NPM 444 护栏断连",
+            "npm400": "NPM 400 畸形协议",
             "npm_auth": "NPM 401/403 鉴权失败",
             "npm451": "NPM 451 地区限制",
-            "ssh": "SSH 探测与失败登录",
+            "ssh": "SSH 协议探测",
+            "ssh_intrusion": "SSH 入侵尝试",
             "reality": "s-ui Reality 扫描",
+            "f2b": "Fail2ban 封禁",
         }
         ranked_ips = sorted(
             by_ip.items(),
-            key=lambda kv: (-sum(kv[1].values()), kv[0]),
+            key=lambda kv: (-kv[1].total(), str(kv[0])),
         )[:top]
         ip_rows = []
         for addr, cats in ranked_ips:
-            total = sum(cats.values())
-            addr_obj = ip.ip_address(addr)
-            is_bl = any(addr_obj.version == n.version and addr_obj in n for n in existing_bl_nets)
             ip_rows.append(
                 {
-                    "ip": addr,
-                    "hits": total,
+                    "ip": str(addr),
+                    "hits": cats.total(),
                     "categories": dict(sorted(cats.items(), key=lambda x: (-x[1], x[0]))),
-                    "banned": sorted(banned_kinds.get(addr, set())),
-                    "blacklisted": is_bl,
-                    "protected": addr in safe_ips,
+                    "banned": sorted(banned_kinds.get(str(addr), set())),
+                    "blacklisted": in_networks(addr, intel["existing_bl_nets"]),
+                    "protected": addr in intel["active_safe_ips"] or in_networks(addr, intel["hard_safe_nets"]),
                 }
             )
-        subnets = suggest_blacklist_subnets(
-            subnet_events,
-            safe_ips=safe_ips,
-            protected_nets=protected,
-            existing_blacklist=existing_bl,
-            min_ips=5,
-        )
+        subnets = self._subnet_suggestions(intel, min_ips=4)
         result = {
             "hours": hours,
-            "categories": {k: v["hits"] for k, v in by_cat.items()},
+            "categories": dict(by_cat),
             "ip_rows": ip_rows,
             "top_ips": [x["ip"] for x in ip_rows],
             "subnets": subnets,
@@ -1546,10 +1595,9 @@ http {
             return result
 
         print("  [分类汇总]")
-        for key in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
+        for key, label in cat_labels.items():
             if key in by_cat:
-                info = by_cat[key]
-                print(f"    - {cat_labels[key]:<20}: {info['hits']:6d} 次 | {len(info['ips']):4d} 个独立 IP")
+                print(f"    - {label:<20}: {by_cat[key]:6d} 次 | {len(ips_by_cat[key]):4d} 个独立 IP")
 
         print(f"\n  [高频异常来源 IP TOP {len(ip_rows)}]")
         for idx, row in enumerate(ip_rows, 1):
@@ -1565,22 +1613,25 @@ http {
             print(f"    {idx:2d}. {row['ip']:<18} | {row['hits']:5d} 次 | {state:<22} | {detail}")
 
         if subnets:
-            print(f"\n  [高危 /24 网段候选（已排除含正常访问与白名单段，共 {len(subnets)} 段）]")
+            print(f"\n  [高危 /24 与 /64 网段候选（已排除含正常访问与白名单段，共 {len(subnets)} 段）]")
             for s_idx, row in enumerate(subnets[:10], 1):
                 src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
                 tag = f"S{s_idx}."
                 print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
         return result
 
-    def bl_auto(self, *, hours=24, min_ips=5, days=30, max_add=20, dry_run=False):
+    def bl_auto(self, *, hours=24, min_ips=4, days=30, max_add=20, dry_run=False, include_ips=True):
         require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")
-        ranked = self.bl_suggest(hours=hours, min_ips=min_ips, quiet=True)[:max_add]
+        require(dry_run or not (self.state / "rollback.json").exists(), "edge rolling back")
+        ranked = self.bl_suggest(hours=hours, min_ips=min_ips, quiet=True)
+        ranked_ips = self.bl_suggest_ips(hours=hours) if include_ips else []
         path = self.ops / "source-blacklist.conf"
         raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
         now = time.time()
         kept = []
         pruned = 0
         existing_sources = set()
+        active_nets = []
         for line in raw.splitlines():
             body, _, comment = line.partition("#")
             body_s = body.strip()
@@ -1596,6 +1647,8 @@ http {
                 pruned += 1
                 continue
             existing_sources.add(rec["source"])
+            if rec["expiry"] is None or rec["expiry"] > now:
+                active_nets.append(ip.ip_network(rec["source"]))
             kept.append(line)
 
         exp_part = ""
@@ -1611,11 +1664,27 @@ http {
             entry = f"{cidr}{exp_part} # auto-{hours}h({row['distinct_ips']}ips,{row['hits']}hits)"
             blacklist(entry)
             kept.append(entry)
-            existing_sources.add(cidr)
+            active_nets.append(ip.ip_network(cidr))
             added.append(entry)
+            if len(added) == max_add:
+                break
 
+        subnet_count = len(added)
+        for row in ranked_ips:
+            addr = ip.ip_address(row["ip"])
+            if str(ip.ip_network(addr)) in existing_sources or in_networks(addr, active_nets):
+                continue
+            entry = f"{addr}{exp_part} # auto-ip-{hours}h({row['hits']}hits,{row['reason']})"
+            blacklist(entry)
+            kept.append(entry)
+            active_nets.append(ip.ip_network(addr))
+            added.append(entry)
+            if len(added) - subnet_count == max_add:
+                break
+
+        summary = f"{subnet_count} 个高危网段、{len(added) - subnet_count} 个单 IP"
         if dry_run:
-            print(f"[dry-run] 拟自动新增 {len(added)} 个高危 /24，清理过期自动条目 {pruned} 条。")
+            print(f"[dry-run] 拟自动新增 {summary}，清理过期自动条目 {pruned} 条。")
             for item in added:
                 print("  +", item)
             return added
@@ -1629,14 +1698,14 @@ http {
             if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
                 blocks = self.sync_blacklist()
                 print(
-                    f"自动黑名单同步完成：新增 {len(added)} 个 /24，清理过期自动项 {pruned} 条，当前内核生效 {len(blocks)} 条。"
+                    f"自动黑名单同步完成：新增 {summary}，清理过期自动项 {pruned} 条，当前内核生效 {len(blocks)} 条。"
                 )
             else:
-                print(f"自动黑名单已更新文件：新增 {len(added)} 个 /24，清理过期自动项 {pruned} 条。")
+                print(f"自动黑名单已更新文件：新增 {summary}，清理过期自动项 {pruned} 条。")
             for item in added:
                 print("  +", item)
         else:
-            print(f"近 {hours}h 无需新增自动拉黑网段（无新增高危 /24，无过期自动条目）。")
+            print(f"近 {hours}h 无新增自动拉黑候选或过期自动条目。")
         return added
 
     def bl_clear_auto(self):
@@ -1723,6 +1792,35 @@ http {
                     result.append(dict(kind=kind, ip=str(ip.ip_address(words[0])), expiry=expiry))
         return result
 
+    def _unban_blacklist(self, addr):
+        path = self.ops / "source-blacklist.conf"
+        if not path.exists():
+            return
+        addr_obj = ip.ip_address(addr)
+        kept, removed, manual = [], set(), set()
+        now = time.time()
+        raw = path.read_text()
+        blacklist(raw)
+        for line in raw.splitlines():
+            body, _, comment = line.partition("#")
+            if body.strip():
+                record = blacklist(body)[0]
+                net = ip.ip_network(record["source"])
+                if addr_obj in net:
+                    if net.num_addresses == 1 or comment.strip().startswith("auto-"):
+                        removed.add(str(net))
+                        continue
+                    if record["expiry"] is None or record["expiry"] > now:
+                        manual.add(str(net))
+            kept.append(line)
+        if removed:
+            self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
+            if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
+                self.sync_blacklist()
+            print(f"已移除 {addr} 的黑名单条目：{', '.join(sorted(removed))}")
+        for cidr in sorted(manual):
+            print(f"WARN {addr} 仍匹配手工黑名单 {cidr}；可运行 vpskit --bl del {cidr} 或 vpskit --wl add {addr}")
+
     def unban(self, target):
         if target == "self":
             ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
@@ -1738,6 +1836,16 @@ http {
                 run("fail2ban-client", "unban", addr)
         except RuntimeError as e:
             print(f"WARN fail2ban-client unban skipped ({e}); clearing kernel sets directly")
+        if addr is not None:
+            if self.ops.exists() or self.state.exists():
+                try:
+                    self._update_auto_unbanned(sources=(ip.ip_network(addr),))
+                except (OSError, ValueError, TypeError) as error:
+                    print(f"WARN {addr} 24 小时自动拉黑冷却期记录失败（{error}）")
+            try:
+                self._unban_blacklist(addr)
+            except (RuntimeError, OSError, ValueError) as error:
+                print(f"WARN {addr} 黑名单解封未完成（{error}）")
         with lock(self.state / "tickets.lock"):
             records = read_json(self.state / "handoff.json", [])
             atomic(self.state / "handoff.json", [r for r in records if addr and r["ip"] != addr])
@@ -1869,6 +1977,27 @@ http {
             else:
                 (backup / str(i)).unlink(missing_ok=True)
         atomic(self.state / "migration.json", {"phase": "installing", "rescue_backup": True})
+        self.backup_extra_filters(read_json(self.state / "migration.json"))
+
+    def backup_extra_filters(self, migration):
+        backed = set(migration.get("extra_filter_backups", []))
+        if migration.get("tls_scan_backup"):
+            backed.add("npmplus-tls-scan.conf")
+        for rel_dst, _, bk_name in EXTRA_FILTERS:
+            if bk_name in backed:
+                continue
+            dst = self.etc / rel_dst
+            backup = self.state / "legacy-overlay" / bk_name
+            if dst.exists():
+                backup.parent.mkdir(mode=0o700, exist_ok=True)
+                atomic(backup, dst.read_bytes())
+            else:
+                backup.unlink(missing_ok=True)
+            backed.add(bk_name)
+        if backed != set(migration.get("extra_filter_backups", [])):
+            migration["extra_filter_backups"] = sorted(backed)
+            migration["tls_scan_backup"] = True
+            atomic(self.state / "migration.json", migration)
 
     def backup_rescue_default(self, migration):
         path = self.etc / RESCUE_DEFAULTS
@@ -1889,7 +2018,16 @@ http {
                 read_json(self.state / "ddns.json", {}), time.time(), self.conf()["bridge_gateway"],
             )
             atomic(self.state / "ddns.json", cache)
-        return ("[DEFAULT]\nvpskit_whitelist_ips = " + " ".join(geo) + "\n").encode()
+        protected = set(geo)
+        if self.root == Path("/"):
+            c = self.conf()
+            protected.update(map(str, self._protected_for_blacklist(c)))
+            protected.add(str(ip.ip_network(c["bridge_gateway"])))
+            ssh = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT") or "").split()
+            if ssh:
+                with contextlib.suppress(ValueError):
+                    protected.add(str(ip.ip_network(ssh[0].removeprefix("::ffff:"))))
+        return ("[DEFAULT]\nvpskit_whitelist_ips = " + " ".join(sorted(protected)) + "\n").encode()
 
     def _sync_fail2ban_whitelist(self, geo):
         if read_json(self.state / "migration.json", {}).get("phase") != "active":
@@ -1987,26 +2125,7 @@ http {
         if migration.get("phase") == "active" and not migration.get("rescue_backup"):
             self.backup_rescue_default(migration)
         if migration.get("phase") == "active":
-            backed = set(migration.get("extra_filter_backups", []))
-            if migration.get("tls_scan_backup"):
-                backed.add("npmplus-tls-scan.conf")
-            updated_bk = False
-            for rel_dst, _, bk_name in EXTRA_FILTERS:
-                if bk_name in backed:
-                    continue
-                dst_f = self.etc / rel_dst
-                extra_f = self.state / "legacy-overlay" / bk_name
-                if dst_f.exists():
-                    extra_f.parent.mkdir(mode=0o700, exist_ok=True)
-                    atomic(extra_f, dst_f.read_bytes())
-                else:
-                    extra_f.unlink(missing_ok=True)
-                backed.add(bk_name)
-                updated_bk = True
-            if updated_bk:
-                migration["extra_filter_backups"] = sorted(backed)
-                migration["tls_scan_backup"] = True
-                atomic(phase, migration)
+            self.backup_extra_filters(migration)
         # Terse output omits elements, including potentially large DROP lists.
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
         sets = {obj["set"]["name"] for obj in objects if "set" in obj}
@@ -2027,6 +2146,14 @@ http {
         bl_path = self.ops / "source-blacklist.conf"
         if not bl_path.exists():
             self._write_ops("source-blacklist.conf", (TPL / "source-blacklist.conf").read_text())
+        atomic(self.nftdir / "edge.nft", rules)
+        shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
+        self.publish_sites(c, with_site_defaults(c))
+        if migration.get("phase") == "active":
+            self._sync_fail2ban_overlay(upgrade=True)
+            print("已升级 Fail2ban，含 sshd-intrusion、ufw-trap-scan、ufw-udp-scan 和 443 畸形协议探测。")
+        else:
+            print("已更新封禁集合。执行 --edge-migrate --commit 后，Fail2ban 将接入新规则。")
         self._sync_blacklist_best_effort(c)
         unit_dst = self.etc / "systemd/system"
         if unit_dst.is_dir():
@@ -2036,14 +2163,8 @@ http {
                 with contextlib.suppress(RuntimeError, OSError):
                     run("systemctl", "daemon-reload")
                     run("systemctl", "enable", "--now", "vpskit-blacklist-auto.timer")
-        atomic(self.nftdir / "edge.nft", rules)
-        shutil.copytree(TPL / "npmplus", self.base / "npmplus-build", dirs_exist_ok=True)
-        self.publish_sites(c, with_site_defaults(c))
-        if migration.get("phase") == "active":
-            self._sync_fail2ban_overlay(upgrade=True)
-            print("已启用：sui-reality-scan、npmplus-tls-scan、ufw-port-scan、npmplus-slow-scan、vpskit-recidive 与手工黑名单集合。")
-        else:
-            print("已更新封禁集合（含 portscan / recidive / manual_block）。完成原有 --edge-migrate --commit 流程后，Fail2ban 将接入全部规则。")
+                    run("systemctl", "restart", "vpskit-blacklist-auto.timer")
+            print("已更新自动黑名单定时配置，每 10 分钟处理恶意单 IP 和高危网段。")
         if self.root == Path("/"):
             with contextlib.suppress(RuntimeError, OSError):
                 launch_sh = run("docker", "exec", "npmplus", "cat", "/usr/local/bin/launch.sh")
@@ -2054,7 +2175,9 @@ http {
         migration = read_json(self.state / "migration.json", {})
         if not migration.get("rescue_backup"):
             self.backup_rescue_default(migration)
+        self.backup_extra_filters(migration)
         self._sync_fail2ban_overlay()
+        self._sync_blacklist_best_effort(self.conf())
         self.replay_legacy()
         self.verify_handoff(read_json(self.state / "handoff.json", []))
         # Old actions can already have withdrawn their own rules on restart.
@@ -2195,6 +2318,7 @@ http {
         for name in (
             "handoff.json",
             "tickets.json",
+            "auto-unbanned.json",
             "migration.json",
             "policy.json",
             "publish.json",
@@ -2251,7 +2375,8 @@ http {
         require((self.ng.stat().st_mode & 0o777) == 0o755, "nginx runtime dir mode != 0755")
         for d in (self.state, self.nftdir):
             require((d.stat().st_mode & 0o777) == 0o700, f"{d.name} dir mode != 0700")
-        for name in ("source-whitelist.conf", "geo-deny-countries.conf", "edge.json", "Country.mmdb"):
+        private_files = ("source-whitelist.conf", "source-blacklist.conf", "geo-deny-countries.conf", "edge.json", "Country.mmdb")
+        for name in private_files:
             p = self.ops / name
             if not p.exists():
                 continue
@@ -2266,10 +2391,7 @@ http {
         forbidden = tuple(
             str((self.ops / rel).resolve())
             for rel in (
-                "source-whitelist.conf",
-                "geo-deny-countries.conf",
-                "edge.json",
-                "Country.mmdb",
+                *private_files,
                 "nginx-snippets",
                 "edge-runtime/state",
                 "edge-runtime/nft",
@@ -2390,8 +2512,32 @@ http {
                 for line in run("tail", "-n", "1000", str(p)).splitlines():
                     if any(f" peer={g} " in line for g in gateways):
                         raise ValueError("检测到桥网关洗白；停止该公网族监听，勿豁免网关或信任 XFF")
+        geo = list(map(ip.ip_network, self._active_whitelist_nets(c)))
         for jail in JAILS:
-            print(jail, "effective ignoreip:", run("fail2ban-client", "get", jail, "ignoreip").strip())
+            output = run("fail2ban-client", "get", jail, "ignoreip").strip()
+            effective = []
+            for token in output.split():
+                with contextlib.suppress(ValueError):
+                    effective.append(ip.ip_network(token, strict=False))
+            require(
+                all(any(net.version == allowed.version and net.subnet_of(allowed) for allowed in effective) for net in geo),
+                f"{jail}: active whitelist missing from ignoreip",
+            )
+            print(jail, "effective ignoreip:", output)
+        blocks = self._active_manual_blocks(c)
+        _, counts = read_static("manual_block", blocks)
+        print("manual_block: active kernel elements", counts)
+        unit_dir = self.etc / "systemd/system"
+        timer_name = "vpskit-blacklist-auto.timer"
+        for name in (timer_name, "vpskit-blacklist-auto.service"):
+            unit = unit_dir / name
+            require(unit.is_file() and not unit.is_symlink(), f"{name}: managed unit missing")
+            attributes = unit.stat()
+            require(attributes.st_uid == 0 and attributes.st_mode & 0o777 == 0o644, f"{name}: unsafe ownership or mode")
+            require(unit.read_bytes() == (TPL / "systemd" / name).read_bytes(), f"{name}: unit content drift")
+        print(run(
+            "systemctl", "show", timer_name, "--property=ActiveState,TimersCalendar,NextElapseUSecRealtime"
+        ).strip())
 
     def _probe_ip_geo(self, addr):
         cur = self.ng / "current"
@@ -2607,12 +2753,14 @@ http {{
                     and ip.ip_network(r["source"]).version == ver_fam
                     and addr_obj in ip.ip_network(r["source"])
                 ]
-                if bl_hit:
+                if bl_hit and in_networks(addr_obj, map(ip.ip_network, self._active_whitelist_nets(c))):
+                    print(f"  2a. 手工来源黑名单         : [已由白名单优先豁免] 匹配 {', '.join(bl_hit)}")
+                elif bl_hit:
                     print(
                         f"  2a. 手工来源黑名单         : [拦截!] 命中手工黑名单 ({', '.join(bl_hit)})，内核 prerouting 全端口静默丢弃\n"
                         f"                               -> 移除: vpskit --bl del {bl_hit[0]}"
                     )
-            except ValueError as e:
+            except (ValueError, OSError) as e:
                 print(f"  2a. 手工来源黑名单         : [异常] 名单解析失败 ({e})")
 
         # 2. Spamhaus DROP kernel set
@@ -2638,14 +2786,15 @@ http {{
             records = whitelist(wl_raw)
             now = time.time()
             geo_nets, exempt_nets, _ = memberships(
-                records, read_json(self.state / "ddns.json", {}), now, gateway
+                records, read_json(self.state / "ddns.json", {}), now, gateway,
+                lookup=lambda _: ("temporary", []),
             )
             in_exempt = any(addr_obj in ip.ip_network(n) for n in exempt_nets if ip.ip_network(n).version == ver_fam)
             in_geo = any(addr_obj in ip.ip_network(n) for n in geo_nets if ip.ip_network(n).version == ver_fam)
             expired_hit = any(
                 r["expiry"] is not None
                 and r["expiry"] <= now
-                and not r["ddns"]
+                and "/" in r["source"]
                 and ip.ip_network(r["source"]).version == ver_fam
                 and addr_obj in ip.ip_network(r["source"])
                 for r in records
@@ -2718,6 +2867,8 @@ def owned_rules(status, records):
 
 
 def explain_log_event(site, reason, status):
+    if site == "fallback" and status == 400:
+        return "400 公网非 HTTP/畸形协议嗅探（计入 f2b_guard）"
     if status == 451:
         return "HTTP 451 地区策略拒绝（来源国家受限或属内网/未知地区，且未在白名单；非 Fail2ban 封禁）"
     if status == 444:

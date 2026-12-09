@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -173,6 +174,69 @@ _setup_warp_maintenance_timer
         stacks = (ROOT / 'modules/07-srv-stacks.sh').read_text()
         self.assertIn('tailscale up --accept-dns=false', stacks)
         self.assertNotRegex(stacks, r'\btailscale up\b(?! --accept-dns=false\b)')
+
+    def test_dashboard_sums_active_fail2ban_jails(self):
+        output = shell(r'''
+source modules/99-status.sh
+log_step() { :; }
+detect_os() { OS_ID=debian OS_VERSION_ID=13 OS_CODENAME=trixie CPU_ARCH=x86_64; }
+detect_virt() { VIRT_TYPE=kvm; }
+detect_ssh_state() { CURRENT_SSH_PORT=22222; }
+detect_network() { :; }
+_ssh_isolation_status() { :; }
+edge_status_summary_line() { :; }
+systemctl() { [[ "$*" == 'is-active --quiet fail2ban' ]]; }
+ufw() { return 1; }
+fail2ban-client() {
+    local count=0
+    case "$2" in
+        npmplus-scan) return 1 ;;
+        sshd-intrusion|ufw-trap-scan|ufw-udp-scan|npmplus-slow-scan|vpskit-recidive)
+            if [[ "$WITH_BANS" == yes ]]; then count=2; fi ;;
+    esac
+    printf '   |- Currently banned:\t%s\n' "$count"
+}
+WITH_BANS=yes run_module_status
+WITH_BANS=no run_module_status
+''')
+        with_bans, without_bans = [line for line in output.splitlines() if 'Fail2ban 防护' in line]
+        self.assertIn('总封禁=10 (11个Jail在线)', with_bans)
+        for jail in ('sshd-intrusion', 'ufw-trap-scan', 'ufw-udp-scan', 'npmplus-slow-scan', 'vpskit-recidive'):
+            self.assertIn(f'{jail}=2', with_bans)
+        self.assertNotIn('sshd=', with_bans)
+        self.assertNotIn('npmplus-scan=', with_bans)
+        self.assertTrue(without_bans.endswith('总封禁=0 (11个Jail在线)'))
+
+    def test_security_audit_reports_auto_blacklist_timer_for_managed_edge(self):
+        for managed, timer_active, expected in (
+            ('yes', 'yes', '准实时双轨自动黑名单定时器 (vpskit-blacklist-auto.timer) 已启用'),
+            ('yes', 'no', '自动黑名单定时器 (vpskit-blacklist-auto.timer) 未启用'),
+            ('no', 'no', None),
+        ):
+            with self.subTest(managed=managed, timer_active=timer_active):
+                output = shell(r'''
+source <(sed 's#"/srv/ops/ports.env"#/dev/null#g' modules/99-status.sh)
+require_root() { :; }
+log_step() { :; }
+detect_os() { :; }
+detect_virt() { :; }
+detect_ssh_state() { CURRENT_SSH_PORT=22222; }
+_audit_ssh_isolation() { :; }
+_audit_directory_kernel_security() { :; }
+_audit_dns_hostname_warp() { :; }
+edge_managed() { [[ "$MANAGED" == yes ]]; }
+edge_cli() { [[ "$*" == --edge-audit ]]; }
+systemctl() { [[ "$*" == 'is-active --quiet vpskit-blacklist-auto.timer' && "$TIMER_ACTIVE" == yes ]]; }
+sshd() { echo 'passwordauthentication no'; }
+ufw() { return 1; }
+ss() { :; }
+run_module_security_audit
+''', MANAGED=managed, TIMER_ACTIVE=timer_active)
+                if expected is None:
+                    self.assertNotIn('vpskit-blacklist-auto.timer', output)
+                else:
+                    result = 'PASS' if timer_active == 'yes' else 'WARN'
+                    self.assertRegex(output, rf'\[{result}\][^\n]*{re.escape(expected)}')
 
     def test_container_dns_audit(self):
         with tempfile.TemporaryDirectory() as tmp:

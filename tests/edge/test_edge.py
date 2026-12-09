@@ -3,6 +3,7 @@
 import configparser
 import contextlib
 import datetime
+import gzip
 import io
 import json
 from pathlib import Path
@@ -702,6 +703,8 @@ class PolicyTests(unittest.TestCase):
             path.write_bytes(raw)
         p.atomic(e.state / "migration.json", {"phase": "active", "rescue_backup": True})
         p.atomic(e.state / "enabled", "1")
+        grace = e.state / "auto-unbanned.json"
+        p.atomic(grace, {"45.141.233.1/32": time.time() + 86400})
         rows = [dict(ip="192.0.2.11", kind="scan", expiry=time.time() + 600)]
         with (
             patch.object(e, "bans", return_value=rows),
@@ -723,11 +726,15 @@ class PolicyTests(unittest.TestCase):
                 e.rollback(False, True)
                 commands.assert_any_call("nft", "destroy", "table", "inet", "vpskit_edge")
             self.assertFalse(any(path.exists() for path in e.overlay()))
+            self.assertFalse(grace.exists())
             self.assertEqual(p.read_json(e.state / "last-rollback.json")["bans"], rows)
 
     def test_t13_forward_commit_and_normal_rollback(self):
         e = self.edge
         (e.ops / "source-whitelist.conf").write_text("198.51.100.42\n")
+        old_filter = e.etc / "fail2ban/filter.d/ufw-udp-scan.conf"
+        old_filter.parent.mkdir(parents=True)
+        old_filter.write_text("# pre-existing filter\n")
         old = True
         calls = []
         now = int(time.time())
@@ -795,12 +802,14 @@ class PolicyTests(unittest.TestCase):
 
             with patch.object(rt, "run", side_effect=race_cmd), patch.object(time, "sleep"):
                 e.migrate(True)
+            self.assertEqual(old_filter.read_bytes(), (rt.FB / "filter-ufw-udp-scan.conf").read_bytes())
             cleanup = [a for a in calls if a[0] == "ufw" and "delete" in a]
             self.assertEqual(len(cleanup), 4)
             self.assertLess(calls.index(("systemctl", "restart", "fail2ban")), calls.index(cleanup[0]))
             self.assertFalse(old)
             e.rollback(False, False)
             self.assertTrue(old)
+            self.assertEqual(old_filter.read_text(), "# pre-existing filter\n")
             self.assertFalse((e.etc / "systemd/system/fail2ban.service.d/70-vpskit-edge.conf").exists())
             ufw = ""
             with self.assertRaises(ValueError):
@@ -859,10 +868,19 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "private host path"):
                 self.edge.audit_isolation()
             mounts.pop()
-            (self.edge.ops / "source-whitelist.conf").chmod(0o644)
-            with self.assertRaisesRegex(ValueError, "mode != 0600"):
+
+            blacklist_path = self.edge.ops / "source-blacklist.conf"
+            mounts.append({"Source": str(blacklist_path), "Destination": "/mnt/bl", "RW": False})
+            with self.assertRaisesRegex(ValueError, r"private host path .*source-blacklist\.conf"):
                 self.edge.audit_isolation()
-            (self.edge.ops / "source-whitelist.conf").chmod(0o600)
+            mounts.pop()
+            for name in ("source-whitelist.conf", "source-blacklist.conf"):
+                path = self.edge.ops / name
+                path.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, f"{re.escape(name)}: mode != 0600"):
+                    self.edge.audit_isolation()
+                path.chmod(0o600)
+            self.edge.audit_isolation()
 
     def test_t15_cli_help_and_edge_toolbox_helpers(self):
         for cc in ("SG", "HK", "TW", "KR", "JP"):
@@ -964,7 +982,7 @@ main "$@"
             "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
             "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
             "EDGE --geo list", "EDGE --geo reset", "EDGE --wl list", "EDGE --bl list",
-            "EDGE --bl auto --hours 24 --min-ips 5 --days 30 --dry-run",
+            "EDGE --bl auto --hours 24 --min-ips 4 --days 30 --dry-run",
             "EDGE --bl clear-auto",
             "EDGE --bl add 45.141.233.18 --note manual-anomaly",
             "EDGE --bl add 69.5.169.0/24 --note manual-anomaly-subnet --days 30",
@@ -977,7 +995,7 @@ main "$@"
             "UFW allow 443/tcp", "UFW delete allow 443/tcp", "test-proxy 8080->80/tcp",
         ):
             self.assertIn(line, lines)
-        self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 5 --days 30", lines)
+        self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 4 --days 30", lines)
         self.assertNotIn("EDGE --bl add 111.222.33.44 --note manual-anomaly", lines)
         self.assertNotIn("EDGE --edge-unban all", lines)
         self.assertIn("无效的容器端口", result.stderr)
@@ -1121,6 +1139,7 @@ main "$@"
             self.assertTrue((e.nftdir / "edge.nft").exists())
             self.assertTrue((e.etc / "systemd/system/vpskit-edge-nft.service").exists())
             self.assertTrue((e.etc / "systemd/system/vpskit-drop-sync.timer").exists())
+            self.assertIn("OnCalendar=*:0/10", (e.etc / "systemd/system/vpskit-blacklist-auto.timer").read_text())
 
             # Active edge must refuse overwriting topology
             (e.state / "enabled").write_text("1\n")
@@ -1357,7 +1376,13 @@ main "$@"
                 "rm -f /run/nginx.sock /run/vpskit-edge-active.sock /tmp/vpskit-edge-active.sock",
                 (e.base / "npmplus-build/patch-logging.sh").read_text(),
             )
-            e.upgrade_runtime()
+            (e.etc / "systemd/system").mkdir(parents=True, exist_ok=True)
+            with patch.object(e, "root", Path("/")), patch.object(e, "protected", return_value=[]):
+                e.upgrade_runtime()
+            commands = [call.args for call in calls.call_args_list]
+            enable = ("systemctl", "enable", "--now", "vpskit-blacklist-auto.timer")
+            restart = ("systemctl", "restart", "vpskit-blacklist-auto.timer")
+            self.assertLess(commands.index(enable), commands.index(restart))
             calls.assert_any_call("fail2ban-client", "reload")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
             for rel_dst, _, _ in rt.EXTRA_FILTERS:
@@ -1611,7 +1636,7 @@ main "$@"
         self.assertEqual(summary["categories"]["npm444"], 1)
         self.assertEqual(summary["categories"]["tls"], 1)
         self.assertEqual(summary["categories"]["fw"], 1)
-        self.assertEqual(summary["categories"]["ssh"], 1)
+        self.assertEqual(summary["categories"]["ssh_intrusion"], 1)
         self.assertEqual(summary["categories"]["reality"], 1)
         self.assertEqual(summary["top_ips"][0], "45.141.233.18")
         self.assertIn("已封:portscan", out.getvalue())
@@ -1628,6 +1653,280 @@ main "$@"
         self.assertFalse(jdata["ip_rows"][0]["protected"])
         help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
         self.assertIn("--anomalies", help_out)
+
+    def test_blacklist_carves_active_whitelist_and_cached_ddns(self):
+        e = self.edge
+        (e.ops / "source-blacklist.conf").write_text(
+            "45.141.233.0/24\n45.141.234.42\n2606:4700:44::/64\n"
+        )
+        (e.ops / "source-whitelist.conf").write_text(
+            "45.141.233.64/26 scope=source-exempt\n45.141.234.0/24\nhome.example\n"
+            "45.141.233.8 expires=2000-01-01T00:00:00Z\nstale.example\n"
+        )
+        now = time.time()
+        p.atomic(e.state / "ddns.json", {
+            "home.example": dict(time=now, answers=["45.141.233.7/32", "2606:4700:44::7/128"]),
+            "stale.example": dict(time=now - 86401, answers=["45.141.233.9/32"]),
+        })
+        with patch.object(rt, "run") as command, patch.object(e, "protected", return_value=[]):
+            blocks = list(map(p.ip.ip_network, e._active_manual_blocks(self.c)))
+            command.assert_not_called()
+        for addr in ("45.141.233.7", "45.141.233.66", "45.141.234.42", "2606:4700:44::7"):
+            self.assertFalse(rt.in_networks(p.ip.ip_address(addr), blocks), addr)
+        for addr in ("45.141.233.8", "45.141.233.9", "2606:4700:44::8"):
+            self.assertTrue(rt.in_networks(p.ip.ip_address(addr), blocks), addr)
+        with self.assertRaisesRegex(ValueError, "overlaps protected"):
+            p.active_blacklist(
+                p.blacklist("45.141.233.0/24"), now, ["45.141.233.7"], whitelist_nets=["45.141.233.7"]
+            )
+        with (
+            patch.object(rt, "run", side_effect=RuntimeError("no host nftables")),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            e.diagnose("45.141.233.7")
+        self.assertIn("[已由白名单优先豁免]", output.getvalue())
+        self.assertIn("非 HTTP/畸形协议嗅探", rt.explain_log_event("fallback", "none", 400))
+
+    def test_dual_track_blacklist_and_log_timezones(self):
+        e = self.edge
+        logs = e.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        (e.ops / "ports.env").write_text('TZ="Asia/Tokyo"\n')
+        (e.ops / "source-whitelist.conf").write_text("45.141.233.4\n")
+        (e.ops / "source-blacklist.conf").write_text("45.141.233.5\n")
+        now = time.time()
+        utc = datetime.datetime.fromtimestamp(now - 1800, datetime.timezone.utc)
+        access_time = utc.isoformat(timespec="seconds")
+        tokyo = utc.astimezone(rt.ZoneInfo("Asia/Tokyo"))
+        error_time = tokyo.strftime("%Y/%m/%d %H:%M:%S")
+        old_error_time = (tokyo - datetime.timedelta(hours=25)).strftime("%Y/%m/%d %H:%M:%S")
+        with gzip.open(logs / "access.log.2.gz", "wt") as rotated:
+            rotated.write(f"[{access_time}] peer=2606:4700:22::7 site=api method=GET reason=none status=302\n")
+        (logs / "fallback_access.log").write_text(
+            f"[{access_time}] peer=45.141.233.2 site=api method=GET reason=none status=200\n"
+            f"[{access_time}] peer=45.141.233.3 site=api method=GET reason=none status=200\n"
+            + f"[{access_time}] peer=45.141.233.7 site=fallback method=OTHER reason=none status=400\n" * 2
+            + f"[{access_time}] peer=45.141.233.8 site=api method=GET reason=none status=451\n" * 12
+        )
+        (logs / "error.log").write_text(
+            f'{error_time} [info] 9#9: *1 client sent invalid method while reading client request line, '
+            'client: 45.141.233.7, server: _, request: "SSH-2.0-Go"\n'
+            f"{old_error_time} [info] 9#9: *1 handshake rejected while SSL handshaking, client: 45.141.233.6, server: _:443\n"
+        )
+        f2b = e.root / "var/log/fail2ban.log"
+        f2b.parent.mkdir(parents=True)
+        f2b_time = datetime.datetime.fromtimestamp(now - 1800).strftime("%Y-%m-%d %H:%M:%S")
+        f2b.write_text(f"{f2b_time},120 fail2ban.actions [3]: NOTICE [sshd] Restore Ban 2606:4700:44::1\n")
+
+        def log_run(*args):
+            if "-k" in args:
+                scans = ["45.141.233.1", "45.141.233.2", "45.141.233.2", "45.141.233.3",
+                         "45.141.233.4", "45.141.233.5", "45.141.233.9", "100.64.0.7"]
+                return "\n".join([
+                    f"[UFW DOCKER BLOCK] IN=eth0 OUT=br0 SRC={addr} DST=8.8.8.8 PROTO=TCP SPT=53012 DPT=22"
+                    for addr in scans
+                ] + [
+                    f"[UFW6 DOCKER BLOCK] IN=eth0 OUT=br0 SRC=2606:4700:{subnet}::{host} "
+                    f"DST=2606:4700::1 PROTO=TCP SPT=53012 DPT=3389"
+                    for subnet in ("22", "33") for host in (1, 2, 3, 4)
+                ] + [
+                    "[UFW BLOCK] IN=eth0 OUT= SRC=45.141.233.10 DST=8.8.8.8 PROTO=UDP SPT=53012 DPT=41641"
+                ])
+            if "sshd" in args:
+                return (
+                    "Accepted publickey for admin from 45.141.233.11 port 55000 ssh2\n"
+                    "Invalid user root from 45.141.233.11 port 55000\n"
+                    "pam_unix(sshd:auth): authentication failure; rhost=45.141.233.11 user=root\n"
+                )
+            if "CONTAINER_NAME=s-ui" in args:
+                return "INFO - inbound/vless[r] inbound connection from [2606:4700:55::7]:50000\n"
+            return ""
+
+        with (
+            patch.object(rt, "run", side_effect=log_run),
+            patch.object(time, "time", return_value=now),
+            patch.object(e, "protected", return_value=[]),
+            patch.dict(rt.os.environ, {"SSH_CONNECTION": "45.141.233.9 44321 8.8.8.8 22222"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            intel = e._collect_security_intel()
+            self.assertIn(p.ip.ip_address("2606:4700:55::7"), intel["active_safe_ips"])
+            self.assertNotIn(p.ip.ip_address("45.141.233.6"), intel["events"])
+            self.assertNotIn(p.ip.ip_address("45.141.233.10"), intel["events"])
+            self.assertEqual(intel["events"][p.ip.ip_address("45.141.233.7")]["tls"], 1)
+            subnets = e.bl_suggest(quiet=True)
+            self.assertEqual([r["cidr"] for r in subnets], ["2606:4700:33::/64"])
+            self.assertEqual(subnets[0]["sources"], {"fw": 4})
+            candidates = {r["ip"]: r["reason"] for r in e.bl_suggest_ips()}
+            for addr, reason in (("45.141.233.1", "fw_trap"), ("45.141.233.2", "fw_trap"),
+                                 ("45.141.233.7", "npm400"), ("45.141.233.11", "ssh_intrusion"),
+                                 ("2606:4700:44::1", "f2b")):
+                self.assertEqual(candidates[addr], reason)
+            for addr in ("45.141.233.3", "45.141.233.4", "45.141.233.5", "45.141.233.8", "45.141.233.9", "100.64.0.7"):
+                self.assertNotIn(addr, candidates)
+            subnets_only = e.bl_auto(dry_run=True, include_ips=False)
+            self.assertEqual(len(subnets_only), 1)
+            both = e.bl_auto(dry_run=True, max_add=3)
+            self.assertEqual(len(both), 4)
+            self.assertTrue(all(not line.startswith("2606:4700:33::") for line in both[1:]))
+            self.assertTrue(all("# auto-ip-24h(" in line for line in both[1:]))
+
+        burst = [(f"2606:4700:66::{i}", "fw") for i in (1, 2, 3)] * 4
+        self.assertEqual(p.suggest_blacklist_subnets(burst, min_ips=4), [])
+        self.assertEqual(p.suggest_blacklist_subnets(burst, min_ips=4, min_burst_ips=3)[0]["hits"], 12)
+
+    def test_unban_removes_automatic_parents_and_preserves_manual_ranges(self):
+        e = self.edge
+        path = e.ops / "source-blacklist.conf"
+        path.write_text(
+            "45.141.233.7\n45.141.233.0/24 # auto-24h(5ips,8hits)\n"
+            "45.141.232.0/23 # manual\n2606:4700:77::/64 # auto-24h(5ips,10hits)\n"
+            "45.141.234.0/24 expires=2000-01-01T00:00:00Z # expired\n"
+        )
+        (e.state / "enabled").touch()
+        with (
+            patch.object(rt, "run"),
+            patch.object(e, "_ensure_manual_block_sets"),
+            patch.object(e, "protected", return_value=[]),
+            patch.object(e, "bans", return_value=[dict(kind="recidive", ip="45.141.233.7", expiry=-1)]),
+            patch.object(rt, "nft") as nft,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            e.unban("45.141.233.7")
+            self.assertIn("--bl del 45.141.232.0/23", out.getvalue())
+            self.assertIn("45.141.233.0/24", out.getvalue())
+            self.assertIn("flush set inet vpskit_edge manual_block_v4", nft.call_args_list[0].args[0])
+            self.assertIn("destroy element inet vpskit_edge f2b_recidive_v4", nft.call_args.args[0])
+            e.bl("del", "2606:4700:77::8")
+            self.assertIn("2606:4700:77::/64", out.getvalue())
+            with self.assertRaisesRegex(ValueError, "not in blacklist"):
+                e.bl("del", "45.141.234.8")
+        self.assertEqual(path.read_text().splitlines(), [
+            "45.141.232.0/23 # manual", "45.141.234.0/24 expires=2000-01-01T00:00:00Z # expired",
+        ])
+
+    def test_manual_release_cools_both_auto_blacklist_tracks(self):
+        e = self.edge
+        grace = e.state / "auto-unbanned.json"
+        now = 1750000000.5
+        for op, target, subnet in (
+            ("unban", "45.141.233.1", "45.141.233.0/24"),
+            ("del", "45.141.233.7", "45.141.233.0/24"),
+            ("unban", "2606:4700:77::1", "2606:4700:77::/64"),
+        ):
+            with self.subTest(op=op, target=target):
+                grace.unlink(missing_ok=True)
+                network = p.ip.ip_network(subnet)
+                peers = {str(network.network_address + offset) for offset in (1, 2, 3, 7)}
+                # Keep returning recent evidence after expiry to test the grace independently of log aging.
+                journal = "\n".join(
+                    f"[UFW BLOCK] IN=eth0 OUT= SRC={peer} DST=8.8.8.8 PROTO=TCP SPT=53012 DPT=22"
+                    for peer in sorted(peers)
+                )
+                (e.ops / "source-blacklist.conf").write_text(f"{subnet} # auto-24h(4ips,4hits)\n")
+                with (
+                    patch.object(rt, "run", side_effect=lambda *args: journal if "-k" in args else ""),
+                    patch.object(e, "protected", return_value=[]),
+                    patch.object(e, "bans", return_value=[]),
+                    patch.object(time, "time", return_value=now) as clock,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    expected_grace = {str(p.ip.ip_network(target)): now + 86400}
+                    if op == "unban":
+                        e.unban(target)
+                        remaining_peers = peers - {target}
+                    else:
+                        e.bl("del", target)
+                        expected_grace[subnet] = now + 86400
+                        remaining_peers = set()
+                    self.assertEqual(p.read_json(grace), expected_grace)
+                    self.assertEqual(grace.stat().st_mode & 0o777, 0o600)
+
+                    clock.return_value = now + 86400 - 1
+                    self.assertEqual({row["ip"] for row in e.bl_suggest_ips()}, remaining_peers)
+                    self.assertEqual(e.bl_suggest(quiet=True), [])
+                    self.assertEqual({entry.split()[0] for entry in e.bl_auto(dry_run=True)}, remaining_peers)
+
+                    clock.return_value = now + 86400 + 1
+                    self.assertEqual({row["ip"] for row in e.bl_suggest_ips()}, peers)
+                    self.assertEqual([row["cidr"] for row in e.bl_suggest(quiet=True)], [subnet])
+                    self.assertEqual([entry.split()[0] for entry in e.bl_auto(dry_run=True)], [subnet])
+                    self.assertEqual(
+                        {entry.split()[0] for entry in e.bl_auto(dry_run=True, min_ips=5)}, peers
+                    )
+
+    def test_unban_creates_private_state_and_all_leaves_grace_entries(self):
+        e = self.edge
+        now = 1750000000.5
+        shutil.rmtree(e.state)
+        with (
+            patch.object(rt, "run") as run,
+            patch.object(rt, "nft") as nft,
+            patch.object(e, "bans", return_value=[]),
+            patch.object(time, "time", return_value=now),
+        ):
+            e.unban("45.141.233.1")
+            self.assertEqual(e.state.stat().st_mode & 0o777, 0o700)
+            e.unban("all")
+            self.assertEqual([call.args for call in run.call_args_list], [
+                ("fail2ban-client", "unban", "45.141.233.1"), ("fail2ban-client", "unban", "--all"),
+            ])
+            nft.assert_not_called()
+        self.assertEqual(p.read_json(e.state / "auto-unbanned.json"), {"45.141.233.1/32": now + 86400})
+
+    def test_manual_blacklist_add_clears_only_overlapping_grace(self):
+        e = self.edge
+        grace = e.state / "auto-unbanned.json"
+        now = 1750000000.5
+        remaining = {"45.141.233.200/32": now + 86400, "2606:4700:77::/64": now + 86400}
+        p.atomic(grace, remaining | {"45.141.233.0/24": now + 86400, "45.141.233.7/32": now + 86400})
+        with (
+            patch.object(e, "protected", return_value=[]),
+            patch.object(time, "time", return_value=now),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            e.bl("add", "45.141.233.0/25", sync=False)
+            self.assertEqual(p.read_json(grace), remaining)
+            self.assertEqual(e._active_manual_blocks(self.c), ["45.141.233.0/25"])
+
+    def test_step1_fail2ban_filters_and_thresholds(self):
+        for path in rt.FB.glob("filter-*.conf"):
+            filt = configparser.ConfigParser(interpolation=None)
+            filt.read(path)
+            for line in filt["Definition"]["failregex"].splitlines():
+                self.assertLessEqual(line.count("<ADDR>"), 1, path.name)
+
+        def matches(name, line):
+            filt = configparser.ConfigParser(interpolation=None)
+            filt.read(rt.FB / f"filter-{name}.conf")
+            definition = filt["Definition"]
+            if definition.get("ignoreregex") and re.search(definition["ignoreregex"], line):
+                return False
+            return any(re.search(pat.replace("<ADDR>", r"(?P<addr>[\da-fA-F:.]+)"), line)
+                       for pat in definition["failregex"].splitlines() if pat)
+
+        scan = "[UFW6 DOCKER BLOCK] IN=eth0 OUT=br0 SRC=2606:4700::7 DST=2606:4700::1 PROTO={} SPT=53012 DPT={}"
+        self.assertTrue(matches("ufw-trap-scan", scan.format("TCP", 22)))
+        self.assertFalse(matches("ufw-trap-scan", scan.format("TCP", 2222)))
+        self.assertTrue(matches("ufw-port-scan", scan.format("TCP", 2222)))
+        self.assertFalse(matches("ufw-port-scan", scan.format("UDP", 2222)))
+        self.assertTrue(matches("ufw-udp-scan", scan.format("UDP", 2222)))
+        self.assertFalse(matches("ufw-udp-scan", scan.format("UDP", 41641)))
+        self.assertTrue(matches("sshd-intrusion", "Invalid user root from 2606:4700::7 port 54321"))
+        self.assertFalse(matches("sshd-intrusion", "Accepted publickey for admin from 2606:4700::7 port 54321"))
+        guard = "peer=2606:4700::7 site=fallback method=OTHER reason=none status=400"
+        tls = ('[info] 9#9: *1 client sent invalid method while reading client request line, '
+               'client: 2606:4700::7, server: _, request: "SSH-2.0-Go"')
+        self.assertTrue(matches("npmplus-guard", guard))
+        self.assertTrue(matches("npmplus-tls-scan", tls))
+        self.assertTrue(matches("npmplus-slow-scan", guard))
+        self.assertTrue(matches("npmplus-slow-scan", tls))
+        jails = configparser.ConfigParser(interpolation=None)
+        jails.read(rt.FB / "jail-vpskit-edge.local")
+        for jail, retries in {"sshd": 3, "sshd-intrusion": 1, "ufw-trap-scan": 1, "ufw-port-scan": 2,
+                              "ufw-udp-scan": 4, "npmplus-guard": 3, "npmplus-tls-scan": 2,
+                              "npmplus-slow-scan": 6, "vpskit-recidive": 2}.items():
+            self.assertEqual(jails[jail].getint("maxretry"), retries)
 
 
 if __name__ == "__main__":

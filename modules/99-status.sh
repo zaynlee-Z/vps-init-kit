@@ -50,13 +50,19 @@ run_module_status() {
     local f2b_status="${C_YELLOW}未安装${C_RESET}"
     if command -v fail2ban-client >/dev/null 2>&1; then
         if systemctl is-active --quiet fail2ban 2>/dev/null; then
-            local jail count
-            f2b_status="${C_GREEN}运行中${C_RESET}"
-            for jail in sshd npmplus-scan npmplus-guard npmplus-auth-scan; do
-                if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')"; then
-                    f2b_status+=" ${jail}=${count}"
+            local jail count active_jails=0 total_banned=0 jail_summary=""
+            for jail in sshd sshd-intrusion npmplus-scan npmplus-guard npmplus-tls-scan npmplus-auth-scan \
+                sui-reality-scan ufw-trap-scan ufw-port-scan ufw-udp-scan npmplus-slow-scan vpskit-recidive; do
+                if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')" &&
+                    [[ "$count" =~ ^[0-9]+$ ]]; then
+                    active_jails=$((active_jails + 1))
+                    total_banned=$((total_banned + count))
+                    if (( count > 0 )); then
+                        jail_summary+=" ${jail}=${count}"
+                    fi
                 fi
             done
+            f2b_status="${C_GREEN}运行中${C_RESET} 总封禁=${total_banned} (${active_jails}个Jail在线)${jail_summary}"
         else
             f2b_status="${C_RED}已停止${C_RESET}"
         fi
@@ -279,6 +285,11 @@ run_module_security_audit() {
 
     if edge_managed; then
         edge_cli --edge-audit || _audit_fail "边缘运行态审计未通过"
+        if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
+            _audit_pass "准实时双轨自动黑名单定时器 (vpskit-blacklist-auto.timer) 已启用"
+        else
+            _audit_warn "自动黑名单定时器 (vpskit-blacklist-auto.timer) 未启用，建议在访问控制菜单开启或执行 --edge-upgrade"
+        fi
     fi
 
     # 6. Fail2ban 规则与转发链动作核查

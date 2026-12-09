@@ -131,14 +131,20 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|del> ...                     管理手工白名单并自动校验同步生效
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
-                                              管理手工黑名单、高危 /24 建议、自动拉黑与一键清空自动项（内核 prerouting 静默丢弃）
+                                              管理内核来源黑名单。del <IP> 可移除覆盖该地址的条目
+                                              删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期
+  --bl suggest [--hours 24] [--min-ips 4] [--json]
+                                              建议高危 IPv4 /24 与 IPv6 /64 网段
+  --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--dry-run] [--no-single-ip]
+                                              单 IP 与网段各限 --max-add 条。--no-single-ip 仅拉黑网段
   --geo <list|allow-only|deny|allow|reset>    管理地区放行/封禁策略并自动校验同步生效
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
-                                              独立运行态审计、按集合查封禁与解封
-  --edge-upgrade                              在线运行态无损升级 nftables 封禁集与 Fail2ban 规则 (如接入 Reality 防扫描)
+                                              查看或解除动态封禁。指定 IP 时同时清理单 IP 和覆盖它的自动网段条目
+                                              解封的 IP 及其所属自动聚合网段 24 小时内免于自动拉黑
+  --edge-upgrade                              在线升级 nftables、Fail2ban 与 10 分钟自动黑名单定时任务
   --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
-  --anomalies [--hours 24] [--top 20]         查看近 24 小时全链路异常访问全景统计（SSH/NPM/TLS/UFW/Reality/高危 /24）
+  --anomalies [--hours 24] [--top 20]         查看 SSH、NPMplus、UFW、Reality 与高危 /24 或 /64 网段
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --backup-srv [output.tar.gz]              脱敏打包 /srv/{stacks,data,ops} 供跨机迁移（强制 0600，支持 --encrypt / --exclude-cpa-archive）
@@ -149,6 +155,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               clean | base | docker | security | firewall | komari | srv | edge | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
+                                              受管边缘启用时，单 IP 解封与 --edge-unban 使用相同的 24 小时冷却期
   --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
   --npm-repair [--rebuild]                  NPMplus 异常自愈：清理残留 Socket 并重启（--rebuild 重建边缘加固镜像并同步策略）
   --live [sources] [--ip IP] [--deny-only] [--raw]

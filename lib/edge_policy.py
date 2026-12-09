@@ -316,9 +316,16 @@ def blacklist(raw):
     return result
 
 
-def active_blacklist(records, now, protected_nets=()):
+def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
     nets_by_fam = {4: [], 6: []}
+    whitelist_by_fam = {4: [], 6: []}
     protected = [ip.ip_network(p) for p in protected_nets]
+    for source in whitelist_nets:
+        try:
+            net = ip.ip_network(source, strict=False)
+        except ValueError:
+            continue
+        whitelist_by_fam[net.version].append(net)
     for r in records:
         if r["expiry"] is not None and r["expiry"] <= now:
             continue
@@ -331,8 +338,23 @@ def active_blacklist(records, now, protected_nets=()):
         nets_by_fam[net.version].append(net)
     out = []
     for v in FAMILIES:
-        out.extend(str(n) for n in ip.collapse_addresses(nets_by_fam[v]))
+        blocks = list(ip.collapse_addresses(nets_by_fam[v]))
+        for allowed in ip.collapse_addresses(whitelist_by_fam[v]):
+            remaining = []
+            for block in blocks:
+                if not block.overlaps(allowed):
+                    remaining.append(block)
+                elif not block.subnet_of(allowed):
+                    remaining.extend(block.address_exclude(allowed))
+            blocks = remaining
+        out.extend(map(str, ip.collapse_addresses(blocks)))
     return out
+
+
+def is_global_unicast(addr):
+    return addr.is_global and not (
+        addr.is_multicast or addr.is_reserved or (addr.version == 6 and addr.is_site_local)
+    )
 
 
 def suggest_blacklist_subnets(
@@ -342,36 +364,22 @@ def suggest_blacklist_subnets(
     protected_nets=(),
     existing_blacklist=(),
     min_ips=5,
+    min_burst_ips=None,
+    min_burst_hits=10,
 ):
-    """Aggregate repeated malicious IPv4s into candidate /24 subnets.
+    """Aggregate malicious sources into IPv4 /24 and IPv6 /64 candidates."""
+    def by_family(sources):
+        grouped = {4: [], 6: []}
+        for source in sources:
+            try:
+                net = ip.ip_network(source, strict=False)
+            except ValueError:
+                continue
+            grouped[net.version].append(net)
+        return grouped
 
-    Any /24 overlapping a safe/legitimate IP, protected network, or already
-    covered by existing_blacklist is strictly excluded.
-    """
-    protected = []
-    for p in protected_nets:
-        try:
-            protected.append(ip.ip_network(p, strict=False))
-        except ValueError:
-            continue
-    safe_v4 = set()
-    for s in safe_ips:
-        try:
-            net = ip.ip_network(s, strict=False)
-            if net.version == 4:
-                protected.append(net)
-                if net.num_addresses == 1:
-                    safe_v4.add(net.network_address)
-        except ValueError:
-            continue
-    existing_v4 = []
-    for b in existing_blacklist:
-        try:
-            net = ip.ip_network(b, strict=False)
-            if net.version == 4:
-                existing_v4.append(net)
-        except ValueError:
-            continue
+    protected = by_family([*protected_nets, *safe_ips])
+    existing = by_family(existing_blacklist)
 
     buckets = {}
     for addr_str, tag in events:
@@ -379,25 +387,27 @@ def suggest_blacklist_subnets(
             addr = ip.ip_address(addr_str)
         except ValueError:
             continue
-        if addr.version != 4 or not addr.is_global or addr in safe_v4:
+        if not is_global_unicast(addr):
             continue
-        subnet = ip.ip_network(f"{addr}/24", strict=False)
-        if any(p.version == 4 and subnet.overlaps(p) for p in protected):
-            continue
-        if any(subnet.subnet_of(ex) for ex in existing_v4):
-            continue
-        entry = buckets.setdefault(str(subnet), {"ips": set(), "hits": 0, "sources": {}})
-        entry["ips"].add(str(addr))
+        subnet = ip.ip_network((addr, 24 if addr.version == 4 else 64), strict=False)
+        entry = buckets.setdefault(subnet, {"ips": set(), "hits": 0, "sources": {}})
+        entry["ips"].add(addr)
         entry["hits"] += 1
         entry["sources"][tag] = entry["sources"].get(tag, 0) + 1
 
     ranked = []
-    for cidr, info in buckets.items():
-        if len(info["ips"]) >= min_ips:
+    for subnet, info in buckets.items():
+        distinct = len(info["ips"])
+        burst = min_burst_ips is not None and distinct >= min_burst_ips and info["hits"] >= min_burst_hits
+        if distinct >= min_ips or burst:
+            if any(subnet.overlaps(net) for net in protected[subnet.version]):
+                continue
+            if any(subnet.subnet_of(net) for net in existing[subnet.version]):
+                continue
             ranked.append(
                 dict(
-                    cidr=cidr,
-                    distinct_ips=len(info["ips"]),
+                    cidr=str(subnet),
+                    distinct_ips=distinct,
                     hits=info["hits"],
                     sources=dict(sorted(info["sources"].items(), key=lambda kv: (-kv[1], kv[0]))),
                 )

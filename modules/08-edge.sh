@@ -199,7 +199,7 @@ _edge_print_dashboard() {
 
     local auto_bl_desc="定时关"
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-        auto_bl_desc="每天04:15自动拉黑"
+        auto_bl_desc="每 10 分钟自动拉黑"
     fi
 
     ui_screen_header "主菜单 > 访问控制" \
@@ -435,7 +435,7 @@ edge_menu_troubleshoot() {
             "vpskit --anomalies --hours ${hours}  |  vpskit --diagnose <IP>"
 
         local anom_json=""
-        local -a anom_ips=() anom_prot=() anom_bl=() anom_cidrs=()
+        local -a anom_ips=() anom_prot=() anom_cidrs=()
         anom_json="$(edge_cli --edge-anomalies --hours "$hours" --json 2>&1 || true)"
         if [[ "$anom_json" == \{* ]]; then
             # 原子化渲染本次快照并提取编号索引，确保展示编号与处置目标 100% 一致
@@ -448,20 +448,24 @@ ip_rows = data.get("ip_rows") or []
 subnets = data.get("subnets") or []
 cat_labels = {
     "fw": "UFW 随机端口扫段",
+    "fw_trap": "UFW 高危诱饵端口",
     "tls": "NPM 443 TLS 拒绝",
     "npm444": "NPM 444 护栏断连",
+    "npm400": "NPM 400 畸形协议",
     "npm_auth": "NPM 401/403 鉴权失败",
     "npm451": "NPM 451 地区限制",
-    "ssh": "SSH 探测与失败登录",
+    "ssh": "SSH 协议探测",
+    "ssh_intrusion": "SSH 入侵尝试",
     "reality": "s-ui Reality 扫描",
+    "f2b": "Fail2ban 封禁",
 }
 if not cats:
     print(f"  [正常] 近 {hours} 小时内未发现异常探测或拦截记录。")
 else:
     print(f"  [分类汇总 - 近 {hours} 小时]")
-    for k in ("fw", "tls", "npm444", "npm_auth", "npm451", "ssh", "reality"):
+    for k, label in cat_labels.items():
         if k in cats:
-            print(f"    - {cat_labels[k]:<20}: {cats[k]:6d} 次")
+            print(f"    - {label:<20}: {cats[k]:6d} 次")
     if ip_rows:
         print(f"\n  [高频异常 IP 排行 TOP {len(ip_rows)}]")
         for idx, row in enumerate(ip_rows, 1):
@@ -476,21 +480,20 @@ else:
             state = f"[{' | '.join(tags)}]" if tags else "[未封禁]"
             print(f"    {idx:2d}. {row['ip']:<18} | {row['hits']:5d} 次 | {state:<22} | {detail}")
     if subnets:
-        print(f"\n  [高危 /24 网段候选（已排除正常访问与 s-ui 客户端，共 {len(subnets)} 段）]")
+        print(f"\n  [高危 /24 与 /64 网段候选（已排除正常访问与 s-ui 客户端，共 {len(subnets)} 段）]")
         for s_idx, row in enumerate(subnets[:10], 1):
             src_desc = ", ".join(f"{k}({v})" for k, v in row["sources"].items())
             tag = f"S{s_idx}."
             print(f"   {tag:>4} {row['cidr']:<18} | {row['distinct_ips']:2d} 个恶意 IP | {row['hits']:4d} 次 | {src_desc}")
 PY
-            local row_ip row_p row_b
-            while IFS=$'\t' read -r row_ip row_p row_b; do
+            local row_ip row_p
+            while IFS=$'\t' read -r row_ip row_p; do
                 [[ -n "$row_ip" ]] || continue
                 anom_ips+=("$row_ip")
                 anom_prot+=("$row_p")
-                anom_bl+=("$row_b")
             done < <(python3 -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("ip_rows", []):
-    print(r["ip"], 1 if r.get("protected") else 0, 1 if r.get("blacklisted") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
+    print(r["ip"], 1 if r.get("protected") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
             mapfile -t anom_cidrs < <(python3 -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
     print(r["cidr"])' "$anom_json" 2>/dev/null || true)
@@ -500,8 +503,8 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
 
         echo ""
         echo "  [1] 强制拉黑异常 IP"
-        echo "  [2] 拉黑高危 /24 网段"
-        echo "  [3] 一键解封异常 IP"
+        echo "  [2] 拉黑高危 /24 或 /64 网段"
+        echo "  [3] 一键解封异常 IP（24 小时内免于自动拉黑）"
         echo "  [4] 加入来源白名单"
         echo "  [5] 深度诊断指定 IP"
         echo "  [6] 诊断当前 SSH IP"
@@ -541,7 +544,7 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                 done
                 ;;
             2)
-                prompt_input "输入 /24 编号（如 1 2 或 S1 S2）或直接输入 CIDR（回车取消）" "" pick
+                prompt_input "输入网段编号（如 1 2 或 S1 S2）或直接输入 CIDR（回车取消）" "" pick
                 [[ -n "$pick" ]] || continue
                 prompt_input "封禁天数（填 0 为永久拉黑）" "30" days
                 local tok num resolved_cidr
@@ -562,20 +565,14 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
             3)
                 prompt_input "输入要解封的异常编号（空格多选如 1 2）或 IP（回车取消）" "" pick
                 [[ -n "$pick" ]] || continue
-                local tok resolved_ip is_bl
+                local tok resolved_ip
                 for tok in $pick; do
-                    is_bl="0"
                     if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#anom_ips[@]} )); then
                         resolved_ip="${anom_ips[$((tok - 1))]}"
-                        is_bl="${anom_bl[$((tok - 1))]}"
                     else
                         resolved_ip="$tok"
                     fi
-                    _edge_run_ui --edge-unban "$resolved_ip" && log_ok "已解除动态封禁: ${resolved_ip}"
-                    if [[ "$is_bl" == "1" ]]; then
-                        _edge_run_ui --bl del "$resolved_ip" || true
-                        log_info "若 ${resolved_ip} 命中黑名单中的 /24 网段，请前往 [4] 访问控制 -> [1] 黑名单管理移除对应网段。"
-                    fi
+                    _edge_run_ui --edge-unban "$resolved_ip"
                 done
                 ;;
             4)
@@ -585,12 +582,10 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                 local scope_choice=""
                 prompt_input "选择豁免范围" "1" scope_choice
                 prompt_input "有效天数（直接回车为永久有效）" "" days
-                local tok resolved_ip is_bl
+                local tok resolved_ip
                 for tok in $pick; do
-                    is_bl="0"
                     if [[ "$tok" =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#anom_ips[@]} )); then
                         resolved_ip="${anom_ips[$((tok - 1))]}"
-                        is_bl="${anom_bl[$((tok - 1))]}"
                     else
                         resolved_ip="$tok"
                     fi
@@ -601,9 +596,6 @@ for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
                     fi
                     if _edge_run_ui "${wl_args[@]}"; then
                         log_ok "已加入来源白名单并同步生效: ${resolved_ip}"
-                        if [[ "$is_bl" == "1" ]]; then
-                            _edge_run_ui --bl del "$resolved_ip" || true
-                        fi
                     fi
                 done
                 ;;
@@ -807,7 +799,7 @@ PY
                 edge_cli --sync-drop
                 edge_cli --edge-migrate --commit
                 edge_cli --sync-whitelist
-                systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer
+                systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer vpskit-blacklist-auto.timer
                 edge_cli --edge-audit
                 log_ok "08-edge 边缘防护已全部激活并通过审计！"
                 return 0
@@ -826,7 +818,7 @@ PY
     echo "    3) 启用日志轮转、内核表、DROP 情报与切流:"
     echo "       sudo systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service"
     echo "       sudo vpskit --sync-drop && sudo vpskit --edge-migrate --commit && sudo vpskit --sync-whitelist"
-    echo "       sudo systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer"
+    echo "       sudo systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer vpskit-blacklist-auto.timer"
 }
 
 # 子面板 [6]: 迁移与受控回滚（循环操作，高危操作需 YES / FORCE）
@@ -944,22 +936,23 @@ _edge_menu_bl() {
     local op target days note idx
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 黑名单管理" \
-            "内核 prerouting 全端口静默丢弃；自动拉黑已排除正常访问与 s-ui 活跃客户端段。" \
+            "白名单优先于内核黑名单。正常访问保护整个网段，明确入侵仍可触发单 IP 封禁。" \
             "vpskit --bl <list|add|del|suggest|auto|clear-auto|sync>"
         local timer_state="${C_YELLOW}未启用${C_RESET}"
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-            timer_state="${C_GREEN}已启用（每天 04:15 自动拉黑，封 30 天并清过期）${C_RESET}"
+            timer_state="${C_GREEN}已启用（每 10 分钟自动拉黑，封 30 天并清过期）${C_RESET}"
         fi
         printf '  定时自动拉黑 : %b\n\n' "$timer_state"
         _edge_run_ui --bl list || true
         echo ""
         echo "  [1] 手工拉黑 IP / 网段"
-        echo "  [2] 自动拉黑高危 /24 (先预览，需输入 YES)"
-        echo "  [3] 挑选高危 /24 网段"
-        echo "  [4] 移除黑名单条目"
+        echo "  [2] 自动拉黑高危网段和单 IP（先预览，需输入 YES）"
+        echo "  [3] 挑选高危 /24 或 /64 网段"
+        echo "  [4] 移除黑名单条目（24 小时内免于自动拉黑）"
         echo "  [5] 清空全部自动项 (需输入 YES)"
-        echo "  [6] 开关每日定时自动拉黑"
+        echo "  [6] 开关 10 分钟定时自动拉黑"
         echo "  [7] 立即同步至内核"
+        echo "  [8] 仅自动拉黑高危网段（先预览，需输入 YES）"
         echo "  [0] 返回上级"
         echo ""
         op="" target="" days="" note="" idx=""
@@ -979,21 +972,21 @@ _edge_menu_bl() {
                 fi
                 _edge_run_ui "${args[@]}" && log_ok "已加入黑名单并生效。"
                 ;;
-            2|auto)
-                log_info "正在预览拟自动拉黑的高危 /24 网段..."
-                _edge_run_ui --bl auto --hours 24 --min-ips 5 --days 30 --dry-run || continue
+            2|auto|8)
+                local -a auto_args=(--bl auto --hours 24 --min-ips 4 --days 30)
+                [[ "$op" == "8" ]] && auto_args+=(--no-single-ip)
+                _edge_run_ui "${auto_args[@]}" --dry-run || continue
                 echo ""
-                log_warn "批量拉黑 /24 属高影响操作，日常优先用 [1] 单条拉黑或 [3] 人工挑选。"
                 if prompt_confirm_yes "确认执行以上自动拉黑"; then
-                    _edge_run_ui --bl auto --hours 24 --min-ips 5 --days 30 && log_ok "自动拉黑执行完成。"
+                    _edge_run_ui "${auto_args[@]}" && log_ok "自动拉黑执行完成。"
                 else
                     log_info "已取消自动拉黑。"
                 fi
                 ;;
             3|suggest)
-                local hours="24" min_ips="5" sug_json="" pick=""
+                local hours="24" min_ips="4" sug_json="" pick=""
                 prompt_input "统计近多少小时日志" "24" hours
-                prompt_input "同 /24 至少包含多少个不同恶意 IP" "5" min_ips
+                prompt_input "同 /24 或 /64 的不同恶意 IP 数量阈值" "4" min_ips
                 _edge_run_ui --bl suggest --hours "$hours" --min-ips "$min_ips" || continue
                 sug_json="$(edge_cli --bl suggest --hours "$hours" --min-ips "$min_ips" --json 2>/dev/null || echo '[]')"
                 local -a sug_cidrs=()
@@ -1017,7 +1010,7 @@ _edge_menu_bl() {
                 fi
                 local cidr_item
                 for cidr_item in "${selected_cidrs[@]}"; do
-                    _edge_run_ui --bl add "$cidr_item" --note "高危/24扫段" || true
+                    _edge_run_ui --bl add "$cidr_item" --note "manual-scan-subnet" || true
                 done
                 ;;
             4|del)
@@ -1035,7 +1028,7 @@ _edge_menu_bl() {
                 for i in "${!bl_items[@]}"; do
                     printf '    [%d] %s\n' "$((i + 1))" "${bl_items[$i]}"
                 done
-                prompt_input "输入要移除的序号或 IP/CIDR（回车取消）" "" idx
+                prompt_input "输入序号或 IP/CIDR（无单 IP 条目时会移除覆盖它的网段，回车取消）" "" idx
                 [[ -n "$idx" ]] || continue
                 if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#bl_items[@]} )); then
                     target="${bl_items[$((idx - 1))]}"
@@ -1054,16 +1047,15 @@ _edge_menu_bl() {
                 ;;
             6|timer)
                 if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-                    if prompt_confirm "当前每日定时自动拉黑已启用，是否关闭？" "n"; then
-                        systemctl disable --now vpskit-blacklist-auto.timer 2>/dev/null || true
-                        log_ok "已关闭 vpskit-blacklist-auto.timer。"
+                    if prompt_confirm "是否关闭 10 分钟定时自动拉黑？" "n"; then
+                        systemctl disable --now vpskit-blacklist-auto.timer && log_ok "已关闭 vpskit-blacklist-auto.timer。"
                     fi
-                else
-                    install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/
-                    install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/
-                    systemctl daemon-reload
-                    systemctl enable --now vpskit-blacklist-auto.timer
-                    log_ok "已开启每天 04:15 定时自动拉黑（vpskit-blacklist-auto.timer）。"
+                elif prompt_confirm_yes "确认开启每 10 分钟自动拉黑单 IP 与高危网段"; then
+                    install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/ &&
+                        install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/ &&
+                        systemctl daemon-reload &&
+                        systemctl enable --now vpskit-blacklist-auto.timer &&
+                        log_ok "已开启每 10 分钟定时自动拉黑。"
                 fi
                 ;;
             7|sync)

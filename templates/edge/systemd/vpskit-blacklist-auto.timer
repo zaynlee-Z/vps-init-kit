@@ -1,9 +1,9 @@
 [Unit]
-Description=Daily auto-blacklist of high-risk /24 scan subnets
+Description=Near-real-time auto-blacklist of malicious IPs and high-risk scan subnets
 
 [Timer]
-OnCalendar=*-*-* 04:15:00
-RandomizedDelaySec=10m
+OnCalendar=*:0/10
+RandomizedDelaySec=30s
 Persistent=true
 
 [Install]

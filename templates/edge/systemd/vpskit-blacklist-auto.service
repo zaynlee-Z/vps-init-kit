@@ -1,8 +1,8 @@
 [Unit]
-Description=VPSKit daily auto-blacklist high-risk /24 scan subnets
+Description=VPSKit near-real-time auto-blacklist malicious IPs and scan subnets
 Requires=vpskit-edge-nft.service
 After=vpskit-edge-nft.service docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/vpskit --bl auto --hours 24 --min-ips 5 --days 30
+ExecStart=/usr/local/bin/vpskit --bl auto --hours 24 --min-ips 4 --days 30

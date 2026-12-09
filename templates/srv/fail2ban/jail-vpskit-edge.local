@@ -10,6 +10,23 @@ mode = aggressive
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 action = vpskit-edge[kind=ssh]
+maxretry = 3
+findtime = 10m
+bantime = 24h
+bantime.increment = true
+bantime.maxtime = 4w
+
+[sshd-intrusion]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = systemd
+filter = sshd-intrusion
+action = vpskit-edge[kind=recidive]
+maxretry = 1
+findtime = 10m
+bantime = 7d
+bantime.increment = true
+bantime.maxtime = 4w
 
 [npmplus-guard]
 enabled = true
@@ -18,9 +35,9 @@ backend = auto
 filter = npmplus-guard
 action = vpskit-edge[kind=guard]
 logpath = /srv/logs/npmplus/*access.log
-maxretry = 10
+maxretry = 3
 findtime = 2m
-bantime = 12h
+bantime = 24h
 bantime.increment = true
 bantime.maxtime = 4w
 
@@ -31,9 +48,9 @@ backend = auto
 filter = npmplus-tls-scan
 action = vpskit-edge[kind=guard]
 logpath = /srv/logs/npmplus/error.log
-maxretry = 6
-findtime = 1m
-bantime = 12h
+maxretry = 2
+findtime = 2m
+bantime = 24h
 bantime.increment = true
 bantime.maxtime = 4w
 
@@ -60,14 +77,38 @@ maxretry = 15
 findtime = 20s
 bantime = -1
 
+[ufw-trap-scan]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = systemd
+filter = ufw-trap-scan
+action = vpskit-edge[kind=recidive]
+maxretry = 1
+findtime = 10m
+bantime = 7d
+bantime.increment = true
+bantime.maxtime = 4w
+
 [ufw-port-scan]
 enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = ufw-port-scan
 action = vpskit-edge[kind=portscan]
-maxretry = 15
-findtime = 24h
+maxretry = 2
+findtime = 10m
+bantime = 7d
+bantime.increment = true
+bantime.maxtime = 4w
+
+[ufw-udp-scan]
+enabled = true
+ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
+backend = systemd
+filter = ufw-udp-scan
+action = vpskit-edge[kind=portscan]
+maxretry = 4
+findtime = 10m
 bantime = 7d
 bantime.increment = true
 bantime.maxtime = 4w
@@ -80,7 +121,7 @@ filter = npmplus-slow-scan
 action = vpskit-edge[kind=recidive]
 logpath = /srv/logs/npmplus/*access.log
           /srv/logs/npmplus/error.log
-maxretry = 30
+maxretry = 6
 findtime = 24h
 bantime = -1
 
@@ -91,6 +132,6 @@ backend = auto
 filter = vpskit-recidive
 action = vpskit-edge[kind=recidive]
 logpath = /var/log/fail2ban.log
-maxretry = 3
+maxretry = 2
 findtime = 7d
 bantime = -1
