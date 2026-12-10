@@ -36,6 +36,7 @@ source "${VPSKIT_ROOT}/lib/common.sh"
 source "${VPSKIT_ROOT}/lib/detect.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/backup.sh"
+source "${VPSKIT_ROOT}/lib/ssh_transaction.sh"
 
 # 加载业务模块
 # shellcheck disable=SC1091
@@ -84,6 +85,7 @@ CLI_PUBKEY=""
 CLI_PUBKEY_GITHUB=""
 CLI_CREATE_USER=""
 CLI_SSH_USER=""
+CLI_ROOT_RESCUE_PUBKEY=""
 CLI_SSH_MANAGE_USER=""
 CLI_SSH_PASSWORD_LOCK="false"
 CLI_PERMIT_ROOT=""
@@ -125,6 +127,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --edge-render [--root DIR] [--config JSON]  只渲染边缘组件，可在空目录预览
   --edge-restore | --sync-drop | --sync-whitelist
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
+                                              收尾前按清单使用 --edge-unban IP 解封永久票据
+                                              --force 强制卸表并保留交接清单与核验结果
   --edge-probe | --edge-check-ports | --edge-check-logs
                                               C2 候选探针、容器端口与脱敏日志覆盖核验
   --site list | add HOST [--role api|sub|status] | del HOST
@@ -137,7 +141,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               建议高危 IPv4 /24 与 IPv6 /64 网段
   --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--dry-run] [--no-single-ip]
                                               单 IP 与网段各限 --max-add 条。--no-single-ip 仅拉黑网段
-                                              需要可读的 NPMplus access.log；至少回溯 24 小时的 Web 正常访问
+                                              核验保护清单和日志，排除正常 Web 访问、SSH 成功登录和在线 SSH 来源
   --geo <list|allow-only|deny|allow|reset>    管理地区放行与封禁策略并校验同步
   --geo set-deny CC [CC...]                  整体替换地区黑名单并运行探针
   --edge-audit | --edge-bans | --edge-unban [self|<IP>|all]
@@ -145,8 +149,12 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               解封的 IP 及其所属自动聚合网段 24 小时内免于自动拉黑
   --edge-unban IP --whitelist [--days 7] [--note TEXT] [--exempt]
                                               发布并核验白名单后解封；--exempt 同时豁免公网 Web 的 DROP 情报
-  --edge-upgrade                              在线升级边缘规则、NPMplus 脱敏日志及 Shield 控制台
+  --edge-ticket ban KIND IP SECONDS [START] [--jail NAME]
+  --edge-ticket unban KIND IP [--jail NAME]    Fail2ban 内部动作，按 jail 更新票据
+  --edge-upgrade                              预检并升级边缘规则、NPMplus、Shield 和同步定时器，失败后可重跑
+                                              同步受管管理端口绑定。维护窗口重建容器后应用
   --shield <start|stop|status|audit>          管理 Shield 本地 Unix socket 控制台与权限审计
+                                              status / audit 显示 NPMplus 日志采集缺口
   --shield proxy-config [--origin https://ops-kit.<domain>] [--proxy-uid 20010] [--proxy-gid GID]
                                               手工配置受信代理；省略 origin 时读取 /srv 主域名
                                               GID 默认同 UID，自定义 GID 自动加入服务附加组
@@ -157,6 +165,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --shield <serve|broker> --help              查看前台服务及 Unix socket 参数
   --panel <init|reset-pw|reset-2fa|unlock [IP]>
                                               快捷执行 Shield SSH 注册、重置密码、重置双因素或解锁
+                                              已注册时，init/enroll 默认沿用现有密码与 2FA
   --panel <status|start|stop|audit|proxy-config|rollback --yes>
                                               透传 Shield 服务管理命令；交互入口为主菜单 [s]
   --diagnose [self|<IP>] | --edge-diagnose [self|<IP>]
@@ -164,10 +173,10 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --anomalies [--hours 24] [--top 20]         查看 SSH、NPMplus、UFW、Reality 与高危 /24 或 /64 网段
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
-  --backup-srv [output.tar.gz]              脱敏打包 /srv/{stacks,data,ops} 供跨机迁移（强制 0600，支持 --encrypt / --exclude-cpa-archive）
-  --restore-srv <archive>                   从跨机备份恢复 /srv，自动保留 UID/GID、锁定 0600 权限并更新 DERP_HOST 与防火墙规则
+  --backup-srv [output.tar.gz]              一致性备份 /srv，恢复容器后原子发布 0600 归档（支持 --encrypt / --exclude-cpa-archive）
+  --restore-srv <archive>                   预检归档和 net_core 后恢复 /srv，验收失败自动恢复原目录
   --edge-init-from-srv                      向导：自动探测主机公网网卡/IP 与 /srv/ops/ports.env 生成 edge.json 并安装 systemd 单元
-  --cpa-plugins                             宿主机安全拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件与归档器
+  --cpa-plugins                             校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | edge | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
@@ -177,11 +186,14 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --npm-repair [--rebuild]                  NPMplus 异常自愈：清理残留 Socket 并重启（--rebuild 重建边缘加固镜像并同步策略）
   --live [sources] [--ip IP] [--deny-only] [--raw]
                                             实时入站请求监控：从进入时刻起捕获 ssh/npm/sui/f2b/fw/cpa/derp 等新事件
+                                            NPMplus 始终仅显示脱敏字段
   --passwd-root                            交互式修改 root 密码（su - 使用，SSH 公钥认证不变）
   --passwd-ssh-user [username] [--lock]      设置/修改/锁定本地密码（默认受管 SSH 用户）
   --rename-ssh-user <username>              安全重命名或切换 SSH 专用用户
   --ssh-user-manage                        SSH 用户与密码管理菜单
+  --ssh-rollback                           立即回滚当前待确认的 SSH 加固事务（默认 180 秒自动回滚）
   --audit                                   运行深度安全与 /srv 架构合规审计（检测野生监听进程、双栈防绕过、权限与内网 IP）
+                                            审计出现 FAIL 时退出码为 1
   --allow-docker-port <port[/tcp|/udp]>     通过 UFW 放行 Docker 容器内部目标端口公网访问 (如 80/tcp)
   --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行
   --list-backups                            查看快照、归档、.bak 与留存配额
@@ -189,15 +201,16 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --keep <N>                               配合 --prune-backups：保留 N 个配置快照
   --keep-archives <M>                      配合 --prune-backups：保留 M 个 /srv 归档
   --dry-run                                配合 --prune-backups：仅打印清理清单
-  --rollback [snapshot_dir]                 回滚配置快照（不填路径则回滚最新一次快照）
-  --install-cli                             将工具箱安装至 /opt/vps-init-kit 并注册全局命令 'vpskit'
-  --self-update                             从 origin/main 拉取最新工具箱代码并刷新全局命令 'vpskit'
+  --rollback [snapshot_dir]                 回滚受管备份根目录内的配置快照（不填路径则回滚最新快照）
+  --install-cli                             首次安装到 /opt/vps-init-kit，或从该目录注册全局命令
+  --self-update                             校验 origin/main 候选后原子更新干净安装，保留上一版
   -h, --help                                显示本帮助信息
 
 参数选项:
   --ssh-port <1-65535>                      指定新的 SSH 端口 (默认: ${DEFAULT_SSH_PORT})
   --pubkey "<ssh-ed25519 ...>"              直接传入 SSH 公钥字符串
   --pubkey-github <username>                从 https://github.com/<username>.keys 自动拉取公钥
+  --root-rescue-pubkey "<ssh-ed25519 ...>"   为 Tailscale/回环 root 登录提供独立救援公钥（输出 SHA256 指纹）
   --ssh-user <username>                     专用 SSH 用户 (默认: ${DEFAULT_SSH_USER})，仅可通过 su - 提权
   --create-user <username>                  --ssh-user 的兼容别名
   --ssh-logs                                查看 SSH 连接、拒绝探测与 su/sudo 日志
@@ -207,6 +220,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --docker-mirror <auto|official|cn>        Docker 软件源模式 (默认: auto 自动探测国内外)
   --komari-endpoint <https://...>           Komari 主控面板地址（传入后自动部署 Komari Zig Agent）
   --komari-token <TOKEN>                    Komari 节点鉴权 Token
+                                            固定版本使用 KOMARI_ZIG_INSTALL_REF 和 KOMARI_ZIG_INSTALL_SHA256
+                                            Go 探针替换使用同一版本及 KOMARI_ZIG_REPLACE_SHA256
   --komari-enable-web-ssh                   允许 Komari 探针开启 Web SSH（默认自动禁用以保证安全）
   --komari-ignore-cert                      允许 Komari 探针忽略自签名/不安全证书
   --srv-domain <example.com>                预渲染 /srv Nginx 与 s-ui 片段所用的主域名
@@ -216,7 +231,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --exclude-cpa-archive                     配合 --backup-srv 使用：排除大体积 03-cpa 会话归档库 (archive.sqlite*)
   --encrypt                                 配合 --backup-srv 使用：使用 GPG AES-256 对称密码加密归档包
   -y, --yes, --non-interactive              非交互模式运行（使用默认值/CLI参数）
-  --skip-ssh-confirm                        跳过改 SSH 端口后的人工新窗口确认门禁（仅限确信安全组已放行时使用）
+  --skip-ssh-confirm                        保留监听端口时跳过人工门禁；SSH 端口迁移必须交互确认
   --force-os                                在非 Debian 13 (trixie) 系统上强制放行运行
 
 示例:
@@ -236,7 +251,7 @@ parse_args() {
     local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-logs|--prune-backups)
+            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
                 action_count=$((action_count + 1)) ;;
         esac
         case "$1" in
@@ -410,6 +425,12 @@ parse_args() {
                 CLI_PUBKEY_GITHUB="${2:-}"
                 shift 2
                 ;;
+            --root-rescue-pubkey)
+                CLI_ROOT_RESCUE_PUBKEY="${2:-}"
+                [[ -n "$CLI_ROOT_RESCUE_PUBKEY" && "$CLI_ROOT_RESCUE_PUBKEY" != -* ]] ||
+                    die "--root-rescue-pubkey 需要提供独立的 OpenSSH 公钥"
+                shift 2
+                ;;
             --passwd-root)
                 ACTION_MODE="passwd-root"
                 shift
@@ -436,6 +457,10 @@ parse_args() {
                 ;;
             --ssh-user-manage)
                 ACTION_MODE="ssh-user-manage"
+                shift
+                ;;
+            --ssh-rollback)
+                ACTION_MODE="ssh-rollback"
                 shift
                 ;;
             --ssh-logs)
@@ -547,7 +572,7 @@ run_full_init() {
     log_info "即将开始 Debian 13 标准开荒全流程（保守清理 -> 基础环境/BBR/Swap -> Docker -> SSH & UFW/Fail2ban -> Komari Zig Agent）"
     run_module_clean
     run_module_base
-    run_module_docker
+    run_module_docker || return 1
     # 模块 04 内部已协同调度模块 05（先开 UFW 新旧端口 -> 重载 SSH -> 新终端门禁验证 -> 撤旧端口 & 启 Fail2ban）
     run_module_security "true"
     run_module_komari_init
@@ -556,48 +581,37 @@ run_full_init() {
 }
 
 # 安装全局命令 vpskit
-install_global_cli() {
+install_global_cli() (
     require_root
-    local target_dir="/opt/vps-init-kit"
+    local target_dir="/opt/vps-init-kit" stage=""
     if [[ "$VPSKIT_ROOT" != "$target_dir" ]]; then
-        install -d -m 0700 -o root -g root "$target_dir"
-        cp -a "${VPSKIT_ROOT}/." "$target_dir/"
+        if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+            die "安装目录 ${target_dir} 已存在。请从该目录注册命令，或先备份原目录与 config/local.conf 后手动迁移。"
+        fi
+        stage="$(mktemp -d -- "${target_dir}.install.XXXXXXXX")" || return 1
+        trap 'rm -rf -- "$stage"' EXIT
+        cp -a "${VPSKIT_ROOT}/." "$stage/" &&
+            bash -n "$stage/vpskit.sh" &&
+            chmod 0700 "$stage" && chmod +x "$stage/vpskit.sh" || return 1
+        mv --no-clobber -T -- "$stage" "$target_dir" || return 1
+        [[ ! -d "$stage" ]] || die "安装目录已由其他进程创建，请检查后重试。"
     fi
-    chown root:root "$target_dir"
-    chmod 0700 "$target_dir"
-    chmod +x "${target_dir}/vpskit.sh"
-    ln -sfn "${target_dir}/vpskit.sh" /usr/local/bin/vpskit
-    log_ok "已安装至 ${target_dir}，现在你可以在任意位置直接输入 'sudo vpskit' 启动工具箱！"
-}
+    ln -sfnT "$target_dir/vpskit.sh" /usr/local/bin/vpskit || return 1
+    log_ok "已注册 ${target_dir}/vpskit.sh，可通过 sudo vpskit 启动。"
+)
 
 # 一键自更新工具箱代码并刷新全局命令 (--self-update)
 self_update_toolbox() {
     require_root
     log_step "更新 vps-init-kit 工具箱与全局命令"
-    command -v git >/dev/null 2>&1 || die "未检测到 git，无法在线自更新。"
-    if ! git -C "$VPSKIT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        die "当前目录 (${VPSKIT_ROOT}) 不是 Git 仓库，无法执行 --self-update。"
-    fi
-    if ! git -C "$VPSKIT_ROOT" diff --quiet || ! git -C "$VPSKIT_ROOT" diff --cached --quiet; then
-        log_warn "检测到 ${VPSKIT_ROOT} 存在未提交的本地修改，已中止自更新以免覆盖改动。"
-        git -C "$VPSKIT_ROOT" status --short
-        return 1
-    fi
-    local cur_branch
-    cur_branch="$(git -C "$VPSKIT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
-    log_info "正在从 origin 拉取最新 main 分支..."
-    git -C "$VPSKIT_ROOT" fetch origin main
-    if [[ "$cur_branch" != "main" ]]; then
-        log_info "当前分支为 ${cur_branch:-detached}，正在切换至 main..."
-        git -C "$VPSKIT_ROOT" checkout main
-    fi
-    git -C "$VPSKIT_ROOT" pull --ff-only origin main
-    chmod +x "${VPSKIT_ROOT}/vpskit.sh"
-    ln -sfn "${VPSKIT_ROOT}/vpskit.sh" /usr/local/bin/vpskit
-    local latest_commit
-    latest_commit="$(git -C "$VPSKIT_ROOT" log -1 --oneline 2>/dev/null || echo "unknown")"
-    log_ok "工具箱已更新至最新代码: ${latest_commit}"
-    log_info "若本次更新包含边缘防火墙/Fail2ban 规则变更，请按需运行: sudo vpskit --edge-upgrade"
+    local repo
+    source "${VPSKIT_ROOT}/bootstrap.sh"
+    bootstrap_check_checkout "$VPSKIT_ROOT" || return 1
+    repo="$(git -C "$VPSKIT_ROOT" remote get-url origin)" || return 1
+    bootstrap_sync_checkout "$VPSKIT_ROOT" "$repo" main || return 1
+    ln -sfnT "$VPSKIT_ROOT/vpskit.sh" /usr/local/bin/vpskit || return 1
+    log_ok "工具箱已更新至 $(git -C "$VPSKIT_ROOT" log -1 --oneline)"
+    log_info "若本次更新包含边缘防护变更，可运行 sudo vpskit --edge-upgrade。"
 }
 
 # 检测本机是否已完成过开荒/加固初始化（用于主菜单防误触二次确认）
@@ -689,8 +703,8 @@ backup_and_migration_menu() {
         b_choice=""
         prompt_input "请选择操作" "0" b_choice
         case "$b_choice" in
-            1) srv_backup_archive ;;
-            2) srv_restore_archive ;;
+            1) srv_backup_archive || log_warn "/srv 备份未完成，请查看上方错误。" ;;
+            2) srv_restore_archive || log_warn "/srv 恢复未完成，请查看上方错误。" ;;
             3) backup_list_snapshots ;;
             4) backup_prune ;;
             5) backup_prune "" "" "" true ;;
@@ -737,7 +751,11 @@ new_server_init_menu() {
             5) _confirm_interactive_system_action "SSH 密钥与端口安全加固" && run_module_security "true" ;;
             6) _confirm_interactive_system_action "UFW 防火墙与 Fail2ban" && run_module_firewall ;;
             7) run_module_srv_stacks ;;
-            8) edge_init_from_srv_wizard || true ;;
+            8)
+                if ! edge_init_from_srv_wizard; then
+                    log_warn "边缘初始化未完成，请查看上方提示。"
+                fi
+                ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${init_choice}" ;;
         esac
@@ -916,7 +934,7 @@ main() {
                 srv|07)      run_module_srv_stacks ;;
                 edge|08)     run_module_edge_menu ;;
                 status|99)   run_module_status ;;
-                audit)       run_module_security_audit ;;
+                audit)       trap - ERR; run_module_security_audit ;;
                 *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
             esac
             ;;
@@ -935,6 +953,10 @@ main() {
         ssh-user-manage)
             require_root
             ssh_manage_users_menu
+            ;;
+        ssh-rollback)
+            require_root
+            ssh_rollback_pending
             ;;
         ssh-logs)
             require_root
@@ -980,6 +1002,7 @@ main() {
             ;;
         audit)
             require_root
+            trap - ERR
             run_module_security_audit
             ;;
         allow-docker-port)

@@ -16,7 +16,10 @@ IS_CN_NET="false"
 PUBLIC_IPV4=""
 PUBLIC_IPV6=""
 CURRENT_SSH_PORT="22"
+CURRENT_SSH_PORTS=(22)
+SSH_LISTENING_PORTS=()
 SSH_SOCKET_ACTIVE="false"
+SSH_SOCKET_ENABLED=""
 
 # 检测操作系统与 Debian 13 (Trixie) 兼容性
 detect_os() {
@@ -84,24 +87,52 @@ detect_network() {
 
 # 检测当前 SSH 实际监听端口与 systemd ssh.socket 状态
 detect_ssh_state() {
-    if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-        SSH_SOCKET_ACTIVE="true"
-    else
-        SSH_SOCKET_ACTIVE="false"
+    SSH_SOCKET_ACTIVE=false
+    SSH_SOCKET_ENABLED="$(systemctl is-enabled ssh.socket 2>/dev/null || true)"
+    local socket_listen="" socket_ports="" live="" configured="" port
+    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        SSH_SOCKET_ACTIVE=true
+        # Listen is the effective ListenStream list, including generated drop-ins.
+        socket_listen="$(systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
+        socket_ports="$(awk '{for (i=2; i<=NF; i++) if ($i == "(Stream)") {
+            addr=$(i-1); sub(/^.*:/, "", addr); if (addr ~ /^[0-9]+$/) print addr
+        }}' <<< "$socket_listen")"
+        if [[ -z "$socket_ports" ]]; then
+            socket_ports="$(systemctl cat ssh.socket 2>/dev/null | awk '
+                /^[[:space:]]*ListenStream[[:space:]]*=/ {
+                    sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, "")
+                    if (!$0) delete ports
+                    else { sub(/^.*:/, ""); if (/^[0-9]+$/) ports[$0]=1 }
+                }
+                END {for (port in ports) print port}' || true)"
+        fi
     fi
+    if command -v ss >/dev/null 2>&1; then
+        live="$(ss -tlnp 2>/dev/null | awk -v socket="$socket_ports" '
+            BEGIN { n=split(socket, ports); for (i=1; i<=n; i++) ssh_socket[ports[i]]=1 }
+            $1 == "LISTEN" {
+                port=$4; sub(/^.*:/, "", port)
+                if (port ~ /^[0-9]+$/ && ($0 ~ /"sshd(-session)?"/ ||
+                    (port in ssh_socket && ($0 ~ /"systemd"/ || NF == 5)))) print port
+            }' || true)"
+    fi
+    # An active socket also supplies listener information when ss hides process details.
+    SSH_LISTENING_PORTS=()
+    while IFS= read -r port; do
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && is_valid_port "$port" || continue
+        SSH_LISTENING_PORTS+=("$port")
+    done < <(printf '%s\n%s\n' "$live" "$socket_ports" | awk 'NF && !seen[$0]++')
 
-    local detected_port=""
-    if command -v sshd >/dev/null 2>&1; then
-        detected_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || true)"
+    CURRENT_SSH_PORTS=("${SSH_LISTENING_PORTS[@]}")
+    if (( ${#CURRENT_SSH_PORTS[@]} == 0 )); then
+        configured="$(sshd -T 2>/dev/null | awk '$1 == "port" && !seen[$2]++ {print $2}' || true)"
+        while IFS= read -r port; do
+            [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && is_valid_port "$port" || continue
+            CURRENT_SSH_PORTS+=("$port")
+        done <<< "$configured"
     fi
-    if [[ -z "$detected_port" ]] && command -v ss >/dev/null 2>&1; then
-        detected_port="$(ss -tlnp 2>/dev/null | awk '/sshd/ {match($4, /:[0-9]+$/); if (RSTART) {print substr($4, RSTART+1); exit}}' || true)"
-    fi
-    if is_valid_port "${detected_port:-}"; then
-        CURRENT_SSH_PORT="$detected_port"
-    else
-        CURRENT_SSH_PORT="22"
-    fi
+    CURRENT_SSH_PORTS=("${CURRENT_SSH_PORTS[@]:-22}")
+    CURRENT_SSH_PORT="${CURRENT_SSH_PORTS[0]}"
 }
 
 # 检测常见云厂商监控/遥测 Agent（仅探测汇报，保守模式下不强删）

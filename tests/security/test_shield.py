@@ -4,6 +4,7 @@ import asyncio
 from contextlib import closing
 import configparser
 from datetime import datetime, timezone
+import fcntl
 import gzip
 from html.parser import HTMLParser
 import ipaddress
@@ -33,7 +34,7 @@ import shield_cli
 import shield_lifecycle as lifecycle
 from edge_access_log import LEGACY_FORMAT, SERVICE_FORMAT, NPM_ACCESS_LOG
 from shield_auth import Auth, AuthError, Locked, new_seed, otpauth_uri, totp, totp_counter
-from shield_broker import Broker, BrokerClient, RPCError
+from shield_broker import Broker, BrokerClient, RPCError, compliance
 from shield_collector import Broadcast, Collector, FileSource, JournalSource, parse_event
 from shield_geo import CountryDB, CountryLookup, MARKER
 from shield_http import HTTPServer, SECURITY
@@ -318,6 +319,12 @@ class AuthTests(Workspace, unittest.TestCase):
     def factor(self):
         return self.auth.factor(self.login(), totp(SEED, self.clock()), *self.identity)
 
+    def test_database_rejects_duplicate_enrollment_without_changing_credentials(self):
+        with self.assertRaisesRegex(ValueError, "already enrolled"):
+            self.auth.enroll("different-password", b"x" * 20)
+        self.assertTrue(self.factor()["session"])
+        self.assertEqual(self.auth.ssh_status()["recovery_remaining"], 8)
+
     def test_totp_rfc_replay_and_hashed_recovery(self):
         self.assertEqual(totp(SEED, 59), "287082")
         self.assertEqual(totp(SEED, 1111111109), "081804")
@@ -468,6 +475,36 @@ class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
             stream.write("\n" + "x" * 8193 + record)
         self.assertEqual(await self.collector.poll(), 1)
         self.assertEqual(await self.collector.poll(), 0)
+        self.assertEqual(self.collector.collector_gaps, {"unparsed_npm_lines": 1})
+
+    async def test_npm_rotations_dynamic_discovery_and_collector_gaps(self):
+        def sources():
+            files, gaps = shield_cli.http_sources(self.root, timezone.utc)
+            return [file for file in files if file.source.startswith("npm")], gaps
+
+        collector = Collector(self.store, [], self.broadcast, refresh_sources=sources)
+        self.assertEqual(await collector.poll(), 0)
+        self.assertEqual(collector.collector_gaps, {"missing_npm_access_log": 1})
+        self.path.write_text(access_line(self.clock()).replace(" service=", " svc="))
+        date = datetime.fromtimestamp(self.clock(), timezone.utc).strftime("%d/%b/%Y:%H:%M:%S %z")
+        (self.root / "fallback_access.log.2026-12-08").touch()
+        with gzip.open(self.root / "proxy-host-2_access.log.1.gz", "wt") as log:
+            log.write(f'[{date}] sub.example {PEER} 0.001 "GET /sub/path-only-token HTTP/2.0" 302 5\n')
+        (self.root / "proxy-host-1_access.log").write_bytes(b'unknown request /sub/path-only-token\n\xff\n')
+        # A valid gzip header followed by an invalid deflate block.
+        (self.root / "proxy-host-3_access.log.1.gz").write_bytes(bytes.fromhex("1f 8b 08 00 00 00 00 00 00 ff 07"))
+        (self.root / "proxy-host-3_access.log").write_text(access_line(self.clock(), code=204))
+        with self.broadcast.subscribe() as queue:
+            self.assertEqual(await collector.poll(), 3)
+            self.assertNotIn("path-only-token", repr([queue.get_nowait() for _ in range(3)]))
+        expected = {"unparsed_npm_lines": 2, "uncovered_npm_access_files": 1, "unreadable_npm_streams": 1}
+        self.assertEqual(collector.collector_gaps, expected)
+        self.assertEqual(await collector.poll(), 0)
+        self.assertEqual(collector.collector_gaps, expected)
+        restarted = Collector(self.store, [], self.broadcast, refresh_sources=sources)
+        self.assertEqual(await restarted.poll(), 0)
+        self.assertEqual(restarted.collector_gaps, expected)
+        self.assertEqual({row["service"] for row in self.store.search()["items"]}, {"cpa-api", "unknown"})
 
     async def test_journal_cursor_moves_only_with_committed_events(self):
         source = JournalSource("sshd")
@@ -742,7 +779,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         _, _, data = await self.request("POST", "/api/step-up/unlock", {"code": totp(SEED, self.clock())}, headers)
         headers["X-Shield-Step-Up"] = data["data"]["token"]
 
-        def unban(addr, *, strict=False):
+        def unban(addr, *, strict=False, publish_locked=False):
             if strict:
                 raise RuntimeError("static blacklist synchronization failed")
 
@@ -750,7 +787,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         status, _, reply = await self.request("POST", "/api/operations/unban", {"ip": PEER}, headers)
         self.assertEqual(status, 409)
         self.assertEqual(reply["error"]["code"], "operation_failed")
-        self.edge.unban.assert_called_once_with(PEER, strict=True)
+        self.edge.unban.assert_called_once_with(PEER, strict=True, publish_locked=True)
         self.assertEqual(self.ledger.history()[0]["result"], "failed")
         self.assertTrue(self.ledger.verify_audit_chain())
 
@@ -818,6 +855,11 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checks["two_factor"]["state"], "pass")
         self.assertEqual(checks["audit_chain"]["state"], "pass")
         self.assertEqual(checks["storage"]["quota_bytes"], 10 * GIB)
+        self.http.collector = SimpleNamespace(last_errors={}, collector_gaps={"unparsed_npm_lines": 2})
+        for route in ("compliance", "status"):
+            status, _, reply = await self.request("GET", f"/api/{route}", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["data"]["collector_gaps"], {"unparsed_npm_lines": 2})
         self.ledger.record_operation("ban", PEER, "private-actor", "pending", details={"secret": "private-note"})
         status, _, reply = await self.request("GET", "/api/audit-log", headers=headers)
         self.assertEqual(status, 200)
@@ -980,6 +1022,62 @@ class IntegrationTests(Workspace, unittest.TestCase):
                 finally:
                     os.umask(previous)
 
+    def test_reenrollment_preserves_by_default_and_audits_each_explicit_reset(self):
+        cases = (
+            (False, [], None),
+            (True, [""], None),
+            (True, ["1"], None),
+            (True, ["4", ""], None),
+            (True, ["2", "YES"], "reset-password"),
+            (True, ["3", "YES"], "reset-2fa"),
+            (True, ["4", "YES"], "reset-credentials"),
+        )
+        for index, (tty, answers, action) in enumerate(cases):
+            with self.subTest(tty=tty, answers=answers, action=action):
+                root = self.root / f"case-{index}"
+                root.mkdir(mode=0o700)
+                auth_path, ledger_path = root / "auth.sqlite3", root / "ledger.sqlite3"
+                with closing(Auth(auth_path)) as auth:
+                    auth.enroll(PASSWORD, SEED)
+                    original_hash = auth._get("password")
+
+                def check_lock(auth):
+                    with (root / "ssh.lock").open() as handle:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return original_status(auth)
+
+                original_status = Auth.ssh_status
+                with (patch.object(shield_cli, "ROOT_DATA", root),
+                      patch.object(shield_cli, "private_root"),
+                      patch.object(shield_cli, "signing_key", return_value=KEY) as signing,
+                      patch.object(shield_cli.sys.stdin, "isatty", return_value=tty),
+                      patch.object(Auth, "ssh_status", check_lock),
+                      patch.object(shield_cli, "_password", return_value="updated-password") as password,
+                      patch.object(shield_cli, "enrollment_seed", return_value=(b"x" * 20, 123)) as seed,
+                      patch("builtins.input", side_effect=answers) as choose,
+                      patch("builtins.print") as output):
+                    shield_cli.ssh_action("enroll", SimpleNamespace())
+                output.assert_any_call("检测到本地已有 Shield 凭据，默认沿用现有密码与 2FA（日常升级无需重新初始化）")
+                self.assertEqual(choose.call_count, len(answers))
+                change_password = action in ("reset-password", "reset-credentials")
+                change_seed = action in ("reset-2fa", "reset-credentials")
+                self.assertEqual(password.call_count, int(change_password))
+                self.assertEqual(seed.call_count, int(change_seed))
+                with closing(Auth(auth_path)) as auth:
+                    self.assertEqual(auth._get("password") != original_hash, change_password)
+                    self.assertEqual(auth._get("seed"), (b"x" * 20 if change_seed else SEED).hex())
+                    self.assertEqual(auth._get("last_totp"), "123" if change_seed else "-1")
+                if action:
+                    signing.assert_called_once_with(create=False)
+                    with closing(Store(ledger_path, audit_key=KEY)) as ledger:
+                        self.assertTrue(ledger.verify_audit_chain())
+                        self.assertEqual([(row["action"], row["result"]) for row in ledger.audit_list()],
+                                         [("ssh." + action, "applied"), ("ssh." + action, "pending")])
+                else:
+                    signing.assert_not_called()
+                    self.assertFalse(ledger_path.exists())
+
     def test_ssh_enroll_keeps_root_data_private_under_shell_umask(self):
         root_data = self.root / "broker"
         uid = os.geteuid()
@@ -1067,6 +1165,52 @@ class IntegrationTests(Workspace, unittest.TestCase):
         self.assertIn('"ops-kit.example.org" admin;', maps)
         self.assertIn('"ops-kit.example.org" vpskit-shield;', maps)
         self.assertIn("):444$ guard;", maps)
+
+    def test_rescue_compliance_requires_active_shield_acl_and_socket_proxy(self):
+        edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.ops / "ports.env").write_text("SUI_NET_IP=172.22.0.20\n")
+        snippets = edge.ops / "nginx-snippets"
+        snippets.mkdir(exist_ok=True)
+        templates = ROOT / "templates/srv/nginx-snippets"
+        for name in ("admin-rescue-guard.conf", "admin-cpa-guard.conf", "admin-sui-guard.conf"):
+            (snippets / name).write_text((templates / name).read_text().replace("__SUI_NET_IP__", "172.22.0.20"))
+        guard = snippets / "admin-shield-guard.conf"
+        good = (templates / guard.name).read_text().replace("__SUI_NET_IP__", "172.22.0.20").replace(
+            "__SRV_DOMAIN__", "example.org")
+
+        def rescue():
+            items = compliance(edge, enrolled=True, verify=lambda: True)
+            return next(item["state"] for item in items if item["id"] == "rescue")
+
+        guard.unlink(missing_ok=True)
+        self.assertEqual(rescue(), "warn")
+        guard.write_text(good)
+        self.assertEqual(rescue(), "pass")
+        for broken in (
+            good.replace('$vpskit_peer = "172.22.0.20"', '$http_x_forwarded_for = "172.22.0.20"'),
+            good.replace('"172.22.0.20"', '"172.22.0.21"'),
+            good.replace('$vpskit_peer ~', '$http_x_forwarded_for ~'),
+            good.replace('    return 444;', '    # return 444;'),
+            good.replace('    proxy_pass ', '    # proxy_pass '),
+            good.replace('/run/vpskit-shield-http/http.sock:', '/run/other.sock:'),
+        ):
+            with self.subTest(broken=broken):
+                guard.write_text(broken)
+                self.assertEqual(rescue(), "warn")
+
+    def test_cli_audit_exposes_allowlisted_collector_status(self):
+        path = self.root / "collector-status.json"
+        path.write_text('{"missing_npm_access_log": 1, "unparsed_npm_lines": 2}')
+        path.chmod(0o600)
+        read = shield_cli.collector_status
+        with (patch.object(shield_cli, "service_user", return_value=SimpleNamespace(pw_uid=os.geteuid())),
+              patch.object(shield_cli, "collector_status", side_effect=lambda: read(path)),
+              patch.object(shield_cli, "audit", return_value={"http": "active"})):
+            self.assertEqual(shield_cli.service_status(chain=True)["collector_gaps"],
+                             {"missing_npm_access_log": 1, "unparsed_npm_lines": 2})
+            path.write_text('{"unparsed_npm_lines": "private value"}')
+            self.assertEqual(shield_cli.service_status()["collector_gaps"], {"collector_status_unavailable": 1})
 
     def test_gateway_render_proxy_config_and_rollback(self):
         ops = self.root / "srv/ops"
@@ -1226,6 +1370,8 @@ _edge_menu_shield
         self.assertEqual(env.read_text(), "SHIELD_NPM_TIMEZONE=Asia/Tokyo\n")
         self.assertEqual(stat.S_IMODE(stack_env.stat().st_mode), 0o600)
         host = ZoneInfo("Asia/Shanghai")
+        for name in ("access.log", "fallback_access.log", "error.log", "fallback_error.log"):
+            (self.root / name).touch()
         for direct, inherited, expected in (
             ("Asia/Tokyo", "UTC", "Asia/Tokyo"),
             (None, "Asia/Tokyo", "Asia/Tokyo"),
@@ -1233,10 +1379,10 @@ _edge_menu_shield
         ):
             with (patch("shield_cli.npm_timezone_name", return_value=direct),
                   patch.dict(os.environ, {"SHIELD_NPM_TIMEZONE": inherited})):
-                sources = shield_cli.http_sources(self.root, host)
-                self.assertEqual(sources[2].zone.key, expected)
-                self.assertEqual(sources[3].zone.key, expected)
-                self.assertIs(sources[4].zone, host)
+                sources, gaps = shield_cli.http_sources(self.root, host)
+                self.assertEqual(gaps, {})
+                self.assertEqual({source.zone.key for source in sources if source.source.startswith("npm")}, {expected})
+                self.assertIs(next(source.zone for source in sources if source.source == "fail2ban"), host)
         stack_env.write_text("TZ=UTC\n")
         self.assertTrue(install(self.root))
         self.assertEqual(env.read_text(), "SHIELD_NPM_TIMEZONE=UTC\n")
@@ -1368,7 +1514,7 @@ _edge_menu_shield
 
         with (
             patch.object(edge, "policy", side_effect=publish) as policy,
-            patch.object(edge, "unban", side_effect=lambda ip, *, strict: calls.append((ip, strict))) as unban,
+            patch.object(edge, "unban", side_effect=lambda ip, *, strict, publish_locked: calls.append((ip, strict))) as unban,
         ):
             edge.unban_whitelist(PEER, note="confirmation")
             self.assertEqual(calls, ["policy", (PEER, True)])
@@ -1440,7 +1586,7 @@ _edge_menu_shield
         (edge.ops / "source-whitelist.conf").write_text("45.141.233.88\n")
         safe = {"hard_safe_nets": set(), "active_safe_ips": {ipaddress.ip_address("5.5.5.5")}}
         with patch.object(edge, "protected", return_value=[ipaddress.ip_network("6.6.6.6")]), \
-             patch.object(edge_runtime, "run", return_value="0 0 1.1.1.1:22 7.7.7.7:12345"), \
+             patch.object(edge_runtime, "run", return_value='0 0 1.1.1.1:22 7.7.7.7:12345 users:(("sshd",pid=9,fd=3))'), \
              patch.object(edge, "_collect_security_intel", return_value=safe), \
              patch.object(edge, "probe") as probe:
             for source in ("127.0.0.1", "100.64.0.1", "172.22.0.1", "45.141.233.0/24",

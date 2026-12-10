@@ -12,7 +12,6 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-import glob
 import os
 from pathlib import Path
 import queue
@@ -24,7 +23,7 @@ import sys
 import threading
 import time
 
-from edge_access_log import NPM_ACCESS_LOG, access_service
+from edge_access_log import NPM_LOG_DIR, discover_npm_logs, parse_access_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 REDACT_PATTERNS = (
@@ -86,7 +85,7 @@ CPA_KEEP_RE = re.compile(
 CPA_DENY_RE = re.compile(
     rf"(?:{HTTP_ERR_STATUS_RE}|\[\s*(?:error|warn)\s*\]|\blevel=(?:error|warn)\b|\b(?:ERROR|WARN)\b|connection refused|unauthorized|forbidden)",
 )
-NPM_ERR_KEEP_RE = re.compile(r"\[(?:emerg|alert|crit|error|warn)\]")
+NPM_ERR_KEEP_RE = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[(?:emerg|alert|crit|error|warn)\]")
 GENERIC_DENY_RE = re.compile(
     rf"(?:{HTTP_ERR_STATUS_RE}|\[\s*(?:error|warn|crit|emerg)\s*\]|\b(?:ERROR|CRIT|EMERG|DENY|REJECT|BLOCK|FAIL|FAILED|BAN)\b|connection refused|unauthorized|forbidden)",
     re.IGNORECASE,
@@ -172,32 +171,10 @@ def _extract_kv(text: str, key: str) -> str:
 
 
 def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> FormattedEvent | None:
-    text = sanitize_text(raw_line, max_len=None if raw_mode else 280)
-    if not text:
-        return None
-
-    if raw_mode:
-        is_deny = bool(GENERIC_DENY_RE.search(text))
-        return FormattedEvent(
-            source=source,
-            severity="deny" if is_deny else "info",
-            badge="DENY" if is_deny else "RAW ",
-            peer=extract_ip(text),
-            summary=text,
-            is_deny=is_deny,
-        )
-
     if source == "npm":
-        # `tail -F` header lines like `==> /srv/logs/npmplus/access.log <==`
-        if text.startswith("==> ") and text.endswith(" <=="):
-            return None
-        m = NPM_ACCESS_LOG.fullmatch(text)
-        if m:
-            status = int(m.group("status"))
-            peer = m.group("ip")
-            site = m.group("site")
-            method = m.group("method")
-            reason = m.group("reason")
+        access = parse_access_log(raw_line)
+        if access and access.time is not None and access.status is not None:
+            status, reason = access.status, access.reason
             note = ""
             if status == 451:
                 note = " (地区拒绝)"
@@ -215,20 +192,29 @@ def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> Forma
                 sev, is_deny = "warn", True
             else:
                 sev, is_deny = "ok", False
-            summary = f"site={site} service={access_service(m)} method={method} reason={reason}{note}"
-            return FormattedEvent("npm", sev, f"{status:<4d}", peer, summary, is_deny)
-        if NPM_ERR_KEEP_RE.search(text):
-            return FormattedEvent("npm", "deny", "ERR ", extract_ip(text), text, True)
-        if "handshake rejected while SSL handshaking" in text or "WRONG_VERSION_NUMBER" in text:
-            return FormattedEvent("npm", "warn", "TLS ", extract_ip(text), text, True)
-        # Fallback for unpatched nginx access log lines
-        m_code = re.search(r'"\s+(\d{3})\s+', text)
-        if m_code:
-            code = int(m_code.group(1))
-            is_deny = code >= 400
-            sev = "deny" if code in (444, 451) or code >= 500 else ("warn" if code >= 400 else "ok")
-            return FormattedEvent("npm", sev, f"{code:<4d}", extract_ip(text), text, is_deny)
-        return FormattedEvent("npm", "info", "LOG ", extract_ip(text), text, False)
+            summary = f"site={access.site} service={access.service} method={access.method} reason={reason}{note}"
+            return FormattedEvent("npm", sev, f"{status:<4d}", access.ip, summary, is_deny)
+        if raw_line[:4].isdigit():
+            if "handshake rejected while SSL handshaking" in raw_line or "WRONG_VERSION_NUMBER" in raw_line:
+                return FormattedEvent("npm", "warn", "TLS ", extract_ip(raw_line), "TLS 握手失败", True)
+            if NPM_ERR_KEEP_RE.match(raw_line):
+                return FormattedEvent("npm", "deny", "ERR ", extract_ip(raw_line), "Nginx 错误", True)
+        return None
+
+    text = sanitize_text(raw_line, max_len=None if raw_mode else 280)
+    if not text:
+        return None
+
+    if raw_mode:
+        is_deny = bool(GENERIC_DENY_RE.search(text))
+        return FormattedEvent(
+            source=source,
+            severity="deny" if is_deny else "info",
+            badge="DENY" if is_deny else "RAW ",
+            peer=extract_ip(text),
+            summary=text,
+            is_deny=is_deny,
+        )
 
     if source == "ssh":
         if not SSH_KEEP_RE.search(text):
@@ -404,11 +390,8 @@ def discover_sources(
             else:
                 skipped.append("ssh(无 journalctl)")
         elif name == "npm":
-            log_dir = root / "srv/logs/npmplus"
-            files = sorted(glob.glob(str(log_dir / "*access.log")))
-            err_log = log_dir / "error.log"
-            if err_log.is_file():
-                files.append(str(err_log))
+            logs, _ = discover_npm_logs(root / NPM_LOG_DIR)
+            files = [str(path) for path in logs if not path.is_symlink() and path.is_file()]
             if files and has_tail:
                 active.append(SourceSpec("npm", ("tail", "-n", "0", "-F", *files), f"{len(files)} 个日志文件"))
             elif has_docker and "npmplus" in containers:
@@ -654,7 +637,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ip", default="", help="仅显示匹配指定 IP 或关键字的事件")
     p.add_argument("--deny-only", action="store_true", help="仅显示拒绝/失败/444/451/封禁/异常事件")
-    p.add_argument("--raw", action="store_true", help="输出脱敏后的原始日志行")
+    p.add_argument("--raw", action="store_true", help="输出脱敏后的原始日志行，NPMplus 始终仅显示脱敏字段")
     p.add_argument("--no-color", action="store_true", help="禁用 ANSI 终端颜色")
     return p
 

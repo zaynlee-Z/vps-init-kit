@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import redirect_stdout, suppress
 import io
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -208,14 +209,39 @@ def compliance(edge, *, enrolled, verify):
     def rescue():
         config = read_json(edge.ops / "edge.json", {})
         snippets = edge.ops / "nginx-snippets"
-        if not config.get("admin_sites"):
+        if not isinstance(config, dict) or not config.get("admin_sites"):
             return False
         for name in ("admin-rescue-guard.conf", "admin-cpa-guard.conf", "admin-sui-guard.conf"):
             contents = (snippets / name).read_text()
             if ("__SUI_NET_IP__" in contents or "return 444;" not in contents or
                     r'^100\.' not in contents or "set $admin_rescue_allowed 1;" not in contents):
                 return False
-        return True
+        guard = snippets / "admin-shield-guard.conf"
+        if guard.is_symlink() or not guard.is_file():
+            return False
+        contents = re.sub(r"(?m)#.*$", "", guard.read_text())
+        if "__SUI_NET_IP__" in contents or "__SRV_DOMAIN__" in contents:
+            return False
+        allowed = r"\s*\{\s*set\s+\$admin_shield_allowed\s+1\s*;\s*\}"
+        reset = re.search(r"(?m)^\s*set\s+\$admin_shield_allowed\s+0\s*;", contents)
+        deny = re.search(r"(?m)^\s*if\s*\(\s*\$admin_shield_allowed\s*=\s*0\s*\)\s*\{\s*return\s+444\s*;\s*\}",
+                         contents)
+        if not reset or not deny or reset.end() >= deny.start():
+            return False
+        rules = contents[reset.end():deny.start()]
+        peers = re.findall(r'(?m)^\s*if\s*\(\s*\$vpskit_peer\s*=\s*"([0-9.]+)"\s*\)' + allowed, rules)
+        addresses = {IPv4Address(peer) for peer in peers}
+        sui_addresses = {address for address in addresses if not address.is_loopback}
+        expected_sui = lifecycle.srv_ports(edge.root).get("SUI_NET_IP")
+        if not sui_addresses or (expected_sui and sui_addresses != {IPv4Address(expected_sui)}):
+            return False
+        tailscale = r'^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.'
+        return (
+            re.search(r'(?m)^\s*if\s*\(\s*\$vpskit_peer\s*~\s*"' + re.escape(tailscale) + r'"\s*\)' + allowed,
+                      rules)
+            and re.search(r"(?m)^\s*location\s+/\s*\{[^}]*?\bproxy_pass\s+http://unix:/run/vpskit-shield-http/http\.sock:;",
+                          contents[deny.end():])
+        )
 
     check("kernel", lambda: edge.root == Path("/") and edge_runtime.table_exists())
     check("rescue", rescue)
@@ -394,7 +420,7 @@ class Broker:
         if method == "unban":
             fields(params, ("ip",))
             addr = str(address(string(params["ip"], 64)))
-            return str(network(addr)), lambda: edge.unban(addr, strict=True)
+            return str(network(addr)), lambda: edge.unban(addr, strict=True, publish_locked=True)
         if method == "unban.whitelist":
             fields(params, ("ip",), ("days", "note", "exempt"))
             addr = str(address(string(params["ip"], 64)))

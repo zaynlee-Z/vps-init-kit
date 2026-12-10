@@ -202,13 +202,13 @@ write_file_idempotent() {
     local target_path="$1"
     local mode="${2:-0644}"
     local tmp_file
-    tmp_file="$(mktemp)"
+    tmp_file="$(mktemp)" || return 1
 
-    cat > "$tmp_file"
+    cat > "$tmp_file" || { rm -f "$tmp_file"; return 1; }
 
     if [[ -f "$target_path" ]] && cmp -s "$tmp_file" "$target_path"; then
         rm -f "$tmp_file"
-        chmod "$mode" "$target_path"
+        chmod "$mode" "$target_path" || return 1
         log_info "配置无变化，跳过写入: ${target_path}"
         if [[ "${3:-}" == --ok-if-unchanged ]]; then
             return 0
@@ -218,11 +218,13 @@ write_file_idempotent() {
 
     # 若 backup_register_target 函数已加载，自动记录备份
     if declare -F backup_register_target >/dev/null 2>&1; then
-        backup_register_target "$target_path"
+        backup_register_target "$target_path" || { rm -f "$tmp_file"; return 1; }
     fi
 
-    [[ -d "$(dirname "$target_path")" ]] || install -d -m 0755 "$(dirname "$target_path")"
-    install -m "$mode" "$tmp_file" "$target_path"
+    if [[ ! -d "$(dirname "$target_path")" ]]; then
+        install -d -m 0755 "$(dirname "$target_path")" || { rm -f "$tmp_file"; return 1; }
+    fi
+    install -m "$mode" "$tmp_file" "$target_path" || { rm -f "$tmp_file"; return 1; }
     rm -f "$tmp_file"
     log_ok "已写入配置: ${target_path}"
     return 0

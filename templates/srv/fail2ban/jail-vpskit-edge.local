@@ -9,7 +9,7 @@ enabled = true
 mode = aggressive
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
-action = vpskit-edge[kind=ssh]
+action = vpskit-edge[kind=ssh, name=sshd]
 maxretry = 3
 findtime = 10m
 bantime = 24h
@@ -21,7 +21,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = sshd-intrusion
-action = vpskit-edge[kind=recidive]
+action = vpskit-edge[kind=recidive, name=sshd-intrusion]
 maxretry = 1
 findtime = 10m
 bantime = 7d
@@ -33,7 +33,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-guard
-action = vpskit-edge[kind=guard]
+action = vpskit-edge[kind=guard, name=npmplus-guard]
 logpath = /srv/logs/npmplus/*access.log
 maxretry = 3
 findtime = 2m
@@ -46,7 +46,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-tls-scan
-action = vpskit-edge[kind=guard]
+action = vpskit-edge[kind=guard, name=npmplus-tls-scan]
 logpath = /srv/logs/npmplus/error.log
 maxretry = 2
 findtime = 2m
@@ -59,7 +59,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-auth-scan
-action = vpskit-edge[kind=scan]
+action = vpskit-edge[kind=scan, name=npmplus-auth-scan]
 logpath = /srv/logs/npmplus/*access.log
 maxretry = 10
 findtime = 2m
@@ -72,7 +72,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = sui-reality-scan
-action = vpskit-edge[kind=proxy]
+action = vpskit-edge[kind=proxy, name=sui-reality-scan]
 maxretry = 15
 findtime = 20s
 bantime = -1
@@ -82,7 +82,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = ufw-trap-scan
-action = vpskit-edge[kind=recidive]
+action = vpskit-edge[kind=recidive, name=ufw-trap-scan]
 maxretry = 1
 findtime = 10m
 bantime = 7d
@@ -94,7 +94,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = ufw-port-scan
-action = vpskit-edge[kind=portscan]
+action = vpskit-edge[kind=portscan, name=ufw-port-scan]
 maxretry = 2
 findtime = 10m
 bantime = 7d
@@ -106,7 +106,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = systemd
 filter = ufw-udp-scan
-action = vpskit-edge[kind=portscan]
+action = vpskit-edge[kind=portscan, name=ufw-udp-scan]
 maxretry = 4
 findtime = 10m
 bantime = 7d
@@ -118,7 +118,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = npmplus-slow-scan
-action = vpskit-edge[kind=recidive]
+action = vpskit-edge[kind=recidive, name=npmplus-slow-scan]
 logpath = /srv/logs/npmplus/*access.log
           /srv/logs/npmplus/error.log
 maxretry = 6
@@ -130,7 +130,7 @@ enabled = true
 ignoreip = %(known/ignoreip)s %(vpskit_rescue_ips)s %(vpskit_whitelist_ips)s
 backend = auto
 filter = vpskit-recidive
-action = vpskit-edge[kind=recidive]
+action = vpskit-edge[kind=recidive, name=vpskit-recidive]
 logpath = /var/log/fail2ban.log
 maxretry = 2
 findtime = 7d

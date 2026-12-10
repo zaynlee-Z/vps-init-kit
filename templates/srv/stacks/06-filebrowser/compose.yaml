@@ -7,8 +7,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # 备用轻量网盘：支持 Tailscale 直连或由 NPMplus 反代 http://filebrowser:8080
-      - "${FB_PORT}:8080/tcp"
+      # 可由 NPMplus 反代 http://filebrowser:8080
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${FB_PORT}:8080/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
       - FB_PORT=8080

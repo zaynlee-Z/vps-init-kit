@@ -12,32 +12,65 @@
 readonly SRV_ROOT="/srv"
 readonly SRV_PORTS_FILE="/srv/ops/ports.env"
 
-# 随机挑选一个当前未被监听且未在本次集合中重复的高位端口 (32000~58999)
+readonly -a _SRV_PORT_VARS=(
+    DOCKGE_PORT NPM_ADMIN_PORT SUI_PANEL_PORT SUI_SUB_LOCAL_PORT SUI_REALITY_PORT
+    SUI_HY2_PORT SUI_ANYTLS_PORT CPA_ADMIN_PORT CPA_KEEPER_PORT CPA_OAUTH_LOCAL_PORT
+    KOMARI_LOCAL_PORT VW_LOCAL_PORT FB_PORT DERP_PORT DERP_STUN_PORT WARP_LOCAL_PORT
+    SUBBOOST_LOCAL_PORT
+)
 _USED_PORTS_SESSION=()
+
+# 在调用方 shell 中预留端口，先随机起点再逐个检查，避免重复抽取和无限循环。
 _pick_unused_high_port() {
-    local candidate
-    while true; do
-        candidate=$(( 32000 + (RANDOM * 37 + RANDOM) % 27000 ))
-        # 检查本次会话是否已分配
-        local p collision="false"
-        for p in "${_USED_PORTS_SESSION[@]:-}"; do
-            if [[ "$p" == "$candidate" ]]; then
-                collision="true"
-                break
-            fi
-        done
-        [[ "$collision" == "true" ]] && continue
-
-        # 检查当前系统 TCP/UDP 是否已占用
-        if command -v ss >/dev/null 2>&1; then
-            if ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE "(^|:)${candidate}$"; then
-                continue
-            fi
-        fi
-
+    local result_var="$1" candidate offset start occupied=""
+    start=$(( (RANDOM * 37 + RANDOM) % 27000 ))
+    if command -v ss >/dev/null 2>&1; then
+        occupied="$(ss -Htuln | awk '{sub(/^.*:/, "", $5); if ($5 ~ /^[0-9]+$/) print $5}')" || return 1
+    fi
+    local -A used=()
+    local port
+    for port in ${occupied} "${_USED_PORTS_SESSION[@]}"; do
+        [[ "$port" =~ ^[0-9]+$ ]] && used[$port]=1
+    done
+    for (( offset=0; offset<27000; offset++ )); do
+        candidate=$(( 32000 + (start + offset) % 27000 ))
+        [[ -z "${used[$candidate]:-}" ]] || continue
         _USED_PORTS_SESSION+=("$candidate")
-        printf '%s' "$candidate"
+        printf -v "$result_var" '%s' "$candidate"
         return 0
+    done
+    log_err "32000–58999 范围内没有可用端口。"
+    return 1
+}
+
+_validate_srv_port_matrix() {
+    local allow_missing="${1:-false}" key port
+    local -A seen=()
+    for key in "${_SRV_PORT_VARS[@]}"; do
+        port="${!key:-}"
+        [[ -z "$port" && "$allow_missing" == true ]] && continue
+        if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            log_err "端口矩阵缺少有效的 ${key}。"
+            return 1
+        fi
+        if [[ -n "${seen[$port]:-}" ]]; then
+            log_err "端口矩阵重复: ${seen[$port]} 与 ${key} 均使用 ${port}。"
+            return 1
+        fi
+        seen[$port]="$key"
+    done
+}
+
+_allocate_srv_ports() {
+    detect_ssh_state
+    # 预留固定的 Tailscale UDP 端口，即使 tailscaled 尚未开始监听。
+    _USED_PORTS_SESSION=("${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}" 41641)
+    local key
+    for key in "${_SRV_PORT_VARS[@]}"; do
+        [[ -z "${!key:-}" ]] || _USED_PORTS_SESSION+=("${!key}")
+    done
+    for key in "$@"; do
+        _pick_unused_high_port "$key" || return 1
     done
 }
 
@@ -70,20 +103,17 @@ _upsert_ports_env_var() {
     local val="$2"
     [[ ! -f "$SRV_PORTS_FILE" ]] && return 0
     local tmp_f
-    tmp_f="$(mktemp)"
-    awk -v k="$key" -v v="$val" '
+    tmp_f="$(mktemp -- "${SRV_PORTS_FILE%/*}/.ports.env.XXXXXXXX")" || return 1
+    if ! awk -v k="$key" -v v="$val" '
         BEGIN { found=0 }
         $0 ~ "^" k "=" { print k "=\"" v "\""; found=1; next }
         { print }
         END { if (!found) print k "=\"" v "\"" }
-    ' "$SRV_PORTS_FILE" > "$tmp_f"
-    (
-        umask 077
-        cat "$tmp_f" > "$SRV_PORTS_FILE"
-    )
-    rm -f "$tmp_f"
-    chmod 0600 "$SRV_PORTS_FILE"
-    chown root:root "$SRV_PORTS_FILE"
+    ' "$SRV_PORTS_FILE" > "$tmp_f" || ! chown root:root "$tmp_f" ||
+        ! mv -fT -- "$tmp_f" "$SRV_PORTS_FILE"; then
+        rm -f -- "$tmp_f"
+        return 1
+    fi
 }
 
 # 规范化订阅路径前缀（确保以 / 开头且以 / 结尾，如 /sub/）
@@ -94,121 +124,63 @@ _normalize_sub_path() {
     printf '%s' "$p"
 }
 
+_srv_state() {
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_restore.py" "$@"
+}
+
+_srv_load_ports() {
+    local entries key value
+    entries="$(_srv_state ports "${1:-$SRV_PORTS_FILE}")" || return 1
+    while IFS='=' read -r key value; do
+        [[ -n "$key" ]] || continue
+        printf -v "$key" '%s' "$value"
+    done <<< "$entries"
+}
+
 # 初始化或读取持久化的随机高位端口与初始密钥
 _init_or_load_srv_ports() {
     install -d -m 0700 "${SRV_ROOT}/ops"
 
     if [[ -f "$SRV_PORTS_FILE" ]]; then
         log_info "检测到已有端口与密钥档案 (${SRV_PORTS_FILE})，保持既有分配不变。"
-        # shellcheck disable=SC1090
-        source "$SRV_PORTS_FILE"
+        _srv_load_ports || return 1
 
-        # 兼容平滑升级：若旧档案中尚未分配 07-derper 端口，增量补齐并追加写入
-        if [[ -z "${DERP_PORT:-}" || -z "${DERP_STUN_PORT:-}" ]]; then
-            detect_ssh_state
-            _USED_PORTS_SESSION=(
-                "${CURRENT_SSH_PORT:-22}"
-                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
-                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
-                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_OAUTH_LOCAL_PORT:-0}"
-                "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}" "${FB_PORT:-0}"
-            )
-            DERP_PORT="${DERP_PORT:-$(_pick_unused_high_port)}"
-            DERP_STUN_PORT="${DERP_STUN_PORT:-$(_pick_unused_high_port)}"
-            (
-                umask 077
-                cat >> "$SRV_PORTS_FILE" <<EOF
-
-# [C级 Tailscale 私有防白嫖 DERP 中转高位端口 (07-derper)]
-DERP_PORT=${DERP_PORT}
-DERP_STUN_PORT=${DERP_STUN_PORT}
-EOF
-            )
-            chmod 0600 "$SRV_PORTS_FILE"
-            log_ok "已为已有档案增量补充 07-derper 随机高位端口: DERP=${DERP_PORT}/tcp, STUN=${DERP_STUN_PORT}/udp"
+        _validate_srv_port_matrix true || return 1
+        local -a missing_ports=()
+        local key
+        for key in DERP_PORT DERP_STUN_PORT WARP_LOCAL_PORT CPA_KEEPER_PORT SUBBOOST_LOCAL_PORT; do
+            [[ -n "${!key:-}" ]] || missing_ports+=("$key")
+        done
+        if (( ${#missing_ports[@]} > 0 )); then
+            _allocate_srv_ports "${missing_ports[@]}" || return 1
         fi
-        # 兼容平滑升级：若旧档案中尚未分配 08-warp 端口或静态内网 IP，增量补齐并追加写入
-        if [[ -z "${WARP_LOCAL_PORT:-}" || -z "${NPM_NET_IP:-}" || -z "${SUI_NET_IP:-}" || -z "${WARP_NET_IP:-}" ]]; then
-            detect_ssh_state
-            _USED_PORTS_SESSION=(
-                "${CURRENT_SSH_PORT:-22}"
-                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
-                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
-                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_OAUTH_LOCAL_PORT:-0}"
-                "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}" "${FB_PORT:-0}"
-                "${DERP_PORT:-0}" "${DERP_STUN_PORT:-0}"
-            )
-            WARP_LOCAL_PORT="${WARP_LOCAL_PORT:-$(_pick_unused_high_port)}"
-            NPM_NET_IP="${NPM_NET_IP:-${NET_CORE_PREFIX:-172.22.0}.10}"
-            SUI_NET_IP="${SUI_NET_IP:-${NET_CORE_PREFIX:-172.22.0}.20}"
-            WARP_NET_IP="${WARP_NET_IP:-${NET_CORE_PREFIX:-172.22.0}.80}"
-            (
-                umask 077
-                cat >> "$SRV_PORTS_FILE" <<EOF
+        _validate_srv_port_matrix || return 1
+        for key in "${missing_ports[@]}"; do
+            _upsert_ports_env_var "$key" "${!key}" || return 1
+        done
 
-# [A级 08-warp 纯本机调试回环端口 + net_core 固定内网 IP]
-WARP_LOCAL_PORT=${WARP_LOCAL_PORT}
-NPM_NET_IP=${NPM_NET_IP}
-SUI_NET_IP=${SUI_NET_IP}
-WARP_NET_IP=${WARP_NET_IP}
-EOF
-            )
-            chmod 0600 "$SRV_PORTS_FILE"
-            log_ok "已为已有档案增量补充 08-warp 与固定内网 IP: NPM=${NPM_NET_IP}, s-ui=${SUI_NET_IP}, WARP=${WARP_NET_IP} (本地调试 127.0.0.1:${WARP_LOCAL_PORT})"
-        fi
-
-        # 兼容平滑升级：增量补齐 N100 Prometheus 专属只读采集令牌与 N100 Tailscale IP
-        if [[ -z "${PROM_SCRAPE_TOKEN:-}" ]]; then
-            PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
-            _upsert_ports_env_var "PROM_SCRAPE_TOKEN" "$PROM_SCRAPE_TOKEN"
-            log_ok "已为已有档案增量生成 N100 Prometheus 专属只读令牌 (PROM_SCRAPE_TOKEN)"
-        fi
-
-        # 兼容平滑升级：增量补齐 cpa-usage-keeper 高位管理端口与登录密码
-        if [[ -z "${CPA_KEEPER_PORT:-}" || -z "${KEEPER_LOGIN_PASSWORD:-}" ]]; then
-            detect_ssh_state
-            _USED_PORTS_SESSION=(
-                "${CURRENT_SSH_PORT:-22}"
-                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
-                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
-                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_OAUTH_LOCAL_PORT:-0}"
-                "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}" "${FB_PORT:-0}"
-                "${DERP_PORT:-0}" "${DERP_STUN_PORT:-0}" "${WARP_LOCAL_PORT:-0}"
-            )
-            if [[ -z "${CPA_KEEPER_PORT:-}" ]]; then
-                CPA_KEEPER_PORT="$(_pick_unused_high_port)"
-                _upsert_ports_env_var "CPA_KEEPER_PORT" "$CPA_KEEPER_PORT"
-                log_ok "已为已有档案增量分配 cpa-usage-keeper 私网高位端口: ${CPA_KEEPER_PORT}/tcp"
+        # 平滑补齐旧档案缺失的固定内网 IP 和密钥。
+        for key in NPM_NET_IP SUI_NET_IP WARP_NET_IP; do
+            [[ -z "${!key:-}" ]] || continue
+            local suffix
+            case "$key" in NPM_NET_IP) suffix=10 ;; SUI_NET_IP) suffix=20 ;; WARP_NET_IP) suffix=80 ;; esac
+            printf -v "$key" '%s.%s' "${NET_CORE_PREFIX:-172.22.0}" "$suffix"
+            _upsert_ports_env_var "$key" "${!key}" || return 1
+        done
+        for key in PROM_SCRAPE_TOKEN KEEPER_LOGIN_PASSWORD SUBBOOST_DB_PASSWORD SUBBOOST_ENCRYPTION_KEY SUBBOOST_JWT_SECRET SUBBOOST_CRON_SECRET SUBBOOST_SETUP_TOKEN; do
+            if [[ "$key" == SUBBOOST_SETUP_TOKEN && -v SUBBOOST_SETUP_TOKEN ]] || [[ -n "${!key:-}" ]]; then
+                continue
             fi
-            if [[ -z "${KEEPER_LOGIN_PASSWORD:-}" ]]; then
-                KEEPER_LOGIN_PASSWORD="$(_gen_secret_hex 16)"
-                _upsert_ports_env_var "KEEPER_LOGIN_PASSWORD" "$KEEPER_LOGIN_PASSWORD"
-                log_ok "已为已有档案增量生成 cpa-usage-keeper 登录密码 (KEEPER_LOGIN_PASSWORD)"
-            fi
-        fi
-
-        # 兼容平滑升级：增量补齐 09-subboost 本地回环端口与全套加密/初始化密钥
-        if [[ -z "${SUBBOOST_LOCAL_PORT:-}" || -z "${SUBBOOST_DB_PASSWORD:-}" || -z "${SUBBOOST_ENCRYPTION_KEY:-}" || -z "${SUBBOOST_JWT_SECRET:-}" || -z "${SUBBOOST_CRON_SECRET:-}" || ! -v SUBBOOST_SETUP_TOKEN ]]; then
-            detect_ssh_state
-            _USED_PORTS_SESSION=(
-                "${CURRENT_SSH_PORT:-22}"
-                "${DOCKGE_PORT:-0}" "${NPM_ADMIN_PORT:-0}" "${SUI_PANEL_PORT:-0}"
-                "${SUI_SUB_LOCAL_PORT:-0}" "${SUI_REALITY_PORT:-0}" "${SUI_HY2_PORT:-0}"
-                "${SUI_ANYTLS_PORT:-0}" "${CPA_ADMIN_PORT:-0}" "${CPA_KEEPER_PORT:-0}"
-                "${CPA_OAUTH_LOCAL_PORT:-0}" "${KOMARI_LOCAL_PORT:-0}" "${VW_LOCAL_PORT:-0}"
-                "${FB_PORT:-0}" "${DERP_PORT:-0}" "${DERP_STUN_PORT:-0}" "${WARP_LOCAL_PORT:-0}"
-            )
-            if [[ -z "${SUBBOOST_LOCAL_PORT:-}" ]]; then
-                SUBBOOST_LOCAL_PORT="$(_pick_unused_high_port)"
-                _upsert_ports_env_var "SUBBOOST_LOCAL_PORT" "$SUBBOOST_LOCAL_PORT"
-            fi
-            [[ -z "${SUBBOOST_DB_PASSWORD:-}" ]]    && { SUBBOOST_DB_PASSWORD="$(_gen_secret_hex 24)";    _upsert_ports_env_var "SUBBOOST_DB_PASSWORD" "$SUBBOOST_DB_PASSWORD"; }
-            [[ -z "${SUBBOOST_ENCRYPTION_KEY:-}" ]] && { SUBBOOST_ENCRYPTION_KEY="$(_gen_secret_hex 32)"; _upsert_ports_env_var "SUBBOOST_ENCRYPTION_KEY" "$SUBBOOST_ENCRYPTION_KEY"; }
-            [[ -z "${SUBBOOST_JWT_SECRET:-}" ]]     && { SUBBOOST_JWT_SECRET="$(_gen_secret_hex 32)";     _upsert_ports_env_var "SUBBOOST_JWT_SECRET" "$SUBBOOST_JWT_SECRET"; }
-            [[ -z "${SUBBOOST_CRON_SECRET:-}" ]]    && { SUBBOOST_CRON_SECRET="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_CRON_SECRET" "$SUBBOOST_CRON_SECRET"; }
-            [[ ! -v SUBBOOST_SETUP_TOKEN ]]          && { SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)";    _upsert_ports_env_var "SUBBOOST_SETUP_TOKEN" "$SUBBOOST_SETUP_TOKEN"; }
-            log_ok "已为已有档案增量补充 09-subboost 本地回环端口 (127.0.0.1:${SUBBOOST_LOCAL_PORT}) 与全套高强度密钥"
-        fi
+            local secret
+            case "$key" in
+                PROM_SCRAPE_TOKEN) secret="prom-$(_gen_secret_hex 20)" ;;
+                KEEPER_LOGIN_PASSWORD) secret="$(_gen_secret_hex 16)" ;;
+                SUBBOOST_DB_PASSWORD) secret="$(_gen_secret_hex 24)" ;;
+                *) secret="$(_gen_secret_hex 32)" ;;
+            esac
+            printf -v "$key" '%s' "$secret"
+            _upsert_ports_env_var "$key" "$secret" || return 1
+        done
 
         # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀 / N100 TS IP 的持久化与 CLI 覆盖
         [[ -n "${CLI_SRV_DOMAIN:-}" ]] && SRV_DOMAIN="$CLI_SRV_DOMAIN"
@@ -221,36 +193,18 @@ EOF
         SUI_SUB_PATH="$(_normalize_sub_path "${SUI_SUB_PATH:-/sub/}")"
         N100_TS_IP="${N100_TS_IP:-100.64.0.254}"
 
-        _upsert_ports_env_var "SRV_DOMAIN" "$SRV_DOMAIN"
-        _upsert_ports_env_var "SUI_ADMIN_USER" "$SUI_ADMIN_USER"
-        _upsert_ports_env_var "SUI_SUB_PATH" "$SUI_SUB_PATH"
-        _upsert_ports_env_var "N100_TS_IP" "$N100_TS_IP"
+        _upsert_ports_env_var "SRV_DOMAIN" "$SRV_DOMAIN" || return 1
+        _upsert_ports_env_var "SUI_ADMIN_USER" "$SUI_ADMIN_USER" || return 1
+        _upsert_ports_env_var "SUI_SUB_PATH" "$SUI_SUB_PATH" || return 1
+        _upsert_ports_env_var "N100_TS_IP" "$N100_TS_IP" || return 1
         return 0
     fi
-
-    detect_ssh_state
-    _USED_PORTS_SESSION=("${CURRENT_SSH_PORT:-22}")
 
     local sys_tz
     sys_tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo "Etc/UTC")"
 
-    DOCKGE_PORT="$(_pick_unused_high_port)"
-    NPM_ADMIN_PORT="$(_pick_unused_high_port)"
-    SUI_PANEL_PORT="$(_pick_unused_high_port)"
-    SUI_SUB_LOCAL_PORT="$(_pick_unused_high_port)"
-    SUI_REALITY_PORT="$(_pick_unused_high_port)"
-    SUI_HY2_PORT="$(_pick_unused_high_port)"
-    SUI_ANYTLS_PORT="$(_pick_unused_high_port)"
-    CPA_ADMIN_PORT="$(_pick_unused_high_port)"
-    CPA_KEEPER_PORT="$(_pick_unused_high_port)"
-    CPA_OAUTH_LOCAL_PORT="$(_pick_unused_high_port)"
-    KOMARI_LOCAL_PORT="$(_pick_unused_high_port)"
-    VW_LOCAL_PORT="$(_pick_unused_high_port)"
-    FB_PORT="$(_pick_unused_high_port)"
-    DERP_PORT="$(_pick_unused_high_port)"
-    DERP_STUN_PORT="$(_pick_unused_high_port)"
-    WARP_LOCAL_PORT="$(_pick_unused_high_port)"
-    SUBBOOST_LOCAL_PORT="$(_pick_unused_high_port)"
+    _allocate_srv_ports "${_SRV_PORT_VARS[@]}" || return 1
+    _validate_srv_port_matrix || return 1
 
     NPM_NET_IP="${NET_CORE_PREFIX:-172.22.0}.10"
     SUI_NET_IP="${NET_CORE_PREFIX:-172.22.0}.20"
@@ -346,73 +300,16 @@ EOF
 _setup_srv_directories_and_permissions() {
     log_info "正在构建 /srv/{stacks,data,logs,ops} 四层目录与最小权限边界..."
 
-    _ensure_service_uid 20010 svc_npmplus
-    _ensure_service_uid 20030 svc_cpa
-    _ensure_service_uid 20040 svc_komari
-    _ensure_service_uid 20050 svc_vaultwarden
-    _ensure_service_uid 20060 svc_filebrowser
-
-    install -d -m 0750 -o root -g root "$SRV_ROOT"
-    install -d -m 0750 -o root -g root "${SRV_ROOT}/stacks"
-    install -d -m 0750 -o root -g root "${SRV_ROOT}/data"
-    install -d -m 0750 -o root -g adm  "${SRV_ROOT}/logs"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops/nginx-snippets"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops/s-ui-snippets"
-
-    # 00-dockge
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/dockge"
-
-    # 01-npmplus (PUID/PGID 20010)
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus"
-    # 预先以 20010:20010 创建证书子目录，防止 02-s-ui 先启动挂载 /npm-cert:ro 时被 Docker 创建为 root 导致 NPMplus 无权写证书
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls"
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls/certbot"
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/logs/npmplus"
-    # 预先创建空日志文件，确保宿主机 Fail2ban 在容器未启动前也能顺利加载监控规则
-    local lf
-    for lf in access.log fallback_access.log error.log; do
-        if [[ ! -f "${SRV_ROOT}/logs/npmplus/${lf}" ]]; then
-            install -m 0640 -o 20010 -g 20010 /dev/null "${SRV_ROOT}/logs/npmplus/${lf}"
-        fi
-    done
-
-    # 02-s-ui
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/s-ui"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/s-ui/db"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/s-ui/cert"
+    _srv_ensure_service_users || return 1
+    _srv_state bind-dirs "$SRV_ROOT" || return 1
 
     # 03-cpa (UID 20030 业务状态可写 + root:20030 插件二进制只读防篡改)
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/auths"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/static"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/secret-manager"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-fleet-manager"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/codex-switch-guard"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/lamplighter"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/backups"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/keeper/logs"
-    install -d -m 0700 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/plugin-data/archive"
-    install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/plugins"
-    install -d -m 0750 -o root  -g 20030 "${SRV_ROOT}/data/cpa/bin"
-    install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/logs/cpa"
-    install -d -m 0750 -o 20030 -g 20030 "${SRV_ROOT}/data/cpa/logs"
-    rm -f "${SRV_ROOT}/data/cpa/plugins/quota_auto_balance_originals.json"
-    local write_cpa_cfg="false"
-    if [[ ! -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
-        write_cpa_cfg="true"
-    elif ! grep -q '^plugins:' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null && \
-         (grep -q '^# CLIProxyAPI (CPA) 初始安全配置' "${SRV_ROOT}/data/cpa/config.yaml" 2>/dev/null || [[ "${SYNC_SRV_TEMPLATES:-false}" == "true" ]]); then
-        [[ -z "${CURRENT_BACKUP_DIR:-}" ]] && backup_init_session "cpa-config-upgrade"
-        backup_register_target "${SRV_ROOT}/data/cpa/config.yaml"
-        log_info "检测到未启用的旧版占位 /srv/data/cpa/config.yaml，已备份快照并升级为 8 插件精简安全版配置..."
-        write_cpa_cfg="true"
+    local cpa_template_status
+    cpa_template_status="$(_srv_cpa template-status "${SYNC_SRV_TEMPLATES:-false}")" || return 1
+    if [[ "$cpa_template_status" == upgrade && -z "${CURRENT_BACKUP_DIR:-}" ]]; then
+        backup_init_session "cpa-config-upgrade" || return 1
     fi
-
-    if [[ "$write_cpa_cfg" == "true" ]]; then
-        cat > "${SRV_ROOT}/data/cpa/config.yaml" <<EOF
+    cpa_template_status="$(_srv_cpa template "${SYNC_SRV_TEMPLATES:-false}" "${CURRENT_BACKUP_DIR:-}" <<EOF
 # CLIProxyAPI (CPA) 生产安全与 8 插件精简协同配置 (0600, UID 20030)
 host: ""
 port: 8317
@@ -527,10 +424,11 @@ plugins:
       logs-dir: "/CLIProxyAPI/logs"
       ws-listen: "off"
 EOF
-        chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
-        chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
+    )" || return 1
+    if [[ "$cpa_template_status" == "preserved" ]]; then
+        _srv_cpa_ensure_trusted_proxies || return 1
     else
-        _srv_cpa_ensure_trusted_proxies
+        log_info "CPA 安全配置: ${cpa_template_status}"
     fi
 
     # 注册 03-cpa 归档库每日自动 GC 与 15GiB 磁盘红线清理守护任务 (守护 20GB 预算上限)
@@ -566,29 +464,6 @@ if [[ "${CUR_KB:-0}" -gt "$MAX_KB" ]]; then
     fi
 fi
 EOF
-
-    # 04-komari (UID 20040)
-    install -d -m 0750 -o 20040 -g 20040 "${SRV_ROOT}/data/komari"
-
-    # 05-vaultwarden (UID 20050 - 最高敏感级 0700)
-    install -d -m 0700 -o 20050 -g 20050 "${SRV_ROOT}/data/vaultwarden"
-
-    # 06-filebrowser (UID 20060)
-    install -d -m 0750 -o 20060 -g 20060 "${SRV_ROOT}/data/filebrowser"
-    install -d -m 0750 -o 20060 -g 20060 "${SRV_ROOT}/data/filebrowser/files"
-    install -d -m 0750 -o 20060 -g 20060 "${SRV_ROOT}/data/filebrowser/db"
-    install -d -m 0750 -o 20060 -g 20060 "${SRV_ROOT}/data/filebrowser/config"
-
-    # 07-derper (Tailscale 私有 DERP 中转自签证书目录)
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/derper"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/derper/certs"
-
-    # 08-warp (Cloudflare WARP 独立容器持久化目录)
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/data/warp"
-
-    # 09-subboost (PostgreSQL 16 Alpine 默认 UID/GID 70 持久化目录，最高敏感级 0700)
-    install -d -m 0750 -o root -g root "${SRV_ROOT}/data/subboost"
-    install -d -m 0700 -o 70   -g 70   "${SRV_ROOT}/data/subboost/db"
 
     log_ok "/srv 目录树与服务级 UID 权限边界配置完成。"
 }
@@ -707,6 +582,8 @@ _render_stack_files() {
             done
         fi
     fi
+
+    python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$SRV_ROOT" || return 1
 
     # 补齐 Nginx 边缘防护片段；--edge-render 已生成 s-ui 路由 JSON。
     _render_srv_snippet "${tpl_base}/nginx-snippets/cpa-v1-guard.conf"        "${SRV_ROOT}/ops/nginx-snippets/cpa-v1-guard.conf"
@@ -856,8 +733,27 @@ _tailscale_corp_dns() {
 }
 
 _setup_warp_maintenance_timer() {
+    local unit="/etc/systemd/system/vpskit-warp-restart" timer
+    [[ ${WARP_RESTART_CALENDAR+x} ]] || return 0
     local calendar="${WARP_RESTART_CALENDAR-}"
-    [[ -n "$calendar" ]] || return 0
+    if [[ -z "$calendar" ]]; then
+        local path units=()
+        for path in "${unit}.timer" "${unit}.service"; do
+            [[ -e "$path" || -L "$path" ]] || continue
+            backup_register_target "$path" || return 1
+            units+=("${path##*/}")
+        done
+        (( ${#units[@]} )) || return 0
+        path="${unit%/*}/timers.target.wants/${unit##*/}.timer"
+        if [[ -L "$path" ]]; then
+            backup_register_target "$path" || return 1
+        fi
+        systemctl disable --now "${units[@]}" || return 1
+        rm -f -- "${unit}.timer" "${unit}.service" || return 1
+        systemctl daemon-reload || return 1
+        log_ok "WARP 维护定时器已停用，旧单元文件已清理。"
+        return 0
+    fi
     systemctl show-environment >/dev/null 2>&1 || return 0
     if [[ "$calendar" == *$'\n'* ]] || {
         command -v systemd-analyze >/dev/null && ! systemd-analyze calendar -- "$calendar" >/dev/null
@@ -866,12 +762,11 @@ _setup_warp_maintenance_timer() {
     fi
 
     local template="${VPSKIT_ROOT}/templates/srv/systemd/vpskit-warp-restart"
-    local unit="/etc/systemd/system/vpskit-warp-restart" timer
     timer="$(<"${template}.timer")"
-    write_file_idempotent "${unit}.service" 0644 --ok-if-unchanged < "${template}.service"
-    write_file_idempotent "${unit}.timer" 0644 --ok-if-unchanged <<< "${timer/__WARP_RESTART_CALENDAR__/"$calendar"}"
-    systemctl daemon-reload
-    systemctl enable --now vpskit-warp-restart.timer
+    write_file_idempotent "${unit}.service" 0644 --ok-if-unchanged < "${template}.service" || return 1
+    write_file_idempotent "${unit}.timer" 0644 --ok-if-unchanged <<< "${timer/__WARP_RESTART_CALENDAR__/"$calendar"}" || return 1
+    systemctl daemon-reload || return 1
+    systemctl enable --now vpskit-warp-restart.timer || return 1
     log_ok "WARP 维护定时器已启用（${calendar}，随机延迟最多 10 分钟）。"
 }
 
@@ -889,14 +784,14 @@ _setup_tailscale_ufw_and_fail2ban() {
            curl -fsSL --retry 3 "https://pkgs.tailscale.com/stable/debian/${OS_CODENAME:-trixie}.tailscale-keyring.list" \
                 -o /etc/apt/sources.list.d/tailscale.list; then
             chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg /etc/apt/sources.list.d/tailscale.list
-            apt_update_safe
-            apt_install_safe tailscale
+            apt_update_safe || return 1
+            apt_install_safe tailscale || return 1
         else
             log_warn "回退使用 Tailscale 官方一键安装脚本..."
             rm -f /etc/apt/sources.list.d/tailscale.list
-            curl -fsSL https://tailscale.com/install.sh | sh
+            curl -fsSL https://tailscale.com/install.sh | sh || return 1
         fi
-        systemctl enable --now tailscaled
+        systemctl enable --now tailscaled || return 1
         log_ok "Tailscale 已安装，执行 'tailscale up --accept-dns=false' 登录，避免 MagicDNS 改写宿主机 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。"
     else
         systemctl enable --now tailscaled 2>/dev/null || true
@@ -909,23 +804,26 @@ _setup_tailscale_ufw_and_fail2ban() {
     # 2. UFW 同步规则：确保 IPv4/IPv6 DOCKER-USER 防绕过齐备 + 放行 Tailscale 虚拟网卡全通 + 精确放行业务端口
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         if [[ "${ENABLE_UFW_DOCKER_PROTECTION:-true}" == "true" ]]; then
-            _inject_ufw_docker_rules
-            _inject_ufw_docker_ipv6_rules
+            _inject_ufw_docker_rules || return 1
+            _inject_ufw_docker_ipv6_rules || return 1
         fi
         log_info "正在配置 UFW：信任 tailscale0 内网管理流量，并精确放行 443 与 s-ui / derper 节点端口..."
-        ufw allow 41641/udp comment 'Tailscale P2P UDP' >/dev/null
-        ufw allow in on tailscale0 comment 'Tailscale Host Admin' >/dev/null
-        ufw route allow in on tailscale0 comment 'Tailscale Docker Admin' >/dev/null
+        ufw allow 41641/udp comment 'Tailscale P2P UDP' >/dev/null || return 1
+        ufw allow in on tailscale0 comment 'Tailscale Host Admin' >/dev/null || return 1
+        ufw route allow in on tailscale0 comment 'Tailscale Docker Admin' >/dev/null || return 1
 
-        firewall_allow_docker_port "443/tcp"
-        firewall_allow_docker_port "443/udp"
-        firewall_allow_docker_port "${SUI_REALITY_PORT}/tcp"
-        firewall_allow_docker_port "${SUI_HY2_PORT}/udp"
-        firewall_allow_docker_port "${SUI_ANYTLS_PORT}/tcp"
+        firewall_allow_docker_port "443/tcp" || return 1
+        firewall_allow_docker_port "443/udp" || return 1
+        firewall_allow_docker_port "${SUI_REALITY_PORT}/tcp" || return 1
+        firewall_allow_docker_port "${SUI_HY2_PORT}/udp" || return 1
+        firewall_allow_docker_port "${SUI_ANYTLS_PORT}/tcp" || return 1
         # 07-derper: DERP_PORT 映射同名容器内端口，STUN 高位端口映射到容器内部 3478/udp
-        firewall_allow_docker_port "${DERP_PORT}/tcp"
-        firewall_allow_docker_port "3478/udp"
-        ufw reload >/dev/null 2>&1 || true
+        firewall_allow_docker_port "${DERP_PORT}/tcp" || return 1
+        firewall_allow_docker_port "3478/udp" || return 1
+        if ! ufw reload; then
+            log_err "UFW 重载失败。请核查 IPv4/IPv6 的 DOCKER-USER 链，并运行 vpskit --audit 验证。"
+            return 1
+        fi
         log_ok "UFW 规则同步完成；按 C1–C3 核验 Docker 双栈后台端口和管理路径。"
     fi
 
@@ -946,7 +844,7 @@ _generate_srv_runbook() {
 
     (
         umask 077
-        cat > "${SRV_ROOT}/README.md" <<EOF
+        _srv_state write-runbook "$SRV_ROOT" <<EOF
 # 本机 /srv 容器编排运维手册 (权限 0600)
 
 > **隐私保护提示**：本机的真实公网 IP、Tailscale IP、随机高位端口与初始密钥已统一收纳至本文档**最底部【附录：本机专属端口与密钥档案（截图勿露）】**；前方操作章节均已做通用脱敏展示。
@@ -955,8 +853,9 @@ _generate_srv_runbook() {
 
 ## 一、 架构访问边界总览
 
-1. **管理后台（双救援通道：Tailscale 私网 ⇄ s-ui 唯一管理员账号域名，对等互备）**
+1. **管理后台（宿主机回环、SSH 转发与 NPMplus 管理域名）**
    - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**、**VPSKit Shield**。
+   - 管理端口默认绑定 127.0.0.1，可以通过 SSH 本地转发访问。若需 Tailscale 直连，在对应 Stack 的 .env 设置 ADMIN_BIND_PREFIX=<本机 Tailscale IPv4>:，再重建该 Stack。
    - **公网陌生人**：高位端口由 \`inet vpskit_edge\` WAN 原始目的规则与 UFW 丢弃；管理域名基于真实对端 \`\$vpskit_peer\` 白名单校验，陌生人一律返回 \`444\` 静默断连并进入独立 \`f2b_guard\` 集合封禁（绝不连坐 SSH）。
    - **非管理员节点用户**：在 \`s-ui\` 路由层直接 \`reject\` 拦截，无法触达管理域与内网 IP。
    - *(💡 本地代理提示：若本地电脑开启了系统代理连 \`s-ui\`，请在本地代理规则中将 Tailscale 网段 \`100.64.0.0/10\` 设为 \`DIRECT\` 直连，否则访问 TS 地址会被远端 \`ip_is_private\` 规则拒绝。)*
@@ -968,7 +867,7 @@ _generate_srv_runbook() {
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
    - **08-warp**：固定内网地址 \`${WARP_NET_IP}:1080\`，容器内自带 Cloudflare WARP IPv6/IPv4 双栈出口，专供 \`02-s-ui\` 防送中分流与 \`03-cpa\` 按需调用，绝不接管宿主机路由。
-   - \`vpskit-warp-restart.timer\` 仅重启运行中的 warp。本次配置的维护时间为 \`${WARP_RESTART_CALENDAR:-跳过安装}\`，随机延迟最多 10 分钟。
+   - \`vpskit-warp-restart.timer\` 仅重启运行中的 warp。本次配置的维护时间为 \`${WARP_RESTART_CALENDAR:-已停用}\`，随机延迟最多 10 分钟。
 
 ---
 
@@ -1019,7 +918,7 @@ _generate_srv_runbook() {
    - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`
    - \`pan.<你的主域名>\` -> \`http://filebrowser:8080\` | **不贴**管理白名单（公网正常访问与分享；开 Disable Request Buffering）
 3. **03-cpa 后台登录、Keeper 用量面板、上游绑号与熟人分发子 Key 流程**：
-   - 通过 Tailscale (\`http://${ts_ip}:${CPA_ADMIN_PORT}/management.html\`) 或挂本机 \`s-ui\` 唯一管理员节点打开 \`https://ops-cpa.${SRV_DOMAIN}\`，输入底部附录的 **CPA 远程管理 Secret** 登录。
+   - 通过宿主机回环或 SSH 转发 (\`http://127.0.0.1:${CPA_ADMIN_PORT}/management.html\`) 或挂本机 \`s-ui\` 唯一管理员节点打开 \`https://ops-cpa.${SRV_DOMAIN}\`，输入底部附录的 **CPA 远程管理 Secret** 登录。
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **按用途/熟人分 Key（Keeper 100% 识别）**：点侧栏 \`API Key Manager\`（\`cpa-secret-manager\`），直接创建官方同构 \`sk-...\` 密钥，为每把 Key 设置中文备注、过期时间、Token/金额预算上限与**独立模型白名单**（客户端填 \`https://api.${SRV_DOMAIN}/v1\`）。
@@ -1073,22 +972,21 @@ sudo vpskit --cpa-plugins
 # cd /srv/stacks/03-cpa && docker compose --profile archive up -d && docker restart cpa
 
 # 7. 验证 08-warp 隧道与 IPv6 出口状态
-source /srv/ops/ports.env
-curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.com/cdn-cgi/trace | grep -E 'ip=|loc=|warp='
+curl -s --socks5-hostname 127.0.0.1:${WARP_LOCAL_PORT:-1080} https://www.cloudflare.com/cdn-cgi/trace | grep -E 'ip=|loc=|warp='
 \`\`\`
 
 ---
 
 ## 附录：本机专属端口、密钥与 Tailscale DERP 档案【敏感区 · 截图勿露】
 
-### 1. Tailscale 私网直连管理地址 (救援通道 #1)
+### 1. 宿主机回环管理地址
 - **Tailscale 本机内网 IP**: \`${ts_ip}\`
-- **00-dockge 控制台**   : \`http://${ts_ip}:${DOCKGE_PORT}\`
-- **01-npmplus 管理后台**: \`https://${ts_ip}:${NPM_ADMIN_PORT}\` *(HTTPS 自签证书)*
-- **02-s-ui 节点面板**   : \`http://${ts_ip}:${SUI_PANEL_PORT}/app/\`
-- **03-cpa 管理面板**    : \`http://${ts_ip}:${CPA_ADMIN_PORT}/management.html\`
-- **03-cpa Keeper 面板** : \`http://${ts_ip}:${CPA_KEEPER_PORT}/keeper/\` *(同源域名: \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`)*
-- **06-filebrowser 调试**: \`http://${ts_ip}:${FB_PORT}\` *(公网共享请走 NPMplus 443 反代)*
+- **00-dockge 控制台**   : \`http://127.0.0.1:${DOCKGE_PORT}\`
+- **01-npmplus 管理后台**: \`https://127.0.0.1:${NPM_ADMIN_PORT}\` *(HTTPS 自签证书)*
+- **02-s-ui 节点面板**   : \`http://127.0.0.1:${SUI_PANEL_PORT}/app/\`
+- **03-cpa 管理面板**    : \`http://127.0.0.1:${CPA_ADMIN_PORT}/management.html\`
+- **03-cpa Keeper 面板** : \`http://127.0.0.1:${CPA_KEEPER_PORT}/keeper/\` *(同源域名: \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`)*
+- **06-filebrowser 调试**: \`http://127.0.0.1:${FB_PORT}\` *(公网共享请走 NPMplus 443 反代)*
 
 ### 2. 公网已放行端口与内网固定地址
 - **NPMplus HTTPS 网关** : \`443/tcp\` + \`443/udp\` (net_core: \`${NPM_NET_IP}\`)
@@ -1130,8 +1028,6 @@ curl -s --socks5-hostname 127.0.0.1:\${WARP_LOCAL_PORT} https://www.cloudflare.c
 \`\`\`
 EOF
     )
-    chmod 0600 "${SRV_ROOT}/README.md"
-    chown root:root "${SRV_ROOT}/README.md"
 }
 
 run_module_srv_stacks() {
@@ -1139,13 +1035,13 @@ run_module_srv_stacks() {
     require_root
     detect_os
 
-    _ensure_docker_net_core
-    _init_or_load_srv_ports
-    _setup_srv_directories_and_permissions
+    _ensure_docker_net_core || return 1
+    _init_or_load_srv_ports || return 1
+    _setup_srv_directories_and_permissions || return 1
     edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}"
-    _render_stack_files
-    _setup_tailscale_ufw_and_fail2ban
-    _setup_warp_maintenance_timer
+    _render_stack_files || return 1
+    _setup_tailscale_ufw_and_fail2ban || return 1
+    _setup_warp_maintenance_timer || return 1
     _generate_srv_runbook
 
     echo ""
@@ -1155,12 +1051,12 @@ run_module_srv_stacks() {
     printf '  %-24s : %s\n' "Stack 编排根目录" "/srv/stacks/ (00-dockge ~ 09-subboost)"
     printf '  %-24s : %s\n' "专属速查与密钥手册" "/srv/README.md (chmod 0600)"
     echo "  --------------------------------------------------------------------"
-    printf '  %-24s : %s/tcp (双救援: TS私网 + s-ui管理员域)\n' "00-dockge 面板端口" "$DOCKGE_PORT"
+    printf '  %-24s : %s/tcp (默认回环)\n' "00-dockge 面板端口" "$DOCKGE_PORT"
     printf '  %-24s : %s/tcp | net_core=%s (双救援)\n' "01-npmplus 后台端口" "$NPM_ADMIN_PORT" "$NPM_NET_IP"
     printf '  %-24s : %s/tcp | net_core=%s (双救援)\n' "02-s-ui 管理面板端口" "$SUI_PANEL_PORT" "$SUI_NET_IP"
     printf '  %-24s : Reality=%s/tcp | Hy2=%s/udp | AnyTLS=%s/tcp\n' "02-s-ui 预放行节点端口" "$SUI_REALITY_PORT" "$SUI_HY2_PORT" "$SUI_ANYTLS_PORT"
-    printf '  %-24s : CPA=%s/tcp | Keeper=%s/tcp (双救援: TS私网 + s-ui管理员域)\n' "03-cpa 管理与 Keeper" "$CPA_ADMIN_PORT" "$CPA_KEEPER_PORT"
-    printf '  %-24s : 公网经 NPMplus 443 反代共享 | TS直连=%s/tcp\n' "06-filebrowser 共享网盘" "$FB_PORT"
+    printf '  %-24s : CPA=%s/tcp | Keeper=%s/tcp (默认回环)\n' "03-cpa 管理与 Keeper" "$CPA_ADMIN_PORT" "$CPA_KEEPER_PORT"
+    printf '  %-24s : 公网经 NPMplus 443 反代共享 | 回环=%s/tcp\n' "06-filebrowser 共享网盘" "$FB_PORT"
     printf '  %-24s : DERP=%s/tcp | STUN=%s/udp (防白嫖已开)\n' "07-derper 私有中转端口" "$DERP_PORT" "$DERP_STUN_PORT"
     printf '  %-24s : %s:1080 (内网) | 127.0.0.1:%s (调试)\n' "08-warp 独立出口代理" "$WARP_NET_IP" "$WARP_LOCAL_PORT"
     printf '  %-24s : 公网经 NPMplus 443 反代 | 127.0.0.1:%s (回环)\n' "09-subboost 订阅转换" "$SUBBOOST_LOCAL_PORT"
@@ -1501,190 +1397,21 @@ srv_services_menu() {
 #   - request-log 仅在「缺失」时写入 true（用户显式写了 false 则尊重并提示）
 #   - 写入 request-log 时，同步把过小的 logs-max-total-size-mb 抬到 1024
 #   - plugins.configs.request-viewer 缺少 logs-dir / ws-listen 时补齐
-_srv_cpa_ensure_viewer_config() {
-    local cfg="${SRV_ROOT}/data/cpa/config.yaml"
-    [[ -f "$cfg" ]] || return 0
-    compgen -G "${SRV_ROOT}/data/cpa/plugins/linux/*/request-viewer*.so" >/dev/null 2>&1 || return 0
-    command -v python3 >/dev/null 2>&1 || { log_warn "未找到 python3，跳过 request-viewer 配置自动补齐。"; return 0; }
-    local bak
-    bak="$(mktemp "${cfg}.bak.$(date +%Y%m%d%H%M%S).XXXXXX")"
-    cp "$cfg" "$bak"
-    chmod 0600 "$bak"
-    chown root:root "$bak"
-    local out
-    out="$(python3 - "$cfg" <<'PY'
-import re, sys
-path = sys.argv[1]
-lines = open(path, encoding="utf-8").read().split("\n")
-notes = []
-
-def indent_of(l): return len(l) - len(l.lstrip(" "))
-
-# ---- request-log / logs-max-total-size-mb ----
-rl = [i for i, l in enumerate(lines) if re.match(r"^\s*request-log:", l)]
-if rl:
-    if re.search(r"request-log:\s*false", lines[rl[0]]):
-        notes.append("request-log 已被显式设为 false，保持不变（request-viewer 将只能看到错误日志）")
-else:
-    anchor = None
-    for i, l in enumerate(lines):
-        if re.match(r"^\s*logging-to-file:", l):
-            anchor = i
-            break
-    if anchor is None:
-        for i, l in enumerate(lines):
-            if re.match(r"^\s+logs:\s*$", l):
-                anchor = i
-                break
-    if anchor is not None:
-        ind = " " * (indent_of(lines[anchor]) if re.match(r"^\s*logging-to-file:", lines[anchor]) else indent_of(lines[anchor]) + 2)
-        lines.insert(anchor + 1, f"{ind}request-log: true")
-        notes.append("已写入 request-log: true")
-    else:
-        lines.append("request-log: true")
-        notes.append("已在文件末尾写入 request-log: true")
-    for i, l in enumerate(lines):
-        m = re.match(r"^(\s*)logs-max-total-size-mb:\s*(\d+)", l)
-        if m and int(m.group(2)) < 1024:
-            lines[i] = f"{m.group(1)}logs-max-total-size-mb: 1024"
-            notes.append("logs-max-total-size-mb 已抬到 1024")
-
-# ---- plugins.configs.request-viewer ----
-want = {"logs-dir": '"/CLIProxyAPI/logs"', "ws-listen": '"off"'}
-start = next((i for i, l in enumerate(lines) if re.match(r"^\s+request-viewer:\s*$", l)), None)
-if start is not None:
-    base = indent_of(lines[start])
-    end = start + 1
-    present = set()
-    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
-        m = re.match(r"^\s+([\w-]+):", lines[end])
-        if m: present.add(m.group(1))
-        end += 1
-    # 回退尾部空行，避免插到下一个块之后
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    add = [f"{' ' * (base + 2)}{k}: {v}" for k, v in want.items() if k not in present]
-    if add:
-        lines[end:end] = add
-        notes.append("已补齐 request-viewer 的 " + "/".join(k for k in want if k not in present))
-else:
-    cfgi = next((i for i, l in enumerate(lines) if re.match(r"^\s+configs:\s*$", l)), None)
-    if cfgi is not None:
-        ind = " " * (indent_of(lines[cfgi]) + 2)
-        block = [f"{ind}request-viewer:", f"{ind}  enabled: true"] + [f"{ind}  {k}: {v}" for k, v in want.items()]
-        lines[cfgi + 1:cfgi + 1] = block
-        notes.append("已新增 plugins.configs.request-viewer 块")
-    else:
-        notes.append("未找到 plugins.configs，请手动添加 request-viewer 配置")
-
-open(path, "w", encoding="utf-8").write("\n".join(lines))
-print("; ".join(notes))
-PY
-)"
-    if cmp -s -- "$cfg" "$bak"; then
-        rm -f -- "$bak"
-        log_info "request-viewer 配置未变更。${out}"
-    else
-        log_ok "request-viewer 配置检查: ${out}（备份: ${bak}）"
-    fi
+_srv_cpa() {
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/cpa_config.py" "$SRV_ROOT" "$@"
 }
 
-# 幂等补齐 CPA 的 trusted-proxies（仅信任 NPMplus 单 IP 透传真实调用方 IP，兼容 v8 server.trusted-proxies 与旧扁平布局）
-_srv_cpa_ensure_trusted_proxies() {
-    local cfg="${SRV_ROOT}/data/cpa/config.yaml"
-    [[ -f "$cfg" ]] || return 0
-    command -v python3 >/dev/null 2>&1 || return 0
-    local npm_ip="${NPM_NET_IP:-}"
-    if [[ -z "$npm_ip" && -f "${SRV_ROOT}/ops/ports.env" ]]; then
-        npm_ip="$(awk -F= '/^NPM_NET_IP=/{gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' "${SRV_ROOT}/ops/ports.env" 2>/dev/null || true)"
-    fi
-    npm_ip="${npm_ip:-172.22.0.10}"
-    local cidr="${npm_ip}/32"
-
-    local bak
-    bak="$(mktemp "${cfg}.bak.$(date +%Y%m%d%H%M%S).XXXXXX")"
-    cp "$cfg" "$bak"
-    chmod 0600 "$bak"
-    chown root:root "$bak" 2>/dev/null || true
-
+_srv_cpa_ensure_viewer_config() {
     local out
-    out="$(python3 - "$cfg" "$npm_ip" "$cidr" <<'PY'
-import re, sys
-path, npm_ip, cidr = sys.argv[1], sys.argv[2], sys.argv[3]
-lines = open(path, encoding="utf-8").read().split("\n")
+    out="$(_srv_cpa viewer)" || return 1
+    log_info "CPA request-viewer: ${out}"
+}
 
-def indent_of(l): return len(l) - len(l.lstrip(" "))
-
-tp_idx = next((i for i, l in enumerate(lines) if re.match(r"^\s*trusted-proxies\s*:", l)), None)
-if tp_idx is not None:
-    line = lines[tp_idx]
-    base = indent_of(line)
-    # 检查行内列表，如 trusted-proxies: [] 或 trusted-proxies: ["172.22.0.10/32"]
-    after = line.split(":", 1)[1].split("#", 1)[0].strip()
-    if after:
-        if npm_ip in after:
-            print("trusted-proxies 已包含 NPMplus IP")
-            sys.exit(0)
-        if after == "[]":
-            lines[tp_idx] = f"{' ' * base}trusted-proxies:"
-            lines.insert(tp_idx + 1, f"{' ' * (base + 2)}- \"{cidr}\"")
-            open(path, "w", encoding="utf-8").write("\n".join(lines))
-            print(f"已为 trusted-proxies 补入 {cidr}")
-            sys.exit(0)
-        # 非空行内数组，如 ["127.0.0.1"]
-        if after.startswith("[") and after.endswith("]"):
-            inner = after[1:-1].strip()
-            new_val = f'[{inner}, "{cidr}"]' if inner else f'["{cidr}"]'
-            lines[tp_idx] = f"{' ' * base}trusted-proxies: {new_val}"
-            open(path, "w", encoding="utf-8").write("\n".join(lines))
-            print(f"已向 trusted-proxies 追加 {cidr}")
-            sys.exit(0)
-    end = tp_idx + 1
-    found = False
-    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
-        if re.search(rf'(?:^|[\s"\'-]){re.escape(npm_ip)}(?:/32)?(?:$|[\s"\'])', lines[end]):
-            found = True
-        end += 1
-    if found:
-        print("trusted-proxies 已包含 NPMplus IP")
-        sys.exit(0)
-    while end > tp_idx + 1 and not lines[end - 1].strip():
-        end -= 1
-    lines.insert(end, f"{' ' * (base + 2)}- \"{cidr}\"")
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print(f"已向 trusted-proxies 追加 {cidr}")
-    sys.exit(0)
-
-# 不存在 trusted-proxies：优先识别 v8 嵌套 server: 块，否则写入顶层
-srv_idx = next((i for i, l in enumerate(lines) if re.match(r"^server:\s*(?:#.*)?$", l)), None)
-if srv_idx is not None:
-    end = srv_idx + 1
-    port_idx = None
-    while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > 0):
-        if re.match(r"^\s+port:\s*", lines[end]):
-            port_idx = end
-        end += 1
-    insert_at = (port_idx + 1) if port_idx is not None else (srv_idx + 1)
-    ind = " " * (indent_of(lines[port_idx]) if port_idx is not None else 2)
-    lines[insert_at:insert_at] = [f"{ind}trusted-proxies:", f"{ind}  - \"{cidr}\""]
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print(f"已在 server 下写入 trusted-proxies: [{cidr}]")
-else:
-    port_idx = next((i for i, l in enumerate(lines) if re.match(r"^port:\s*", l)), None)
-    insert_at = (port_idx + 1) if port_idx is not None else 0
-    lines[insert_at:insert_at] = ["trusted-proxies:", f"  - \"{cidr}\""]
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print(f"已在顶层写入 trusted-proxies: [{cidr}]")
-PY
-)"
-    if cmp -s -- "$cfg" "$bak"; then
-        rm -f -- "$bak"
-        log_info "CPA trusted-proxies 未变更。${out}"
-    else
-        chown 20030:20030 "$cfg" 2>/dev/null || true
-        chmod 0600 "$cfg" 2>/dev/null || true
-        log_ok "CPA 真实 IP 透传配置已更新: ${out}（重启 cpa 容器后生效；备份: ${bak}）"
-    fi
+# 仅信任 NPMplus 单 IP 透传真实调用方 IP，兼容 v8 与旧扁平布局。
+_srv_cpa_ensure_trusted_proxies() {
+    local out
+    out="$(_srv_cpa trusted-proxies "${NPM_NET_IP:-}")" || return 1
+    log_info "CPA trusted-proxies: ${out}"
 }
 
 srv_cpa_sync_plugins() {
@@ -1699,164 +1426,23 @@ srv_cpa_sync_plugins() {
         *) die "当前 CPU 架构 (${CPU_ARCH}) 暂不支持预编译 CPA 原生插件 (仅支持 amd64/arm64)。" ;;
     esac
 
-    local cmd
-    for cmd in curl jq unzip sha256sum; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            log_info "检测到缺少依赖工具 '${cmd}'，正在自动补装..."
-            apt_update_safe
-            apt_install_safe curl jq unzip coreutils
-            break
-        fi
-    done
-
-    _ensure_service_uid 20030 svc_cpa
-    local plugin_root="${SRV_ROOT}/data/cpa/plugins"
-    local target_so_dir="${plugin_root}/linux/${goarch}"
-    local target_bin_dir="${SRV_ROOT}/data/cpa/bin"
-    install -d -m 0750 -o root -g 20030 "$plugin_root"
-    install -d -m 0750 -o root -g 20030 "${plugin_root}/linux"
-    install -d -m 0750 -o root -g 20030 "$target_so_dir"
-    install -d -m 0750 -o root -g 20030 "$target_bin_dir"
-
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    # shellcheck disable=SC2064
-    trap "rm -rf '${tmp_dir}'" RETURN
-
-    local official_plugins=(
-        "cpa-secret-manager|ygq-future/cpa-secret-manager"
-        "codex-fleet-manager|doer-ee/cpa-plugin-codex-fleet-manager"
-        "codex-switch-guard|Rat0323/cpa-plugin-codex-switch-guard"
-        "antigravity-proactive-refresh|Senn-s-Team/cpa-antigravity-proactive-refresh"
-        "lamplighter|PosvdM/cpa-plugin-lamplighter"
-        "keeper|Willxup/cpa-plugin-usage-keeper"
-        "cpa-session-archive|linonetwo/cpa-session-archive"
-        "request-viewer|sfhsu/cpa_request_viewer"
-    )
-
-    local ok_cnt=0 fail_cnt=0 col_updated="false"
-    local entry pid repo rel_json tag_name zip_name zip_url sum_url exp_sha act_sha so_found
-    local gh_auth_hdr=()
-    if [[ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]]; then
-        gh_auth_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN}}")
+    if ! command -v curl >/dev/null 2>&1; then
+        apt_update_safe || return 1
+        apt_install_safe curl ca-certificates || return 1
     fi
 
-    # 1. 拉取并校验官方商店精简全套 8 款 GitHub Release 插件 (+ session-collector 独立二进制)
-    for entry in "${official_plugins[@]}"; do
-        pid="${entry%%|*}"
-        repo="${entry#*|}"
-        log_info "正在查询 [${pid}] (${repo}) 最新 Release 元数据..."
-
-        rel_json="$(curl -fsSL --retry 3 -H "User-Agent: vps-init-kit/${VPSKIT_VERSION:-1.4}" \
-            "${gh_auth_hdr[@]}" \
-            "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null || true)"
-        if [[ -z "$rel_json" ]]; then
-            log_warn "无法获取 ${repo} Release 信息（可能受 GitHub API 速率限制），跳过 ${pid}。"
-            fail_cnt=$((fail_cnt + 1))
-            continue
-        fi
-
-        tag_name="$(jq -r '.tag_name // empty' <<< "$rel_json")"
-        read -r zip_name zip_url <<< "$(jq -r --arg arch "$goarch" \
-            '.assets[] | select(.name | test("_linux_" + $arch + "\\.zip$")) | "\(.name) \(.browser_download_url)"' \
-            <<< "$rel_json" | head -n 1)"
-
-        local sum_urls=() u
-        while IFS= read -r u; do
-            [[ -n "$u" ]] && sum_urls+=("$u")
-        done < <(jq -r '.assets[] | select(.name == "SHA256SUMS" or .name == "checksums.txt") | .browser_download_url' <<< "$rel_json")
-
-        if [[ -z "$zip_url" || "${#sum_urls[@]}" -eq 0 ]]; then
-            log_warn "[${pid}] 未找到适配 linux/${goarch} 的 zip 资产或 checksums 文件，跳过。"
-            fail_cnt=$((fail_cnt + 1))
-            continue
-        fi
-
-        : > "${tmp_dir}/${pid}.sums"
-        for u in "${sum_urls[@]}"; do
-            curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$u" >> "${tmp_dir}/${pid}.sums" 2>/dev/null || true
-            printf '\n' >> "${tmp_dir}/${pid}.sums"
-        done
-
-        if ! curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$zip_url" -o "${tmp_dir}/${zip_name}" || \
-           [[ ! -s "${tmp_dir}/${pid}.sums" ]]; then
-            log_warn "[${pid}] 下载资产失败，跳过。"
-            fail_cnt=$((fail_cnt + 1))
-            continue
-        fi
-
-        exp_sha="$(awk -v fn="$zip_name" '$2 == fn || $2 == "*"fn || $2 ~ "/"fn"$" {print $1; exit}' "${tmp_dir}/${pid}.sums")"
-        act_sha="$(sha256sum "${tmp_dir}/${zip_name}" | awk '{print $1}')"
-        if [[ -z "$exp_sha" || "${act_sha,,}" != "${exp_sha,,}" ]]; then
-            log_err "[${pid}] SHA-256 校验失败！(预期: ${exp_sha:-未知}, 实际: ${act_sha})，已拦截防篡改！"
-            fail_cnt=$((fail_cnt + 1))
-            continue
-        fi
-
-        install -d -m 0700 "${tmp_dir}/ext_${pid}"
-        unzip -oq "${tmp_dir}/${zip_name}" -d "${tmp_dir}/ext_${pid}"
-        so_found="$(find "${tmp_dir}/ext_${pid}" -type f -name "*.so" | head -n 1)"
-        if [[ -z "$so_found" ]]; then
-            log_warn "[${pid}] 解压包内未检索到 .so 动态库，跳过。"
-            fail_cnt=$((fail_cnt + 1))
-            continue
-        fi
-
-        rm -f "${target_so_dir}/${pid}"*.so "${plugin_root}/${pid}"*.so
-        install -m 0640 -o root -g 20030 "$so_found" "${target_so_dir}/$(basename "$so_found")"
-        ok_cnt=$((ok_cnt + 1))
-        log_ok "[${pid} ${tag_name}] SHA-256 校验通过 -> 已只读锁权写入 ${target_so_dir}/$(basename "$so_found")"
-
-        # 顺带同步 cpa-session-archive 配套的 collector 独立二进制（供特殊时期 --profile archive 使用）
-        if [[ "$pid" == "cpa-session-archive" ]]; then
-            local col_name="cpa-session-collector-linux-${goarch}"
-            local col_url col_exp col_act
-            col_url="$(jq -r --arg cn "$col_name" '.assets[] | select(.name == $cn) | .browser_download_url' <<< "$rel_json" | head -n 1)"
-            if [[ -n "$col_url" ]]; then
-                if curl -fsSL --retry 3 -H "User-Agent: curl/8.5.0" "$col_url" -o "${tmp_dir}/${col_name}"; then
-                    col_exp="$(awk -v fn="$col_name" '$2 == fn || $2 == "*"fn || $2 ~ "/"fn"$" {print $1; exit}' "${tmp_dir}/${pid}.sums")"
-                    col_act="$(sha256sum "${tmp_dir}/${col_name}" | awk '{print $1}')"
-                    if [[ -n "$col_exp" && "${col_act,,}" == "${col_exp,,}" ]]; then
-                        install -m 0750 -o root -g 20030 "${tmp_dir}/${col_name}" "${target_bin_dir}/cpa-session-collector"
-                        col_updated="true"
-                        log_ok "[cpa-session-collector ${tag_name}] SHA-256 校验通过 -> 已写入 ${target_bin_dir}/cpa-session-collector"
-                    else
-                        log_warn "[cpa-session-collector] SHA-256 校验未通过，未更新二进制。"
-                    fi
-                fi
-            fi
-        fi
-    done
-
-    # 2. 清理已精简淘汰的旧插件动态库，确保只读插件目录干净零冗余
-    local legacy_pid
-    for legacy_pid in cpa-manager-plus privacyfilter quota-auto-balance quota-pacer cpa-key-policy cpa-reductant client-guard live-routes cpa-prometheus team-routing; do
-        if compgen -G "${target_so_dir}/${legacy_pid}*.so" >/dev/null 2>&1 || \
-           compgen -G "${plugin_root}/${legacy_pid}*.so" >/dev/null 2>&1; then
-            rm -f "${target_so_dir}/${legacy_pid}"*.so "${plugin_root}/${legacy_pid}"*.so
-            log_info "已清理已淘汰的旧插件动态库: ${legacy_pid}"
-        fi
-    done
-    rm -f "${plugin_root}/quota_auto_balance_originals.json"
-
-    # 3. 终态递归加固防篡改权限 (root:20030, 目录 0750, 动态库与只读占位 0640)
-    chown -R root:20030 "$plugin_root" "$target_bin_dir"
-    find "$plugin_root" -type d -exec chmod 0750 {} +
-    find "$plugin_root" -type f -exec chmod 0640 {} +
-
-    _srv_cpa_ensure_viewer_config
-    _srv_cpa_ensure_trusted_proxies
-
-    echo ""
-    log_info "CPA 插件同步汇总: 成功=${ok_cnt} | 失败/跳过=${fail_cnt} (目录锁死 root:20030 只读)"
+    _ensure_service_uid 20030 svc_cpa || return 1
+    GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}" _srv_cpa plugin-sync "$goarch" || return 1
+    _srv_cpa_ensure_viewer_config || return 1
+    _srv_cpa_ensure_trusted_proxies || return 1
 
     if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa'; then
         if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "检测到 cpa 容器正在运行，是否立即重启以加载最新插件动态库？" "y"; then
-            if [[ "$col_updated" == "true" ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
-                docker restart cpa-session-collector >/dev/null
+            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
+                docker restart cpa-session-collector >/dev/null || return 1
                 log_ok "cpa-session-collector 容器已同步重启并加载最新归档器二进制。"
             fi
-            docker restart cpa >/dev/null
+            docker restart cpa >/dev/null || return 1
             log_ok "cpa 容器已平滑重启并加载最新只读插件。"
         fi
     fi
@@ -1887,165 +1473,84 @@ readonly -a _SRV_CONTAINER_STOP_ORDER=(
     warp
 )
 
-# 停止当前正在运行的 /srv 容器并将名称记录到全局数组 _SRV_STOPPED_CONTAINERS
 _SRV_STOPPED_CONTAINERS=()
+_SRV_STOP_IN_PROGRESS=""
+
+_srv_archive_lock() {
+    exec {srv_archive_lock}>/run/vpskit-srv-archive.lock || return 1
+    flock -n "$srv_archive_lock" || die "另一项 /srv 备份或恢复正在运行。"
+}
+
+# 只追踪本轮原本运行的容器 ID，避免误启动原先停止或被替换的容器。
 _srv_stop_running_containers() {
-    _SRV_STOPPED_CONTAINERS=()
     command -v docker >/dev/null 2>&1 || return 0
-
-    local running_list
-    running_list="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
-    [[ -z "$running_list" ]] && return 0
-
-    local cname
+    local running_list cname id
+    running_list="$(docker ps --no-trunc --format '{{.ID}} {{.Names}}')" || return 1
     for cname in "${_SRV_CONTAINER_STOP_ORDER[@]}"; do
-        if grep -qx "$cname" <<< "$running_list"; then
-            log_info "正在平滑停止容器以保证数据库一致性: ${cname}"
-            if docker stop -t 20 "$cname" >/dev/null 2>&1; then
-                _SRV_STOPPED_CONTAINERS+=("$cname")
-            else
-                log_warn "容器 ${cname} 停止返回非零状态，请稍后核查。"
-            fi
+        id="$(awk -v name="$cname" '$2 == name {print $1; exit}' <<< "$running_list")"
+        [[ -n "$id" ]] || continue
+        log_info "正在平滑停止容器以保证数据库一致性: ${cname}"
+        _SRV_STOP_IN_PROGRESS="$id"
+        if ! docker stop -t 20 "$id" >/dev/null; then
+            log_err "停止容器 ${cname} 失败，正在中止并恢复已停止容器。"
+            return 1
         fi
+        _SRV_STOPPED_CONTAINERS+=("$id")
+        _SRV_STOP_IN_PROGRESS=""
     done
 }
 
-# 按逆序恢复此前停止的容器（幂等安全）
 _srv_resume_stopped_containers() {
-    local count="${#_SRV_STOPPED_CONTAINERS[@]}"
-    (( count == 0 )) && return 0
-    command -v docker >/dev/null 2>&1 || return 0
-
-    local i cname
-    for (( i = count - 1; i >= 0; i-- )); do
-        cname="${_SRV_STOPPED_CONTAINERS[$i]}"
-        log_info "正在恢复启动容器: ${cname}"
-        docker start "$cname" >/dev/null 2>&1 || log_warn "容器 ${cname} 自动重启失败，请手动排查。"
-    done
-    _SRV_STOPPED_CONTAINERS=()
-}
-
-# 统一锁定 /srv 关键目录与机密文件最小权限边界
-_srv_enforce_permissions() {
-    _ensure_service_uid 20010 svc_npmplus
-    _ensure_service_uid 20030 svc_cpa
-    _ensure_service_uid 20040 svc_komari
-    _ensure_service_uid 20050 svc_vaultwarden
-    _ensure_service_uid 20060 svc_filebrowser
-
-    install -d -m 0750 -o root -g root "$SRV_ROOT"
-    install -d -m 0750 -o root -g root "${SRV_ROOT}/stacks" "${SRV_ROOT}/data"
-    install -d -m 0750 -o root -g adm "${SRV_ROOT}/logs"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops"
-    install -d -m 0700 -o root -g root "${SRV_ROOT}/ops/nginx-snippets" "${SRV_ROOT}/ops/s-ui-snippets"
-
-    # 锁定 01-npmplus 日志与证书挂载目录，避免 root 抢占写权限
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus"
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls"
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/data/npmplus/tls/certbot"
-    install -d -m 0750 -o 20010 -g 20010 "${SRV_ROOT}/logs/npmplus"
-    local lf
-    for lf in access.log error.log fallback_access.log fallback_error.log; do
-        if [[ ! -f "${SRV_ROOT}/logs/npmplus/${lf}" ]]; then
-            install -m 0640 -o 20010 -g 20010 /dev/null "${SRV_ROOT}/logs/npmplus/${lf}"
-        else
-            chown 20010:20010 "${SRV_ROOT}/logs/npmplus/${lf}"
-            chmod 0640 "${SRV_ROOT}/logs/npmplus/${lf}"
-        fi
-    done
-
-    # 锁定各服务数据卷属主
-    [[ -d "${SRV_ROOT}/data/s-ui" ]] && chown -R root:root "${SRV_ROOT}/data/s-ui"
-    [[ -d "${SRV_ROOT}/data/komari" ]] && chown -R 20040:20040 "${SRV_ROOT}/data/komari"
-    [[ -d "${SRV_ROOT}/data/vaultwarden" ]] && chown -R 20050:20050 "${SRV_ROOT}/data/vaultwarden"
-    [[ -d "${SRV_ROOT}/data/filebrowser" ]] && chown -R 20060:20060 "${SRV_ROOT}/data/filebrowser"
-    if [[ -d "${SRV_ROOT}/data/subboost/db" ]]; then
-        chown -R 70:70 "${SRV_ROOT}/data/subboost/db"
-        chmod 0700 "${SRV_ROOT}/data/subboost/db"
-    fi
-    [[ -d "${SRV_ROOT}/data/vpskit-geoip" ]] && {
-        chown -R root:root "${SRV_ROOT}/data/vpskit-geoip"
-        chmod 0755 "${SRV_ROOT}/data/vpskit-geoip"
-    }
-
-    # 03-cpa：业务状态 20030 可写 + 原生插件与 collector 二进制锁死 root:20030 只读
-    if [[ -d "${SRV_ROOT}/data/cpa" ]]; then
-        local sub
-        for sub in auths static plugin-data; do
-            if [[ -d "${SRV_ROOT}/data/cpa/${sub}" ]]; then
-                chown -R 20030:20030 "${SRV_ROOT}/data/cpa/${sub}"
+    local running id i status=0
+    local -a failed=()
+    if [[ -n "$_SRV_STOP_IN_PROGRESS" ]]; then
+        # docker stop 的客户端可能在 daemon 完成停止后才报错或被中断。
+        if running="$(docker inspect -f '{{.State.Running}}' "$_SRV_STOP_IN_PROGRESS")"; then
+            if [[ "$running" == false ]] && { (( ${#_SRV_STOPPED_CONTAINERS[@]} == 0 )) || [[ "${_SRV_STOPPED_CONTAINERS[-1]}" != "$_SRV_STOP_IN_PROGRESS" ]]; }; then
+                _SRV_STOPPED_CONTAINERS+=("$_SRV_STOP_IN_PROGRESS")
             fi
-        done
-        if [[ -f "${SRV_ROOT}/data/cpa/config.yaml" ]]; then
-            chown 20030:20030 "${SRV_ROOT}/data/cpa/config.yaml"
-            chmod 0600 "${SRV_ROOT}/data/cpa/config.yaml"
-        fi
-        if [[ -f "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key" ]]; then
-            chown 20030:20030 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
-            chmod 0600 "${SRV_ROOT}/data/cpa/plugin-data/reductant/hmac.key"
-        fi
-        if [[ -d "${SRV_ROOT}/data/cpa/plugins" ]]; then
-            chown -R root:20030 "${SRV_ROOT}/data/cpa/plugins"
-            find "${SRV_ROOT}/data/cpa/plugins" -type d -exec chmod 0750 {} +
-            find "${SRV_ROOT}/data/cpa/plugins" -type f -exec chmod 0640 {} +
-        fi
-        if [[ -d "${SRV_ROOT}/data/cpa/bin" ]]; then
-            chown -R root:20030 "${SRV_ROOT}/data/cpa/bin"
-            find "${SRV_ROOT}/data/cpa/bin" -type d -exec chmod 0750 {} +
-            find "${SRV_ROOT}/data/cpa/bin" -type f -exec chmod 0750 {} +
+            _SRV_STOP_IN_PROGRESS=""
+        else
+            status=1
+            log_err "无法核对中断中的容器状态: ${_SRV_STOP_IN_PROGRESS}"
         fi
     fi
-
-    # 锁定所有机密文件 0600 root:root
-    local f
-    shopt -s nullglob
-    for f in \
-        "${SRV_ROOT}/ops/ports.env" \
-        "${SRV_ROOT}/ops/source-whitelist.conf" \
-        "${SRV_ROOT}/ops/geo-deny-countries.conf" \
-        "${SRV_ROOT}/ops/edge.json" \
-        "${SRV_ROOT}/ops/edge.json.migrated-backup" \
-        "${SRV_ROOT}/ops/Country.mmdb" \
-        "${SRV_ROOT}/ops/nginx-snippets/"*.conf \
-        "${SRV_ROOT}/ops/s-ui-snippets/"*.json \
-        "${SRV_ROOT}/stacks/"*/.env; do
-        [[ -e "$f" && ! -L "$f" ]] || continue
-        chown root:root "$f"
-        chmod 0600 "$f"
+    for (( i=${#_SRV_STOPPED_CONTAINERS[@]}-1; i>=0; i-- )); do
+        id="${_SRV_STOPPED_CONTAINERS[i]}"
+        log_info "正在恢复启动容器: ${id}"
+        if ! docker start "$id" >/dev/null; then
+            failed=("$id" "${failed[@]}")
+            log_err "容器 ${id} 自动恢复失败。"
+            status=1
+        fi
     done
-    for f in "${SRV_ROOT}/stacks/"*/compose.yaml; do
-        [[ -e "$f" && ! -L "$f" ]] || continue
-        chown root:root "$f"
-        chmod 0640 "$f"
-    done
-    shopt -u nullglob
+    _SRV_STOPPED_CONTAINERS=("${failed[@]}")
+    return "$status"
 }
 
-# 更新 .env 中单个键值（保留 0600 权限）
-_srv_upsert_env_file_kv() {
-    local env_path="$1"
-    local key="$2"
-    local val="$3"
-    [[ ! -f "$env_path" ]] && return 0
-    local tmp_f
-    tmp_f="$(mktemp)"
-    awk -v k="$key" -v v="$val" '
-        BEGIN { found=0 }
-        $0 ~ "^" k "=" { print k "=" v; found=1; next }
-        { print }
-        END { if (!found) print k "=" v }
-    ' "$env_path" > "$tmp_f"
-    (
-        umask 077
-        cat "$tmp_f" > "$env_path"
-    )
-    rm -f "$tmp_f"
-    chmod 0600 "$env_path"
-    chown root:root "$env_path"
+_srv_ensure_service_users() {
+    _ensure_service_uid 20010 svc_npmplus || return 1
+    _ensure_service_uid 20030 svc_cpa || return 1
+    _ensure_service_uid 20040 svc_komari || return 1
+    _ensure_service_uid 20050 svc_vaultwarden || return 1
+    _ensure_service_uid 20060 svc_filebrowser
+}
+
+_srv_restore_network_plan() {
+    local tree="$1" action="$2" ipam networks
+    command -v docker >/dev/null 2>&1 || die "恢复前需安装并启动 Docker (模块 03)。"
+    if ! ipam="$(docker network inspect --format '{{json .IPAM.Config}}' net_core 2>/dev/null)"; then
+        networks="$(docker network ls --filter 'name=^net_core$' --format '{{.Name}}')" || return 1
+        [[ -z "$networks" ]] || die "无法读取现有 net_core 的 IPAM，请检查 docker network inspect net_core。"
+        ipam=null
+    elif [[ "$ipam" == null ]]; then
+        ipam='[]'
+    fi
+    _srv_state "$action" "$tree" <<< "$ipam"
 }
 
 # 跨机打包备份 /srv 业务数据与配置 (vpskit --backup-srv)
-srv_backup_archive() {
+srv_backup_archive() (
     require_root
     log_step "/srv 业务栈跨机脱敏打包备份"
 
@@ -2061,8 +1566,6 @@ srv_backup_archive() {
     ts="$(date '+%Y%m%d-%H%M%S')"
     local default_out="${SRV_BACKUP_DIR:-/var/backups/vps-init-kit/archives}/vpskit-srv-backup-${ts}.tar.gz"
     if [[ -z "$out_path" ]]; then
-        install -d -m 0700 -o root -g root "${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}" \
-            "${SRV_BACKUP_DIR:-/var/backups/vps-init-kit/archives}"
         if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
             prompt_input "请输入备份归档输出路径" "$default_out" out_path
         else
@@ -2094,8 +1597,12 @@ srv_backup_archive() {
     fi
 
     local out_dir
-    out_dir="$(dirname "$out_path")"
-    install -d -m 0700 -o root -g root "$out_dir"
+    out_dir="$(dirname -- "$out_path")"
+    if [[ ! -d "$out_dir" ]]; then
+        (umask 077; mkdir -p -m 0700 -- "$out_dir") || return 1
+    fi
+    local srv_archive_lock
+    _srv_archive_lock || return 1
 
     local include_items=()
     local sub
@@ -2120,57 +1627,70 @@ srv_backup_archive() {
         tar_excludes+=("--exclude=srv/data/cpa/plugin-data/archive/archive.sqlite*")
     fi
 
-    local resume_needed="false"
-    if command -v docker >/dev/null 2>&1 && [[ -n "$(docker ps -q 2>/dev/null || true)" ]]; then
-        if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "是否临时平滑停止运行中的 /srv 容器以确保 SQLite 数据库无损一致（打包后自动恢复）？" "y"; then
-            _srv_stop_running_containers
-            resume_needed="true"
-        else
-            log_warn "已选择热备，如正在写入 SQLite（NPMplus / s-ui / Keeper）可能产生锁或半写状态。"
+    local work="" work_name="" archive_tmp srv_parent out_fd work_fd
+    srv_parent="$(dirname -- "$SRV_ROOT")"
+    exec {out_fd}<"$out_dir" || return 1
+    local out_ref="/proc/self/fd/$out_fd"
+    _SRV_STOPPED_CONTAINERS=()
+    _SRV_STOP_IN_PROGRESS=""
+    _cleanup_backup_srv() {
+        local status=$?
+        trap - EXIT ERR
+        trap '' HUP INT TERM
+        _srv_resume_stopped_containers || status=1
+        if [[ -n "$work_name" && -n "${work_fd:-}" ]] &&
+            [[ "$out_ref/$work_name" -ef "/proc/self/fd/$work_fd" ]]; then
+            rm -rf -- "$out_ref/$work_name" || status=1
+        fi
+        exit "$status"
+    }
+    trap _cleanup_backup_srv EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    work="$(mktemp -d -- "${out_ref}/.vpskit-srv-archive.XXXXXXXX")" || return 1
+    work_name="${work##*/}"
+    exec {work_fd}<"$work" || return 1
+    local work_ref="/proc/self/fd/$work_fd"
+    [[ "$(stat -Lc '%u %a' -- "$work_ref")" == "$EUID 700" ]] || return 1
+    archive_tmp="$(mktemp -- "${work_ref}/archive.XXXXXXXX")" || return 1
+
+    if command -v docker >/dev/null 2>&1; then
+        local running
+        running="$(docker ps -q)" || return 1
+        if [[ -n "$running" ]]; then
+            if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "是否临时平滑停止运行中的 /srv 容器以确保 SQLite 数据库无损一致（打包后自动恢复）？" "y"; then
+                _srv_stop_running_containers || return 1
+            else
+                log_warn "已选择热备，如正在写入 SQLite（NPMplus / s-ui / Keeper）可能产生锁或半写状态。"
+            fi
         fi
     fi
 
-    # 确保任何异常路径也会自动拉起之前停掉的容器
-    local tmp_tar=""
-    _cleanup_backup_srv() {
-        [[ -n "$tmp_tar" && -f "$tmp_tar" ]] && rm -f "$tmp_tar"
-        if [[ "$resume_needed" == "true" ]]; then
-            _srv_resume_stopped_containers
-            resume_needed="false"
-        fi
-    }
-    trap '_cleanup_backup_srv' RETURN
-
+    log_info "正在生成 /srv 归档..."
     if [[ "$use_encrypt" == "true" ]]; then
-        tmp_tar="$(mktemp "${out_dir}/.vpskit-srv-tmp.XXXXXXXX.tar.gz")"
-        chmod 0600 "$tmp_tar"
-        log_info "正在生成一致快照归档..."
-        (
-            umask 077
-            tar -C / --numeric-owner "${tar_excludes[@]}" -czpf "$tmp_tar" "${include_items[@]}"
-        )
         log_info "正在执行 GPG AES-256 对称加密（请在提示处设置强口令）..."
         (
-            umask 077
-            gpg --symmetric --cipher-algo AES256 --batch --yes -o "$out_path" "$tmp_tar"
-        )
-        rm -f "$tmp_tar"
-        tmp_tar=""
+            set -o pipefail
+            tar -C "$srv_parent" --numeric-owner "${tar_excludes[@]}" -czpf - "${include_items[@]}" |
+                gpg --symmetric --cipher-algo AES256 --batch --yes > "$archive_tmp"
+        ) || return 1
     else
-        log_info "正在生成一致快照归档..."
-        (
-            umask 077
-            tar -C / --numeric-owner "${tar_excludes[@]}" -czpf "$out_path" "${include_items[@]}"
-        )
+        tar -C "$srv_parent" --numeric-owner "${tar_excludes[@]}" -czpf "$archive_tmp" "${include_items[@]}" || return 1
     fi
-
-    chmod 0600 "$out_path"
-    chown root:root "$out_path"
-
-    if [[ "$resume_needed" == "true" ]]; then
-        _srv_resume_stopped_containers
-        resume_needed="false"
+    chmod 0600 -- "$archive_tmp" || return 1
+    if ! python3 - "$archive_tmp" 2>/dev/null <<'PYTHON'
+import os
+import sys
+path = sys.argv[1]
+info = os.stat(path)
+os.setxattr(path, "user.vpskit.srv-archive", f"1:{info.st_size}:{info.st_mtime_ns}".encode())
+PYTHON
+    then
+        log_warn "归档文件系统不支持来源标记，自动清理仅处理可验证的明文归档。"
     fi
+    _srv_resume_stopped_containers || return 1
+    mv -fT -- "$archive_tmp" "$out_ref/${out_path##*/}" || return 1
 
     local arc_bytes arc_sha stacks_summary="无"
     arc_bytes="$(du -h "$out_path" 2>/dev/null | awk '{print $1}' || echo "未知")"
@@ -2189,10 +1709,10 @@ srv_backup_archive() {
     printf '  %-18s : %s\n' "加密方式" "$( [[ "$use_encrypt" == "true" ]] && echo "GPG AES-256 对称加密" || echo "未加密 tar.gz (请务必通过 scp/rsync 加密隧道传输并在传完后清理)" )"
     echo ""
     log_info "新机恢复示例: sudo vpskit --restore-srv <传输后的归档路径>"
-}
+)
 
 # 跨机无损恢复 /srv 业务数据与配置 (vpskit --restore-srv <archive>)
-srv_restore_archive() {
+srv_restore_archive() (
     require_root
     detect_os
     log_step "/srv 业务栈跨机恢复与新机环境适配"
@@ -2206,38 +1726,61 @@ srv_restore_archive() {
     [[ -z "$arc_path" ]] && die "请指定备份归档路径: sudo vpskit --restore-srv <归档路径>"
     [[ ! -f "$arc_path" ]] && die "找不到备份归档文件: ${arc_path}"
 
-    local plain_tar="$arc_path"
-    local tmp_plain=""
+    local stage="" work="" root_created=false accepted=false created_net=""
+    local plain_tar="$arc_path" srv_archive_lock
+    _srv_archive_lock || return 1
+    _SRV_STOPPED_CONTAINERS=()
+    _SRV_STOP_IN_PROGRESS=""
     _cleanup_restore_srv() {
-        [[ -n "$tmp_plain" && -f "$tmp_plain" ]] && rm -f "$tmp_plain"
+        local status=$? restored=true
+        trap - EXIT ERR
+        trap '' HUP INT TERM
+        if [[ "$accepted" != true ]]; then
+            if [[ -n "$work" && -f "$work/publishing" ]] && ! _srv_state rollback-commit "$SRV_ROOT" "$work"; then
+                log_err "自动恢复原 /srv 目录失败，原目录备份保留在 ${work}/old。"
+                restored=false
+                status=1
+            fi
+            if [[ -n "$created_net" ]]; then
+                docker network rm "$created_net" >/dev/null || status=1
+            fi
+            if [[ "$restored" == true ]]; then
+                _srv_resume_stopped_containers || status=1
+            fi
+        fi
+        if [[ -n "$work" && "$restored" == true ]]; then
+            rm -rf -- "$work" || status=1
+        fi
+        if [[ "$root_created" == true && "$accepted" != true && "$restored" == true ]]; then
+            rmdir -- "$SRV_ROOT" || status=1
+        fi
+        if [[ -n "$stage" ]]; then
+            rm -rf -- "$stage" || status=1
+        fi
+        exit "$status"
     }
-    trap '_cleanup_restore_srv' RETURN
+    trap _cleanup_restore_srv EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    stage="$(mktemp -d /tmp/.vpskit-restore.XXXXXXXX)" || return 1
 
     if [[ "$arc_path" == *.gpg ]]; then
         command -v gpg >/dev/null 2>&1 || die "归档已加密但系统缺少 gpg，请先安装 gnupg。"
-        tmp_plain="$(mktemp /tmp/.vpskit-restore.XXXXXXXX.tar.gz)"
-        chmod 0600 "$tmp_plain"
+        plain_tar="$stage/archive.tar.gz"
         log_info "检测到 GPG 加密归档，请输入解密口令..."
-        gpg --decrypt -o "$tmp_plain" "$arc_path"
-        plain_tar="$tmp_plain"
+        (umask 077; gpg --decrypt --output "$plain_tar" -- "$arc_path") || return 1
     fi
 
-    # 1. 安全校验归档内容，禁止绝对路径、父目录穿越与非 srv/ 越权路径
-    log_info "正在校验归档目录结构与路径安全性..."
-    local bad_entry
-    bad_entry="$(tar -tzf "$plain_tar" | awk '
-        $0 ~ "^/" || $0 ~ "(^|/)\\.\\.(/|$)" || ($0 != "srv" && $0 != "srv/" && $0 !~ "^srv/" && $0 !~ "^\\./srv(/|$)") {
-            print $0; exit
-        }
-    ')"
-    if [[ -n "$bad_entry" ]]; then
-        die "归档存在越权或不安全路径条目 (${bad_entry})，已拒绝恢复！"
-    fi
+    log_info "正在校验全部归档成员，并解包至 root 私有暂存目录..."
+    _srv_state stage "$plain_tar" "$stage" || return 1
+    _srv_state check-merge "$stage" "$SRV_ROOT" || return 1
+    _srv_restore_network_plan "$stage/srv" net-core >/dev/null || return 1
 
     if [[ -f "${SRV_ROOT}/ops/ports.env" || -d "${SRV_ROOT}/data" ]]; then
         log_warn "检测到本机已存在 /srv 数据或 ports.env，继续恢复将覆盖同路径文件。"
         if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
-            if ! prompt_confirm "确认继续将归档恢复覆盖到 /srv 吗？" "n"; then
+            if ! prompt_confirm_yes "将归档恢复并覆盖 /srv 中的同路径文件"; then
                 log_info "已取消恢复操作。"
                 return 0
             fi
@@ -2263,56 +1806,52 @@ srv_restore_archive() {
         fi
     fi
 
-    # 2. 若当前已有运行中容器先停止，确保写盘一致
-    _srv_stop_running_containers
-    if [[ "${#_SRV_STOPPED_CONTAINERS[@]}" -gt 0 ]]; then
-        log_info "已停止本机原有容器，恢复完成后请按提示重新核验再启动。"
-        _SRV_STOPPED_CONTAINERS=()
+    _srv_stop_running_containers || return 1
+    if [[ ! -d "$SRV_ROOT" ]]; then
+        mkdir -m 0750 -- "$SRV_ROOT" || return 1
+        root_created=true
+    fi
+    local -a pending
+    pending=("$SRV_ROOT"/.vpskit-restore.*)
+    if [[ -e "${pending[0]}" || -L "${pending[0]}" ]]; then
+        die "发现未清理的 /srv 恢复事务，请核验 ${pending[0]} 后再重试。"
+    fi
+    work="$(mktemp -d -- "$SRV_ROOT/.vpskit-restore.XXXXXXXX")" || return 1
+    log_info "正在准备恢复目录并保留现有 /srv 数据..."
+    _srv_state prepare-commit "$stage" "$SRV_ROOT" "$work" || return 1
+
+    # Recheck the merged candidate, including any .env retained from the target host.
+    local plan subnet gateway
+    plan="$(_srv_restore_network_plan "$work/srv" net-core-save)" || return 1
+    read -r NET_CORE_PREFIX subnet gateway <<< "$plan" || return 1
+    if [[ "$subnet" != - ]]; then
+        if ! created_net="$(docker network create --driver bridge --subnet "$subnet" --gateway "$gateway" net_core)"; then
+            die "无法按归档子网 ${subnet} 创建 net_core，请检查 Docker 地址池和已有网桥冲突。"
+        fi
+        _srv_restore_network_plan "$work/srv" net-core >/dev/null || return 1
     fi
 
-    # 3. 先确保 20010~20060 系统隔离用户就位，再用 --numeric-owner 原样还原权限
-    _ensure_service_uid 20010 svc_npmplus
-    _ensure_service_uid 20030 svc_cpa
-    _ensure_service_uid 20040 svc_komari
-    _ensure_service_uid 20050 svc_vaultwarden
-    _ensure_service_uid 20060 svc_filebrowser
-
-    log_info "正在保留数值 UID/GID 解压恢复 /srv 数据与编排栈..."
-    tar -C / --numeric-owner --preserve-permissions -xzpf "$plain_tar"
-    if [[ -n "$tmp_plain" && -f "$tmp_plain" ]]; then
-        rm -f "$tmp_plain"
-        tmp_plain=""
-    fi
-
-    # 4. 清理可能误带入的旧机状态标记并锁定全部权限
-    rm -rf "${SRV_ROOT}/ops/edge-runtime/state" "${SRV_ROOT}/ops/edge-runtime/nft"
-    _srv_enforce_permissions
-
-    # 5. 读取恢复出的 ports.env 并同步 Docker 网桥、Tailscale 与 UFW 放行规则
-    [[ ! -f "${SRV_ROOT}/ops/ports.env" ]] && die "恢复完成但缺失 /srv/ops/ports.env，归档不完整。"
-    _init_or_load_srv_ports
-    _ensure_docker_net_core
-    _setup_tailscale_ufw_and_fail2ban
-    _setup_warp_maintenance_timer
-
-    # 6. 探测新机公网 IPv4 并自动更新 07-derper 的 DERP_HOST
+    _srv_state clear-runtime "$work/srv" || return 1
+    _srv_state migrate-edge "$work/srv" || return 1
+    python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$work/srv" || return 1
     detect_network
-    if [[ -n "${PUBLIC_IPV4:-}" && -f "${SRV_ROOT}/stacks/07-derper/.env" ]]; then
-        _srv_upsert_env_file_kv "${SRV_ROOT}/stacks/07-derper/.env" "DERP_HOST" "$PUBLIC_IPV4"
-        log_ok "已将 07-derper/.env 中的 DERP_HOST 更新为本机当前公网 IPv4。"
+    if [[ -n "${PUBLIC_IPV4:-}" ]]; then
+        _srv_state derp-host "$work/srv" "$PUBLIC_IPV4" || return 1
     fi
 
-    # 7. 若归档带入了旧机 edge.json，备份为迁移参考并重新渲染基础 edge-runtime
-    if [[ -f "${SRV_ROOT}/ops/edge.json" ]]; then
-        mv -f "${SRV_ROOT}/ops/edge.json" "${SRV_ROOT}/ops/edge.json.migrated-backup"
-        chmod 0600 "${SRV_ROOT}/ops/edge.json.migrated-backup"
-        chown root:root "${SRV_ROOT}/ops/edge.json.migrated-backup"
-        log_info "已将旧机 edge.json 保存为 /srv/ops/edge.json.migrated-backup（保留站点/保护段/探针偏好，稍后将自动按本机网卡与 IP 重建）。"
-    fi
-    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" >/dev/null
+    log_info "正在提交 /srv 恢复，保留原目录直到验收完成..."
+    _srv_state apply-commit "$SRV_ROOT" "$work" || return 1
+    _srv_ensure_service_users || return 1
+    _init_or_load_srv_ports || return 1
+    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" >/dev/null || return 1
+    _generate_srv_runbook || return 1
+    _setup_tailscale_ufw_and_fail2ban || return 1
+    _setup_warp_maintenance_timer || return 1
 
-    # 8. 重新生成适配本机的 /srv/README.md (0600)
-    _generate_srv_runbook
+    accepted=true
+    if (( ${#_SRV_STOPPED_CONTAINERS[@]} > 0 )); then
+        log_info "已停止本机原有容器，恢复完成后请按提示重新核验再启动。"
+    fi
 
     echo ""
     log_ok "/srv 数据、密钥与编排栈已恢复至本机！（所有敏感凭据已保持 0600 锁定，未输出到日志）"
@@ -2325,4 +1864,4 @@ srv_restore_archive() {
     echo "    4) 若需更新 CPA 原生 .so 插件:     sudo vpskit --cpa-plugins"
     echo "    5) 按需拉起各容器栈 (例如 01-npmplus / 02-s-ui / 03-cpa --profile archive)"
     echo "  --------------------------------------------------------------------"
-}
+)

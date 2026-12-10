@@ -8,8 +8,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import sys
 from dataclasses import dataclass
+
+from edge_policy import parse_ports_env
 
 
 def run(*args):
@@ -20,10 +23,72 @@ def overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+SYSTEM_BACKUP = re.compile(
+    r"(?:dpkg\.(?:status|arch|diversions|statoverride)|apt\.extended_states|alternatives\.tar"
+    r"|(?:group|gshadow|passwd|shadow|subuid|subgid)\.bak)(?:\.[0-9]+)?(?:\.gz)?"
+)
+SRV_ARCHIVE = re.compile(r"vpskit-srv-backup-[0-9]{8}-[0-9]{6}\.tar\.gz(?:\.gpg)?")
+ARCHIVE_ORIGIN = "user.vpskit.srv-archive"
+
+
 def snapshot(path):
-    return (path.name != 'archives' and path.is_dir() and not path.is_symlink()
-            and (re.match(r'^\d{8}-\d{6}-', path.name) is not None
-                 or (path / 'manifest.tsv').is_file()))
+    # Older names and names with a mktemp suffix share the timestamp prefix.
+    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-.+", path.name) or path.is_symlink() or not path.is_dir():
+        return False
+    manifest, payload = path / "manifest.tsv", path / "files"
+    if manifest.is_symlink() or not manifest.is_file() or payload.is_symlink() or not payload.is_dir():
+        return False
+    if set(children(path)) != {manifest, payload}:
+        return False
+    names = set()
+    for line in manifest.read_text(errors="replace").splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) < 3:
+            return False
+        action, target, name = fields[:3]
+        if not target.startswith("/") or target == "/" or ".." in Path(target).parts:
+            return False
+        if action == "CREATED" and fields[2:] == ["-"]:
+            continue
+        if (action != "EXISTS" or len(fields) not in (3, 6)
+                or name != target.lstrip("/").replace("/", "__")):
+            return False
+        names.add(name)
+    return names == {p.name for p in children(payload)}
+
+
+def srv_archive(path):
+    if not path.is_file() or path.is_symlink():
+        return False
+    info = path.stat()
+    if info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0:
+        try:
+            identity = f"1:{info.st_size}:{info.st_mtime_ns}".encode()
+            if os.getxattr(path, ARCHIVE_ORIGIN, follow_symlinks=False) == identity:
+                return True
+        except OSError:
+            pass
+    if not SRV_ARCHIVE.fullmatch(path.name) or path.suffix == ".gpg":
+        return False
+    # Legacy plaintext archives have no origin marker. Match their managed
+    # layout and require the toolkit's ports configuration.
+    try:
+        with tarfile.open(path, "r|gz") as archive:
+            managed_ports = False
+            for item in archive:
+                parts = Path(item.name).parts
+                if len(parts) < 2 or parts[:2] not in (
+                    ("srv", "ops"), ("srv", "stacks"), ("srv", "data")
+                ) or ".." in parts:
+                    return False
+                if parts == ("srv", "ops", "ports.env") and item.isreg() and item.size <= 65536:
+                    ports = parse_ports_env(archive.extractfile(item).read().decode("utf-8"))
+                    managed_ports = {"SRV_DOMAIN", "NPM_NET_IP", "SUI_NET_IP"} <= ports.keys()
+            return managed_ports
+    except (OSError, tarfile.TarError, ValueError, EOFError):
+        return False
 
 
 def raise_walk_error(error):
@@ -134,6 +199,9 @@ class Policy:
     def add(self, path, risk, category, reason):
         if not path.exists() or self.protected_path(path):
             return
+        if (risk == "safe" and category not in {"system-backup", "snapshot", "srv-archive"}
+                and path.resolve().is_relative_to(self.varbackups.resolve())):
+            return
         if any(i.path is not None and overlap(path, i.path) for i in self.items):
             return
         st = path.lstat()
@@ -147,10 +215,8 @@ class Policy:
         return newest(p for p in children(self.backups) if snapshot(p))
 
     def archive_files(self):
-        return newest(set(p for directory in (self.archives, self.home) for p in children(directory)
-                          if p.is_file() and not p.is_symlink()
-                          and (directory == self.archives or p.name.startswith('vpskit-srv-backup-'))
-                          and re.search(r'\.(tar\.gz|tgz|zip)(\.gpg)?$', p.name)))
+        return newest({p for directory in (self.archives, self.home) for p in children(directory)
+                       if srv_archive(p)})
 
     def baks(self):
         return newest(p for p in children(self.cpa.parent)
@@ -176,7 +242,8 @@ class Policy:
                     or overlap(p.resolve(), self.backups.resolve())):
                 continue
             stem = re.sub(r'\.gz$', '', p.name)
-            stem = re.split(r'\.bak', stem, maxsplit=1)[0]
+            if category != 'system-backup':
+                stem = re.split(r'\.bak', stem, maxsplit=1)[0]
             stem = re.sub(r'(?:\.(?:\d+|old))+$', '', stem)
             stem = re.sub(r'[-.]\d{8}(?:[-_.]\d{6})?$', '', stem)
             groups.setdefault((p.parent, stem), []).append(p)
@@ -193,8 +260,7 @@ class Policy:
         self.retain([p for p in snaps if not empty_snapshot(p)], keep, 'snapshot')
         self.retain(self.archive_files(), archives, 'srv-archive')
         self.retain(self.baks(), baks, 'managed-bak')
-        self.rotations(self.varbackups, 'system-backup', lambda n: bool(
-            re.match(r'(dpkg\.status|apt\.extended_states)\.', n) or fnmatch.fnmatch(n, '*.gz') or '.bak' in n))
+        self.rotations(self.varbackups, 'system-backup', SYSTEM_BACKUP.fullmatch)
         self.rotations(self.logs, 'rotated-log', lambda n: bool(re.search(r'(\.gz|\.\d+|\.old)$', n)), True)
         for directory in (self.root / 'var/crash', self.root / 'var/lib/systemd/coredump'):
             for p in children(directory):

@@ -154,7 +154,7 @@ vpskit --diagnose <IP>
 1. 执行 `vpskit --edge-rollback`。它停止名单和情报 timer，保留每条活动 guard/scan/ssh 的绝对到期和剩余期限，切回 observation，验证 Nginx 配置并 reload，恢复被迁移覆盖的 Fail2ban 文件，删除专属 systemd drop-in，daemon-reload 并重启旧 jail。首次返回后，新表仍在；清单在 `state/rollback.json`，重复运行可继续。
 2. 对照 C1 的旧 jail/action 和日志输入。C2 的过渡过滤器可在脱敏日志阶段继续读；完整退回原镜像时，先还原原站 Advanced，再恢复 Compose、旧配置和日志轮转负责人。优先使用 C1 保存的精确镜像，涉及数据库版本倒退时用与它配套的 C1 应用备份。停止 `vpskit-npmplus-logrotate.timer` 后再恢复内置轮转。恢复 C1 原 filter 后运行 `fail2ban-client -t` 并 reload 对应 jail。分别复测两个管理入口。
 3. 将 guard、scan 归到旧 npmplus-scan，同 IP 取最晚到期；ssh 归到旧 sshd。核对旧票据和 UFW 规则是否覆盖清单中仍有效的来源。旧 jail 恢复票据或由管理员用 `fail2ban-client set <旧jail> banip <IP>` 接管后，以 `get <旧jail> banip --with-time` **实读**期限。手工 ban 会使用旧 jail 的规则，不会自动继承每个原 TTL。保留清单由管理员按原到期复核/定点解封；也可让新表保护剩余时长直至到期。没有 UFW 到期守护进程。独立 canary 验证旧侧生效，检查原高位映射的云侧/宿主保护已恢复。
-4. `vpskit --edge-rollback --finish` 校验旧 jail 的实读期限和 UFW 明确规则，成功后禁用还原单元并精确卸载自有 inet 表。核验新的 SSH 会话、TS 与 s-ui 管理登录、CPA SSE、出站 80/443，以及入站 80 关闭。全程保留 Docker 与 UFW 的其他表。
+4. `vpskit --edge-rollback --finish` 校验旧 jail 的实读期限和 UFW 规则。若清单有永久票据，可对准许恢复访问的地址执行 `vpskit --edge-unban IP`，再执行收尾。解封会同步清除回滚清单中的对应记录，并读回内核确认，历史记录归档到 `state/last-rollback.json` 的 `released`。收尾成功后，核验新的 SSH 会话、TS 与 s-ui 管理登录、CPA SSE、出站 80/443，以及入站 80 关闭。
 5. 管理员紧急恢复使用 **`vpskit --edge-rollback --force`**。它尽力导出清单、停同步、恢复旧配置和移除依赖，允许在旧 jail 异常、清单核对失败时直接卸自有表。此时可能失去尚未被旧 UFW 接管的封禁及后台高位 WAN 拦截；从 VNC/TS 核对云安全组、两个管理入口和清单，检查 `state/last-rollback.json` 中的 warnings。手工维护的 UFW 规则不由该命令删除。
 
 ### 在目标版 Fail2ban 上复验日期和地址提取

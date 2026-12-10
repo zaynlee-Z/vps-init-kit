@@ -173,6 +173,17 @@ class Auth:
             self.db.execute("DELETE FROM failures")
             return self._install_seed(seed, initial_counter)
 
+    def ssh_reset_credentials(self, password, seed, *, initial_counter=-1):
+        salt = secrets.token_bytes(16)
+        value = hash_password(password, salt)
+        with self.transaction():
+            if not self._get("password") or not self._get("seed"):
+                raise ValueError("Shield is unconfigured")
+            self._set("salt", salt.hex())
+            self._set("password", value)
+            self.db.execute("DELETE FROM failures")
+            return self._install_seed(seed, initial_counter)
+
     def ssh_revoke_sessions(self):
         with self.transaction():
             self._revoke()

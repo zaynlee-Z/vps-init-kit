@@ -1,9 +1,12 @@
 """Non-root regression checks: temporary files only, no /etc or /srv mutations."""
 from pathlib import Path
+import os
+import signal
 import subprocess
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -11,10 +14,15 @@ sys.path.insert(0, str(ROOT / 'lib'))
 from ssh_whitelist import RESCUE, ignore_ips
 
 
+def _reset_test_signals():
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+
 def shell(code, data='', check=True):
     return subprocess.run(['bash', '-euo', 'pipefail', '-c',
                            'source modules/04-security.sh\ndie() { echo "$*" >&2; exit 1; }\n' + code],
-                          cwd=ROOT, input=data, text=True, capture_output=True, check=check)
+                          cwd=ROOT, input=data, text=True, capture_output=True, check=check,
+                          start_new_session=True, preexec_fn=_reset_test_signals)
 
 
 class AccountSandbox:
@@ -116,6 +124,162 @@ ssh-keygen() { echo test-key-fingerprint; }
 
 
 class SecurityTests(unittest.TestCase):
+    def test_live_ssh_detection_merges_socket_and_ss_before_config_fallback(self):
+        result = shell(r"""
+source lib/common.sh
+source lib/detect.sh
+sshd() { printf '%s\n' 'port 22' 'port 2201' 'port 22'; }
+systemctl() {
+    case "$1" in
+        is-active) [[ "$socket" == true ]] ;;
+        is-enabled) echo enabled ;;
+        show) printf '%s\n' '[::]:2200 (Stream)' '127.0.0.1:2202 (Stream)' ;;
+    esac
+}
+ss() {
+    [[ "$socket" == true ]] || return 0
+    cat <<'SOCKETS'
+LISTEN 0 128 0.0.0.0:3333 0.0.0.0:* users:(("sshd",pid=42,fd=4))
+LISTEN 0 128 [::]:3333 [::]:* users:(("sshd",pid=42,fd=5))
+LISTEN 0 128 *:2200 *:* users:(("systemd",pid=1,fd=8))
+LISTEN 0 128 *:8080 *:* users:(("systemd",pid=1,fd=9))
+SOCKETS
+}
+socket=true; detect_ssh_state
+[[ "$CURRENT_SSH_PORT" == 3333 && "${CURRENT_SSH_PORTS[*]}" == '3333 2200 2202' ]]
+[[ "${SSH_LISTENING_PORTS[*]}" == '3333 2200 2202' && "$SSH_SOCKET_ACTIVE" == true ]]
+socket=false; detect_ssh_state
+[[ "${CURRENT_SSH_PORTS[*]}" == '22 2201' && "${#SSH_LISTENING_PORTS[@]}" == 0 ]]
+[[ "$SSH_SOCKET_ACTIVE" == false && "$SSH_SOCKET_ENABLED" == enabled ]]
+""")
+        self.assertEqual(result.returncode, 0)
+
+    def test_ssh_transaction_handles_early_hup_gate_hup_and_detached_expiry(self):
+        for failure in ("skip", "early", "hup", "kill", "commit"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                box = AccountSandbox(tmp)
+                security = box.root / 'security.sh'
+                security.write_text(security.read_text().replace('local timeout=180', 'local timeout=2')
+                                    .replace('/run/sshd', f'{tmp}/run/sshd'))
+                (box.root / 'etc/ufw').mkdir()
+                rules = box.root / 'etc/ufw/user.rules'
+                rules.write_text('allow 45678/tcp existing rule\n')
+                old_group = (box.root / 'etc/group').read_text()
+                old_passwd = (box.root / 'etc/passwd').read_text()
+                result = box.run(f'FAILURE={failure}\n' + r"""
+source lib/ssh_transaction.sh
+SSH_TRANSACTION_ROOT="$T/ssh-transactions"
+export T VPSKIT_LOG_FILE="$T/vpskit.log"
+NON_INTERACTIVE=false
+if [[ "$FAILURE" == skip ]]; then NON_INTERACTIVE=true; fi
+SKIP_SSH_CONFIRM=true
+CLI_SSH_USER=ops
+CLI_SSH_PORT=45678
+ENABLE_FAIL2BAN=false
+touch "$T/socket-on" "$T/socket-enabled"
+dpkg-query() { printf '%s' 'install ok installed'; }
+detect_network() { :; }
+_harden_sensitive_directories() { :; }
+_harden_security_kernel() { :; }
+ss() { :; }
+detect_ssh_state() {
+    SSH_SOCKET_ENABLED=disabled
+    SSH_SOCKET_ACTIVE=false
+    if [[ -e "$T/socket-enabled" ]]; then SSH_SOCKET_ENABLED=enabled; fi
+    if [[ -e "$T/socket-on" ]]; then
+        SSH_SOCKET_ACTIVE=true
+        SSH_LISTENING_PORTS=(22222 2200)
+    else
+        mapfile -t SSH_LISTENING_PORTS < <(awk '$1=="Port" {print $2}' "$T/etc/ssh/sshd_config.d/00-vpskit-hardening.conf")
+    fi
+    CURRENT_SSH_PORTS=("${SSH_LISTENING_PORTS[@]}")
+    CURRENT_SSH_PORT="${CURRENT_SSH_PORTS[0]}"
+}
+systemctl() {
+    record "systemctl $*"
+    case "$*" in
+        'is-active --quiet ssh.socket') [[ -e "$T/socket-on" ]] ;;
+        'is-active --quiet '*) return 1 ;;
+        'is-enabled ssh.socket') if [[ -e "$T/socket-enabled" ]]; then echo enabled; else echo disabled; fi ;;
+        'is-enabled ssh.service') if [[ -e "$T/service-enabled" ]]; then echo enabled; else echo disabled; fi ;;
+        'stop ssh.socket') rm -f "$T/socket-on" ;;
+        'disable ssh.socket') rm -f "$T/socket-enabled" ;;
+        'start ssh.socket') touch "$T/socket-on" ;;
+        'enable ssh.socket') touch "$T/socket-enabled" ;;
+        'enable ssh.service') touch "$T/service-enabled" ;;
+        'disable ssh.service') rm -f "$T/service-enabled" ;;
+    esac
+}
+ufw() {
+    record "ufw $*"
+    case "$*" in
+        status) echo 'Status: active' ;;
+        'show added') cat "$T/etc/ufw/user.rules" ;;
+    esac
+}
+export -f systemctl sshd ufw record
+systemd-run() { return 1; }  # Exercise the real setsid fallback including detached script execution.
+firewall_setup_ufw() {
+    record "transition $*"
+    [[ "$*" == '45678 22222 2200' ]] || return 1
+    printf 'allow %s/tcp\n' 22222 2200 >> "$T/etc/ufw/user.rules"
+}
+firewall_cleanup_old_ssh_port() { record "cleanup $*"; }
+gpasswd() {
+    record "gpasswd $*"
+    if [[ "$1" == -a ]]; then
+        sed -i 's/sshsu:x:1001:sshgate/sshsu:x:1001:sshgate,ops/' "$T/etc/group"
+        if [[ "$FAILURE" == early ]]; then kill -HUP "$BASHPID"; fi
+    fi
+}
+_verify_ssh_safety_gate() {
+    record "gate $*"
+    [[ "$SKIP_SSH_CONFIRM" == false ]] || return 2
+    [[ -f "$SSH_TX_DIR/ufw-added" && -p "$SSH_TX_DIR/cancel" ]] || return 2
+    grep -qx 'Port 22222' "$T/etc/ssh/sshd_config.d/00-vpskit-hardening.conf" || return 2
+    grep -qx 'Port 2200' "$T/etc/ssh/sshd_config.d/00-vpskit-hardening.conf" || return 2
+    case "$FAILURE" in
+        hup) kill -HUP "$BASHPID" ;;
+        kill) kill -KILL "$BASHPID" ;;
+        commit) return 0 ;;
+    esac
+}
+run_module_security true
+""", check=False)
+                calls = (box.root / 'calls').read_text()
+                if failure == 'commit':
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual([line for line in box.config.read_text().splitlines() if line.startswith('Port ')],
+                                     ['Port 45678'])
+                    self.assertIn('cleanup 22222 45678', calls)
+                    self.assertIn('cleanup 2200 45678', calls)
+                    self.assertFalse(list((box.root / 'ssh-transactions').glob('transaction.*')))
+                    continue
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                if failure == 'skip':
+                    self.assertIn('必须在新窗口验证登录', result.stderr)
+                    self.assertNotIn('transition ', calls)
+                if failure == 'kill':
+                    self.assertIn('gate 45678 2', calls)
+                    deadline = time.monotonic() + 5
+                    while list((box.root / 'ssh-transactions').glob('transaction.*')) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    calls = (box.root / 'calls').read_text()
+                if failure not in ('early', 'skip'):
+                    self.assertIn('gate 45678 2', calls, result.stderr + result.stdout)
+                    self.assertIn('systemctl start ssh.socket', calls)
+                    self.assertIn('ufw reload', calls)
+                self.assertEqual(box.config.read_text(), box.original)
+                self.assertEqual((box.root / 'etc/group').read_text(), old_group)
+                self.assertEqual((box.root / 'etc/passwd').read_text(), old_passwd)
+                self.assertEqual((box.root / 'etc/pam.d/su').read_text(), 'auth sufficient pam_rootok.so\n')
+                self.assertEqual(rules.read_text(), 'allow 45678/tcp existing rule\n')
+                self.assertTrue((box.root / 'socket-on').exists())
+                self.assertTrue((box.root / 'socket-enabled').exists())
+                self.assertFalse((box.root / 'service-enabled').exists())
+                self.assertFalse((box.root / 'home/ops').exists())
+                self.assertFalse(list((box.root / 'ssh-transactions').glob('transaction.*')))
+
     def test_current_jump_user(self):
         with tempfile.TemporaryDirectory() as tmp:
             box = AccountSandbox(tmp)
@@ -456,13 +620,221 @@ _setup_ssh_jump_user
             self.assertIn('passwd root', calls)
             self.assertIn('passwd sshgate', calls)
 
+    def test_root_rescue_reuses_only_secure_root_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = AccountSandbox(tmp)
+            auth = box.root / 'root/.ssh/authorized_keys'
+            auth.parent.mkdir(mode=0o700, parents=True)
+            check = r'''
+SSH_ALLOW_TAILSCALE_ROOT=true
+stat() {
+    if [[ "$*" == *'%u %a'* && "${UNTRUSTED_OWNER:-false}" != true ]]; then
+        printf '0 %s\n' "$(command stat -c %a -- "${@: -1}")"
+    else
+        command stat "$@"
+    fi
+}
+_setup_ssh_jump_user
+_render_sshd_hardening 22222 sshgate
+'''
+            result = box.run(check)
+            self.assertIn('缺少有效的 root 救援公钥', result.stderr)
+            self.assertNotIn('root@100.64.0.0/10', result.stdout)
+            self.assertFalse(auth.exists())
+
+            for kind in ('symlink', 'hardlink', 'group-writable', 'other-writable', 'other-owner', 'valid'):
+                with self.subTest(kind=kind):
+                    if kind == 'other-owner' and os.geteuid() == 0:
+                        continue
+                    jump = box.root / 'home/sshgate/.ssh/authorized_keys'
+                    if kind == 'symlink':
+                        auth.symlink_to(jump)
+                    elif kind == 'hardlink':
+                        os.link(jump, auth)
+                    else:
+                        auth.write_text('test-key\n')
+                        auth.chmod({'group-writable': 0o620, 'other-writable': 0o602}.get(kind, 0o600))
+                    initial = auth.lstat()
+                    command = check
+                    if kind == 'other-owner':
+                        command = "UNTRUSTED_OWNER=true\n" + check.replace(
+                            '"${UNTRUSTED_OWNER:-false}" != true', '"${@: -1}" != */authorized_keys')
+                    result = box.run(command)
+                    self.assertEqual('root@100.64.0.0/10' in result.stdout, kind == 'valid')
+                    self.assertEqual(auth.lstat().st_ino, initial.st_ino)
+                    self.assertEqual(auth.lstat().st_mode, initial.st_mode)
+                    self.assertEqual(auth.read_text(), 'test-key\n')
+                    auth.unlink()
+
+    def test_explicit_root_rescue_fingerprints_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = AccountSandbox(tmp)
+            auth = box.root / 'root/.ssh/authorized_keys'
+            auth.parent.mkdir(mode=0o700, parents=True)
+            for identity in ('rescue', 'jump'):
+                subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(box.root / identity)], check=True)
+            jump = box.root / 'home/sshgate/.ssh/authorized_keys'
+            jump.write_bytes((box.root / 'jump.pub').read_bytes())
+            script = r'''
+stat() {
+    if [[ "$*" == *'%u %a'* ]]; then
+        printf '0 %s\n' "$(command stat -c %a -- "${@: -1}")"
+    else
+        command stat "$@"
+    fi
+}
+unset -f ssh-keygen _validate_pubkey_content
+log_info() { echo "$*"; }
+runuser() { shift 3; "$@"; }
+SSH_ALLOW_TAILSCALE_ROOT=true
+_setup_ssh_root_rescue sshgate "$T/home/sshgate/.ssh/authorized_keys"
+'''
+            result = box.run('CLI_ROOT_RESCUE_PUBKEY="$(cat "$T/jump.pub")"\n' + script, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('必须独立于跳板账号公钥', result.stderr)
+            self.assertFalse(auth.exists())
+            result = box.run('CLI_ROOT_RESCUE_PUBKEY="$(cat "$T/rescue.pub")"\n' + script)
+            self.assertIn('SHA256:', result.stdout)
+            self.assertEqual(auth.read_bytes(), (box.root / 'rescue.pub').read_bytes())
+            self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+
+    def test_snapshot_rejects_unsafe_manifest_before_mutating_any_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_root = root / 'backups'
+            snapshot = backup_root / 'snapshot'
+            files = snapshot / 'files'
+            files.mkdir(parents=True)
+            manifest = snapshot / 'manifest.tsv'
+            target = root / 'config'
+            target.write_text('keep')
+            payload = files / 'payload'
+            payload.write_text('original')
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'file').write_text('outside')
+            alias = root / 'alias'
+            alias.symlink_to(outside, target_is_directory=True)
+            (files / 'link').symlink_to(outside / 'file')
+            manifest_text = f'CREATED\t{target}\t-\n'
+            for record in (
+                f'EXISTS\t{target}.other\t../manifest.tsv\n',
+                f'EXISTS\t{target}.other\t{outside / "file"}\n',
+                f'EXISTS\t{target}.other\tlink\n',
+                f'EXISTS\t{target}.other\tmissing\n',
+                f'CREATED\t{root}/outside/../config\t-\n',
+                f'CREATED\t{alias / "file"}\t-\n',
+                'CREATED\t/\t-\n',
+                'CREATED\trelative\t-\n',
+            ):
+                with self.subTest(record=record):
+                    manifest.write_text(manifest_text + record)
+                    result = self._rollback(backup_root, snapshot)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(target.read_text(), 'keep')
+                    self.assertEqual((outside / 'file').read_text(), 'outside')
+
+            manifest.write_text(manifest_text)
+            for unsafe in (outside, snapshot / '..' / 'snapshot', backup_root / 'link'):
+                (outside / 'manifest.tsv').write_text(manifest_text)
+                if unsafe.name == 'link':
+                    unsafe.symlink_to(snapshot, target_is_directory=True)
+                self.assertNotEqual(self._rollback(backup_root, unsafe).returncode, 0)
+                self.assertTrue(target.exists())
+            for mode in (0o770, 0o707):
+                snapshot.chmod(mode)
+                self.assertNotEqual(self._rollback(backup_root, snapshot).returncode, 0)
+                self.assertTrue(target.exists())
+            snapshot.chmod(0o700)
+            manifest.unlink()
+            manifest.symlink_to(outside / 'manifest.tsv')
+            self.assertNotEqual(self._rollback(backup_root, snapshot).returncode, 0)
+            self.assertTrue(target.exists())
+
+    def _rollback(self, root, snapshot):
+        return subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c',
+             'source lib/backup.sh; log_step() { :; }; log_err() { :; }; log_ok() { :; }; '
+             'systemctl() { return 1; }; backup_restore_snapshot "$2"', 'rollback', str(root), str(snapshot)],
+            cwd=ROOT, env={**os.environ, 'BACKUP_ROOT_DIR': str(root)}, text=True, capture_output=True,
+        )
+
+    def test_cpa_maintenance_refuses_untrusted_file_and_directory_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpa = root / 'srv/data/cpa'
+            cpa.mkdir(parents=True)
+            guard = root / 'protected'
+            guard.write_text('host file\n')
+            guard.chmod(0o640)
+            config = cpa / 'config.yaml'
+            commands = ('viewer', 'trusted-proxies', 'template-status')
+            for kind in ('symlink', 'hardlink', 'fifo', 'directory'):
+                with self.subTest(kind=kind):
+                    if kind == 'symlink':
+                        config.symlink_to(guard)
+                    elif kind == 'hardlink':
+                        os.link(guard, config)
+                    elif kind == 'fifo':
+                        os.mkfifo(config)
+                    else:
+                        config.mkdir()
+                    for action in commands:
+                        result = subprocess.run(
+                            [sys.executable, str(ROOT / 'lib/cpa_config.py'), str(root / 'srv'), action, 'false'],
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertNotEqual(result.returncode, 0, (action, kind))
+                    self.assertEqual(guard.read_text(), 'host file\n')
+                    self.assertEqual(guard.stat().st_mode & 0o777, 0o640)
+                    self.assertEqual(list(cpa.glob('*.bak.*')), [])
+                    config.rmdir() if kind == 'directory' else config.unlink()
+
+            cpa.rmdir()
+            cpa.symlink_to(root, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'lib/cpa_config.py'), str(root / 'srv'), 'plugin-dirs', 'amd64'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / 'plugins').exists())
+
+    def test_cpa_template_upgrade_preserves_managed_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / 'srv'
+            config = workspace / 'data/cpa/config.yaml'
+            backup_root = root / 'backups'
+            snapshot = backup_root / 'snapshot'
+            (snapshot / 'files').mkdir(parents=True)
+            (snapshot / 'manifest.tsv').touch()
+            config.parent.mkdir(parents=True)
+            original = '# CLIProxyAPI (CPA) 初始安全配置\nport: 8317\n'
+            config.write_text(original)
+            config.chmod(0o640)
+            unrelated = config.parent / 'keep'
+            unrelated.write_text('untouched')
+            replacement = 'port: 8317\nplugins:\n  configs:\n'
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'lib/cpa_config.py'), str(workspace),
+                 'template', 'false', str(snapshot)], input=replacement, text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(config.read_text(), replacement)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            result = self._rollback(backup_root, snapshot)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(config.read_text(), original)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(unrelated.read_text(), 'untouched')
+
     def test_cli_alias_and_log_action(self):
         script = (ROOT / 'vpskit.sh').read_text().removesuffix('main "$@"\n')
         script = script.replace('readonly VPSKIT_ROOT="$(_resolve_root_dir)"',
                                 'readonly VPSKIT_ROOT="$PWD"')
         script += """
-parse_args --create-user legacy --ssh-user sshgate --ssh-logs
-[[ $CLI_CREATE_USER == legacy && $CLI_SSH_USER == sshgate && $ACTION_MODE == ssh-logs ]]
+parse_args --create-user legacy --ssh-user sshgate --root-rescue-pubkey "ssh-ed25519 separate" --ssh-logs
+[[ $CLI_CREATE_USER == legacy && $CLI_SSH_USER == sshgate && $CLI_ROOT_RESCUE_PUBKEY == "ssh-ed25519 separate" && $ACTION_MODE == ssh-logs ]]
 """
         result = subprocess.run(['bash', '-c', script], cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

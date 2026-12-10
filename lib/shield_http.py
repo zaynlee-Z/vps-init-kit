@@ -379,8 +379,9 @@ class HTTPServer:
             if method != "GET":
                 reject(405, "method", "expected GET")
             result = await self.broker.call(READ_ROUTES[route], context=context, **query_parameters(route, query))
-            if route == "status" and self.collector:
+            if route in ("status", "compliance") and self.collector:
                 result["collector_errors"] = dict(self.collector.last_errors)
+                result["collector_gaps"] = dict(self.collector.collector_gaps)
             if route == "compliance":
                 result["items"] = [item for item in result["items"] if item["id"] != "storage"]
                 result["items"].append(quota_check(

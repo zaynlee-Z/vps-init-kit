@@ -66,39 +66,53 @@ backup_prune_empty_snapshots() {
 # 初始化本次会话的快照目录
 backup_init_session() {
     local label="${1:-session}"
-    install -d -m 0700 -o root -g root "${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
-    if [[ -n "$CURRENT_BACKUP_DIR" && -d "$CURRENT_BACKUP_DIR" ]]; then
+    local root_dir="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}" ts snapshot
+    if [[ -n "$CURRENT_BACKUP_DIR" ]]; then
+        _backup_is_snapshot_dir "$CURRENT_BACKUP_DIR" &&
+            [[ -f "$CURRENT_BACKUP_DIR/manifest.tsv" && ! -L "$CURRENT_BACKUP_DIR/manifest.tsv" &&
+               -d "$CURRENT_BACKUP_DIR/files" && ! -L "$CURRENT_BACKUP_DIR/files" ]] || return 1
         return 0
     fi
 
-    local ts
-    ts="$(date '+%Y%m%d-%H%M%S')"
-    CURRENT_BACKUP_DIR="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}/${ts}-${label}"
-    install -d -m 0700 -o root -g root "$CURRENT_BACKUP_DIR" "$CURRENT_BACKUP_DIR/files"
-    : > "$CURRENT_BACKUP_DIR/manifest.tsv"
-    chmod 0600 "$CURRENT_BACKUP_DIR/manifest.tsv"
+    [[ "$label" =~ ^[[:alnum:]_.-]+$ ]] || return 1
+    root_dir="$(realpath -ms -- "$root_dir")" || return 1
+    [[ "$(realpath -m -- "$root_dir")" == "$root_dir" ]] || return 1
+    install -d -m 0700 -o root -g root -- "$root_dir" || return 1
+    ts="$(date '+%Y%m%d-%H%M%S')" || return 1
+    snapshot="$(mktemp -d -- "${root_dir}/${ts}-${label}.XXXXXX")" || return 1
+    _backup_is_snapshot_dir "$snapshot" && chmod 0700 "$snapshot" || return 1
+    if ! (umask 077; mkdir -m 0700 -- "$snapshot/files" && : > "$snapshot/manifest.tsv" &&
+        chmod 0600 "$snapshot/manifest.tsv"); then
+        rm -f -- "$snapshot/manifest.tsv"
+        rmdir -- "$snapshot/files" "$snapshot" 2>/dev/null || true
+        return 1
+    fi
+    CURRENT_BACKUP_DIR="$snapshot"
     log_info "已创建配置备份快照点: ${CURRENT_BACKUP_DIR}"
 }
 
 # 在修改/新建目标文件前注册备份（同一会话同一路径仅记录最初状态）
 backup_register_target() {
     local target_path="$1"
-    backup_init_session "auto"
+    backup_init_session "auto" || return 1
 
     # 若已在当前快照 manifest 中登记过，绝不二次覆盖初始备份
-    if awk -F'\t' -v p="$target_path" '$2 == p {found=1; exit} END {exit !found}' "$CURRENT_BACKUP_DIR/manifest.tsv" 2>/dev/null; then
+    if awk -F'\t' -v p="$target_path" '
+        $2 == p || ($1 == "CREATED" && index(p, $2 "/") == 1) {found=1; exit}
+        END {exit !found}
+    ' "$CURRENT_BACKUP_DIR/manifest.tsv"; then
         return 0
     fi
 
     if [[ -e "$target_path" || -L "$target_path" ]]; then
         local safe_name
         safe_name="$(printf '%s' "$target_path" | sed 's|^/||; s|/|__|g')"
-        cp -a "$target_path" "$CURRENT_BACKUP_DIR/files/$safe_name"
+        cp -a -- "$target_path" "$CURRENT_BACKUP_DIR/files/$safe_name" || return 1
         local original_mode="-" original_uid="-" original_gid="-"
         if [[ -f "$target_path" && ! -L "$target_path" ]]; then
-            read -r original_mode original_uid original_gid < <(stat -c '%a %u %g' -- "$target_path")
-            chmod 0600 "$CURRENT_BACKUP_DIR/files/$safe_name"
-            chown root:root "$CURRENT_BACKUP_DIR/files/$safe_name"
+            read -r original_mode original_uid original_gid < <(stat -c '%a %u %g' -- "$target_path") || return 1
+            chmod 0600 "$CURRENT_BACKUP_DIR/files/$safe_name" || return 1
+            chown root:root "$CURRENT_BACKUP_DIR/files/$safe_name" || return 1
         fi
         printf 'EXISTS\t%s\t%s\t%s\t%s\t%s\n' "$target_path" "$safe_name" "$original_mode" "$original_uid" "$original_gid" >> "$CURRENT_BACKUP_DIR/manifest.tsv"
     else
@@ -111,50 +125,32 @@ backup_restore_snapshot() {
     local snap_dir="${1:-}"
     local root_dir="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
 
+    local restore_helper="${_BACKUP_POLICY_PY%/*}/backup_restore.py"
+
     if [[ -z "$snap_dir" ]]; then
         if [[ -n "$CURRENT_BACKUP_DIR" ]] && _backup_is_snapshot_dir "$CURRENT_BACKUP_DIR"; then
             snap_dir="$CURRENT_BACKUP_DIR"
         elif [[ -d "$root_dir" ]]; then
             local candidate
             while IFS= read -r -d '' candidate; do
-                if _backup_is_snapshot_dir "$candidate" && [[ -f "$candidate/manifest.tsv" ]]; then
+                candidate="${candidate#*$'\t'}"
+                if _backup_is_snapshot_dir "$candidate" &&
+                    [[ -f "$candidate/manifest.tsv" && ! -L "$candidate/manifest.tsv" ]]; then
                     snap_dir="$candidate"
                     break
                 fi
-            done < <(find "$root_dir" -mindepth 1 -maxdepth 1 -type d -print0 | sort -zr)
+            done < <(find "$root_dir" -mindepth 1 -maxdepth 1 -type d -printf '%T@\t%p\0' | LC_ALL=C sort -z -nr)
         fi
     fi
-
-    if [[ -z "$snap_dir" || ! -f "$snap_dir/manifest.tsv" ]] || ! _backup_is_snapshot_dir "$snap_dir"; then
+    if [[ -z "$snap_dir" ]]; then
         log_err "未找到可用的备份快照目录。"
         return 1
     fi
 
     log_step "正在从快照回滚配置: ${snap_dir}"
+    PYTHONDONTWRITEBYTECODE=1 python3 "$restore_helper" "$root_dir" "$snap_dir" || return 1
 
-    local state target_path backup_name original_mode original_uid original_gid
-    while IFS=$'\t' read -r state target_path backup_name original_mode original_uid original_gid; do
-        [[ -z "$state" ]] && continue
-        case "$state" in
-            EXISTS)
-                if [[ -e "$snap_dir/files/$backup_name" || -L "$snap_dir/files/$backup_name" ]]; then
-                    [[ -d "$(dirname "$target_path")" ]] || install -d -m 0755 "$(dirname "$target_path")"
-                    cp -a "$snap_dir/files/$backup_name" "$target_path"
-                    if [[ "${original_mode:-}" =~ ^[0-7]{1,4}$ && "${original_uid:-}" =~ ^[0-9]+$ && "${original_gid:-}" =~ ^[0-9]+$ ]]; then
-                        chown "$original_uid:$original_gid" "$target_path"
-                        chmod "$original_mode" "$target_path"
-                    fi
-                    log_ok "已恢复原文件: ${target_path}"
-                fi
-                ;;
-            CREATED)
-                if [[ -e "$target_path" || -L "$target_path" ]]; then
-                    rm -rf "$target_path"
-                    log_ok "已移除新增文件: ${target_path}"
-                fi
-                ;;
-        esac
-    done < "$snap_dir/manifest.tsv"
+    [[ "${2:-}" != --files-only ]] || return 0
 
     # 回滚后自动刷新相关守护进程
     if command -v systemctl >/dev/null 2>&1; then

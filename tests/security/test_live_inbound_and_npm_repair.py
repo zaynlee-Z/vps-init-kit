@@ -32,6 +32,10 @@ class LiveInboundTests(unittest.TestCase):
             (npm_logs / "access.log").write_text("old-line\n")
             (npm_logs / "fallback_access.log").write_text("old-fb\n")
             (npm_logs / "error.log").write_text("old-err\n")
+            (npm_logs / "fallback_error.log").touch()
+            (npm_logs / "proxy-host-2_access.log").touch()
+            (npm_logs / "proxy-host-3_access.log.1.gz").touch()
+            (npm_logs / "proxy-host-4_access.log").symlink_to(npm_logs / "access.log")
             (root / "var/log").mkdir(parents=True)
             (root / "var/log/fail2ban.log").write_text("old-f2b\n")
 
@@ -49,12 +53,41 @@ class LiveInboundTests(unittest.TestCase):
             self.assertIn("-n", by_name["ssh"].cmd)
             self.assertIn("0", by_name["ssh"].cmd)
             self.assertEqual(by_name["npm"].cmd[:4], ("tail", "-n", "0", "-F"))
+            self.assertEqual({Path(path).name for path in by_name["npm"].cmd[4:]},
+                             {"access.log", "fallback_access.log", "error.log", "fallback_error.log",
+                              "proxy-host-2_access.log"})
             self.assertEqual(by_name["sui"].cmd, ("docker", "logs", "--tail", "0", "-f", "s-ui"))
             self.assertEqual(by_name["f2b"].cmd[:4], ("tail", "-n", "0", "-F"))
             self.assertIn("-n", by_name["fw"].cmd)
             self.assertIn("0", by_name["fw"].cmd)
             self.assertEqual(by_name["cpa"].cmd, ("docker", "logs", "--tail", "0", "-f", "cpa"))
             self.assertEqual(by_name["derp"].cmd, ("docker", "logs", "--tail", "0", "-f", "derper"))
+
+    def test_npm_legacy_requests_are_redacted_even_in_raw_mode(self):
+        date = "08/Dec/2026:12:00:00 +0000"
+        token = "path-only-subscription-fixture"
+        fixtures = (
+            (f'[{date}] sub.example 8.8.8.8 0.012 "GET /sub/{token} HTTP/2.0" 200 5', "GET", "200 "),
+            (f'8.8.8.8 - - [{date}] "HEAD /sub/{token} HTTP/1.1" 302 0 "-" "-"', "HEAD", "302 "),
+            (f'[{date}] - 502, 403 403 - POST https sub.example "/sub/{token}" [Client 8.8.8.8]', "POST", "403 "),
+            (f'[{date}] sub.example 8.8.8.8 0.012 "GET /sub/{"x" * 400}/{token} HTTP/2.0" 200 5', "GET", "200 "),
+        )
+        for line, method, badge in fixtures:
+            for raw_mode in (False, True):
+                with self.subTest(method=method, raw_mode=raw_mode):
+                    event = li.format_event("npm", line, raw_mode=raw_mode)
+                    self.assertEqual((event.peer, event.badge), ("8.8.8.8", badge))
+                    self.assertIn(f"method={method}", event.summary)
+                    self.assertNotIn(token, li.render_event(event, use_color=False))
+                    self.assertNotIn("/sub/", event.summary)
+        svc = li.format_event("npm", "[2026-12-08T12:00:00Z] peer=8.8.8.8 site=sub "
+                              "svc=s-ui-sub method=GET reason=none status=200")
+        self.assertIn("service=s-ui-sub", svc.summary)
+        self.assertIsNone(li.format_event("npm", f'unknown request "/sub/{token}" 401 trailing', raw_mode=True))
+        error = li.format_event("npm", f'2026/12/08 12:00:00 [error] client: 8.8.8.8, request: "/sub/{token}"',
+                                raw_mode=True)
+        self.assertEqual(error.badge, "ERR ")
+        self.assertNotIn(token, error.summary)
 
     def test_format_events_and_secret_redaction(self):
         # NPM structured 451 / 444 / 200
@@ -335,7 +368,7 @@ srv_npmplus_repair true
                     [
                         "bash",
                         "-c",
-                        f'source "{ROOT / "lib/common.sh"}"\nsource "{module}"\nchown() {{ :; }}\n_srv_cpa_ensure_trusted_proxies\n',
+                        f'source "{ROOT / "lib/common.sh"}"\nsource "{module}"\nchown() {{ :; }}\nVPSKIT_ROOT="{ROOT}"\n_srv_cpa_ensure_trusted_proxies\n',
                     ],
                     env=env,
                     text=True,

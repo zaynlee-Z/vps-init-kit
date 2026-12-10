@@ -14,8 +14,8 @@ services:
       - "${SUI_REALITY_PORT}:${SUI_REALITY_PORT}/tcp"
       - "${SUI_HY2_PORT}:${SUI_HY2_PORT}/udp"
       - "${SUI_ANYTLS_PORT}:${SUI_ANYTLS_PORT}/tcp"
-      # s-ui Web 管理面板：仅对 Tailscale 私网放行
-      - "${SUI_PANEL_PORT}:2095/tcp"
+      # s-ui Web 管理面板默认发布到宿主机回环
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${SUI_PANEL_PORT}:2095/tcp"
       # 订阅转换服务 (支持 ?format=clash 输出 Mihomo YAML)：仅绑定本地回环并接入 net_core 供 NPMplus 反代
       - "127.0.0.1:${SUI_SUB_LOCAL_PORT}:2096/tcp"
     environment:

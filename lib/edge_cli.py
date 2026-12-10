@@ -10,6 +10,7 @@ import time
 from edge_policy import PUBLIC_ROLES, require
 from edge_runtime import Edge, lock, run
 import shield_lifecycle
+from srv_admin_bind import stage as stage_admin_bindings
 
 
 def main(argv):
@@ -36,6 +37,7 @@ def main(argv):
         parser.add_argument("address")
         parser.add_argument("seconds", type=int, nargs="?", default=0)
         parser.add_argument("start", type=float, nargs="?")
+        parser.add_argument("--jail", "--claim", help="Fail2ban jail owning this ticket")
     elif action == "edge-unban":
         parser.add_argument("address", nargs="?", default="self")
         parser.add_argument("--whitelist", action="store_true", help="publish a trusted exception before unbanning")
@@ -151,12 +153,14 @@ def main(argv):
         )
         return
     if action == "edge-ticket":
+        scope = {"jail": args.jail} if args.jail is not None else {}
         edge.ticket(
             args.op,
             args.kind,
             args.address,
             args.seconds,
             int(args.start) if args.start is not None else None,
+            **scope,
         )
         return
     emergency = action == "edge-rollback" and args.force
@@ -191,7 +195,6 @@ def main(argv):
                 file=sys.stderr,
             )
         return
-    shield_changed = False
     with lock(edge.state / "publish.lock"):
         if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade"):
             require(
@@ -201,11 +204,25 @@ def main(argv):
         if action == "edge-restore":
             edge.restore()
         elif action == "edge-upgrade":
-            edge.upgrade_runtime()
-            proxy_changed = shield_lifecycle.render_gateway(root, edge.conf()["domain"])
-            shield_lifecycle.stage_npmplus_mount(root)
-            shield_changed = shield_lifecycle.install(root)
-            shield_changed = shield_changed or proxy_changed
+            release = None
+
+            def preflight(candidate):
+                nonlocal release
+                guard, release = shield_lifecycle.preflight_release(root, candidate["domain"], run)
+                return guard
+
+            def publish(candidate):
+                stage_admin_bindings(root / "srv")
+                shield_lifecycle.render_gateway(root, candidate["domain"])
+                shield_lifecycle.stage_npmplus_mount(root)
+                shield_lifecycle.install(root, files=release)
+                # A previous attempt may have published this release before its reload failed.
+                shield_lifecycle.refresh(run, True, restart=True)
+
+            current = root / shield_lifecycle.RUNTIME.relative_to("/") / "current"
+            edge.upgrade_runtime(preflight=preflight, finish=publish,
+                                 shield_generation=str(current.readlink()) if current.is_symlink() else None)
+            print("边缘规则、Shield 和同步定时器已完成升级。")
         elif action == "edge-migrate":
             edge.migrate(args.commit)
         elif action == "edge-rollback":
@@ -222,7 +239,7 @@ def main(argv):
                 edge.unban_whitelist(args.address, days=days, note=args.note, exempt=args.exempt)
             else:
                 require(not (args.exempt or args.note or args.days is not None), "expected --whitelist")
-                edge.unban(args.address)
+                edge.unban(args.address, publish_locked=True)
         elif action == "edge-bans":
             import time
 
@@ -285,8 +302,6 @@ def main(argv):
             edge.geo(args.op, getattr(args, "countries", ()), not getattr(args, "no_sync", False))
         else:
             parser.error("unknown operation")
-    if action == "edge-upgrade":
-        shield_lifecycle.refresh(run, shield_changed, restart=True)
 
 
 if __name__ == "__main__":

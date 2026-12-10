@@ -14,8 +14,9 @@ import re
 import sqlite3
 import stat
 import time
+import zlib
 
-from edge_access_log import NPM_ACCESS_LOG, access_service
+from edge_access_log import log_rotations, parse_access_log
 from edge_runtime import (
     NPM_PROTOCOL_LOG, SSH_INTRUSION_LOG, SSH_PEER_LOG, SSH_PROBE_LOG, SUI_PEER_LOG,
     UFW_SCAN_LOG,
@@ -35,6 +36,11 @@ SYSLOG = re.compile(
     r"\s+\S+\s+(?P<program>sshd(?:-session)?|kernel|s-ui)(?:\[\d+\])?:\s+(?P<message>.*)$"
 )
 MAX_LINE = 8192
+NPM_ACCESS_SOURCES = frozenset(("npm", "npm-fallback"))
+COLLECTOR_GAP_KEYS = frozenset((
+    "missing_npm_access_log", "unreadable_npm_directory", "uncovered_npm_access_files",
+    "uncovered_npm_error_files", "unreadable_npm_streams", "unparsed_npm_lines",
+))
 
 
 def timestamp(value, zone):
@@ -48,21 +54,19 @@ def parse_event(source, line, ts=None, *, zone=timezone.utc, country_lookup=None
     line = line.rstrip("\r\n")
     ts = int(time.time()) if ts is None else ts
     try:
-        if source in ("npm", "npm-fallback"):
-            m = NPM_ACCESS_LOG.fullmatch(line)
-            if m is None:
+        if source in NPM_ACCESS_SOURCES:
+            access = parse_access_log(line)
+            if access is None or access.time is None or access.status is None:
                 return None
-            status = int(m["status"])
-            if not 100 <= status <= 599:
-                return None
-            reason = {451: "geo", 429: "rate_limit", 499: "client_cancel"}.get(status, m["reason"])
-            if reason == "none" and status == 400 and m["site"] == "fallback" and m["method"] == "OTHER":
+            status = access.status
+            reason = {451: "geo", 429: "rate_limit", 499: "client_cancel"}.get(status, access.reason)
+            if reason == "none" and status == 400 and access.site == "fallback" and access.method == "OTHER":
                 reason = "malformed"
             denied = status == 451 or (status == 444 and reason == "guard") or (
                 status in (401, 403) and reason == "auth"
             )
-            event = Event(timestamp(m["time"], zone), m["ip"], source, access_service(m),
-                          m["site"], m["method"], status, reason, blocked=denied)
+            event = Event(int(access.time.timestamp()), access.ip, source, access.service,
+                          access.site, access.method, status, reason, blocked=denied)
         elif source == "npm-error":
             m = NPM_PROTOCOL_LOG.fullmatch(line)
             if m is None:
@@ -169,83 +173,83 @@ class FileSource:
         self.finished = {}
 
     def _paths(self):
-        pattern = re.compile(re.escape(self.path.name) + r"\.(\d+)(?:\.gz)?$")
-        rotations = {}
-        for item in self.path.parent.glob(self.path.name + ".*"):
-            if match := pattern.fullmatch(item.name):
-                slot = int(match[1])
-                if slot not in rotations or item.suffix != ".gz":
-                    rotations[slot] = item
-        return [rotations[slot] for slot in sorted(rotations, reverse=True)] + [self.path]
+        paths = log_rotations(self.path) + [self.path]
+        # A rotated path may disappear between polls. Retain only active cache keys.
+        self.finished = {path: self.finished[path] for path in paths if path in self.finished}
+        return paths
 
     def read(self, store, limit):
         records, cursors = [], []
         seen = 0
+        read_error = None
         for path in self._paths():
             if seen >= limit:
                 break
+            seen_before = seen
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except OSError as error:
-                if error.errno in (errno.ENOENT, errno.EISDIR, errno.ELOOP):
-                    continue
-                raise
-            with os.fdopen(fd, "rb") as raw:
-                info = os.fstat(raw.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                identity = (info.st_dev, info.st_ino)
-                snapshot = (*identity, info.st_size, info.st_mtime_ns)
-                original = store.cursor(self.key, *identity)
-                if self.finished.get(path) == (snapshot, original):
-                    continue
-                compressed = path.suffix == ".gz"
-                with (gzip.GzipFile(fileobj=raw) if compressed else raw) as stream:
-                    def matches(candidate):
-                        return (
-                            candidate.offset > 0
-                            and (compressed or candidate.offset <= info.st_size)
-                            and fingerprint(stream, candidate.offset) == candidate.fingerprint.removeprefix("discard:")
-                        )
+                with os.fdopen(fd, "rb") as raw:
+                    info = os.fstat(raw.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    identity = (info.st_dev, info.st_ino)
+                    snapshot = (*identity, info.st_size, info.st_mtime_ns)
+                    original = store.cursor(self.key, *identity)
+                    if self.finished.get(path) == (snapshot, original):
+                        continue
+                    compressed = path.suffix == ".gz"
+                    with (gzip.GzipFile(fileobj=raw) if compressed else raw) as stream:
+                        def matches(candidate):
+                            return (
+                                candidate.offset > 0
+                                and (compressed or candidate.offset <= info.st_size)
+                                and fingerprint(stream, candidate.offset) == candidate.fingerprint.removeprefix("discard:")
+                            )
 
-                    prev = original if original and matches(original) else None
-                    if prev is None and path != self.path:
-                        for candidate in store.stream_cursors(self.key):
-                            if matches(candidate):
-                                prev = candidate
+                        prev = original if original and matches(original) else None
+                        if prev is None and path != self.path:
+                            for candidate in store.stream_cursors(self.key):
+                                if matches(candidate):
+                                    prev = candidate
+                                    break
+                        offset = prev.offset if prev else 0
+                        skipping = prev is not None and prev.fingerprint.startswith("discard:")
+                        stream.seek(offset)
+                        committed = offset
+                        pending = []
+                        for _ in range(limit - seen):
+                            line = stream.readline(MAX_LINE + 1)
+                            if not line:
                                 break
-                    offset = prev.offset if prev else 0
-                    skipping = prev is not None and prev.fingerprint.startswith("discard:")
-                    stream.seek(offset)
-                    committed = offset
-                    pending = []
-                    for _ in range(limit - seen):
-                        line = stream.readline(MAX_LINE + 1)
-                        if not line:
-                            break
-                        seen += 1
-                        complete = line.endswith(b"\n")
-                        discard = skipping or len(line) > MAX_LINE
-                        if not discard and not complete:
-                            break
-                        skipping = discard and not complete
-                        committed = stream.tell()
-                        if not discard:
-                            try:
-                                pending.append(line.decode("utf-8"))
-                            except UnicodeDecodeError:
-                                pass
-                    if committed != (original.offset if original else 0) or prev is not original:
-                        signature = fingerprint(stream, committed)
-                        if signature is None:
-                            continue  # Concurrent truncation. Revisit with a fresh cursor.
-                        if skipping:
-                            signature = "discard:" + signature
-                        cursors.append(Cursor(self.key, *identity, committed, signature))
-                        records.extend(pending)
-                    elif path != self.path:
-                        self.finished[path] = (snapshot, original)
-        return records, cursors
+                            seen += 1
+                            complete = line.endswith(b"\n")
+                            discard = skipping or len(line) > MAX_LINE
+                            if not discard and not complete:
+                                break
+                            if discard and not skipping:
+                                pending.append(None)
+                            skipping = discard and not complete
+                            committed = stream.tell()
+                            if not discard:
+                                try:
+                                    pending.append(line.decode("utf-8"))
+                                except UnicodeDecodeError:
+                                    pending.append(None)
+                        if committed != (original.offset if original else 0) or prev is not original:
+                            signature = fingerprint(stream, committed)
+                            if signature is None:
+                                continue  # Concurrent truncation. Revisit with a fresh cursor.
+                            if skipping:
+                                signature = "discard:" + signature
+                            cursors.append(Cursor(self.key, *identity, committed, signature))
+                            records.extend(pending)
+                        elif path != self.path:
+                            self.finished[path] = (snapshot, original)
+            except (OSError, EOFError, zlib.error) as error:
+                if not isinstance(error, OSError) or error.errno not in (errno.ENOENT, errno.EISDIR, errno.ELOOP):
+                    read_error = type(error).__name__
+                    seen = seen_before
+        return records, cursors, read_error
 
 
 class JournalSource:
@@ -296,47 +300,79 @@ class JournalSource:
 
 
 class Collector:
-    def __init__(self, store, sources, broadcast, *, interval=.25, batch=200, zone=timezone.utc, country_lookup=None):
+    def __init__(self, store, sources, broadcast, *, interval=.25, batch=200, zone=timezone.utc,
+                 country_lookup=None, refresh_sources=None, publish_gaps=None):
         self.store, self.sources, self.broadcast = store, list(sources), broadcast
         self.interval, self.batch, self.zone = interval, batch, zone
         self.country_lookup = country_lookup
+        self.refresh_sources, self.publish_gaps = refresh_sources, publish_gaps
         self.last_errors = {}
+        self.collector_gaps = {}
+        self.npm_errors = set()
         self.next_source = 0
 
     async def poll(self):
+        gaps = {}
+        if self.refresh_sources:
+            sources, gaps = await asyncio.to_thread(self.refresh_sources)
+            previous = {source.key: source for source in self.sources}
+            self.sources = [previous.get(source.key, source) for source in sources]
+            self.npm_errors.intersection_update(source.key for source in self.sources)
         events, cursors = [], []
+        unparsed = 0
         for n in range(len(self.sources)):
             index = (self.next_source + n) % len(self.sources)
             source = self.sources[index]
+            npm_access = source.source in NPM_ACCESS_SOURCES
+            npm_file = npm_access or source.source == "npm-error"
             limit = max(1, self.batch - len(events))
+            read_error = None
             try:
                 if isinstance(source, JournalSource):
                     rows, positions = await source.read(self.store, limit)
                     zone = self.zone
                 else:
-                    lines, positions = await asyncio.to_thread(source.read, self.store, limit)
+                    lines, positions, read_error = await asyncio.to_thread(source.read, self.store, limit)
                     rows = [(line, None) for line in lines]
                     zone = source.zone or self.zone
             except (OSError, EOFError, ValueError, TimeoutError, KeyError) as error:
-                self.last_errors[source.source] = type(error).__name__
-                continue
-            self.last_errors.pop(source.source, None)
+                read_error = type(error).__name__
+                rows, positions = [], []
+                zone = self.zone
+            if npm_file:
+                if read_error:
+                    self.npm_errors.add(source.key)
+                else:
+                    self.npm_errors.discard(source.key)
+            elif read_error:
+                self.last_errors[source.source] = read_error
+            else:
+                self.last_errors.pop(source.source, None)
             for line, ts in rows:
-                event = parse_event(source.source, line, ts, zone=zone, country_lookup=self.country_lookup)
+                event = parse_event(source.source, line, ts, zone=zone, country_lookup=self.country_lookup) if line else None
                 if event is not None:
                     events.append(event)
+                elif npm_access and (line is None or line.strip()):
+                    unparsed += 1
             cursors.extend(positions)
             if len(events) >= self.batch:
                 self.next_source = (index + 1) % len(self.sources)
                 break
         if events or cursors:
-            committed = await asyncio.to_thread(self.store.ingest, events, cursors)
+            committed = await asyncio.to_thread(self.store.ingest, events, cursors, unparsed_npm_lines=unparsed)
             self.broadcast.publish(committed)
+        if self.npm_errors:
+            gaps["unreadable_npm_streams"] = len(self.npm_errors)
+        unparsed_total = await asyncio.to_thread(self.store.unparsed_npm_lines)
+        if unparsed_total:
+            gaps["unparsed_npm_lines"] = unparsed_total
+        self.collector_gaps = gaps
         self.last_errors.pop("database", None)
         return len(events)
 
     async def run(self):
         last_cleanup = time.monotonic()
+        published = None
         while True:
             deadline = time.monotonic() + self.interval
             count = 0
@@ -347,4 +383,11 @@ class Collector:
                     last_cleanup = time.monotonic()
             except (sqlite3.Error, OSError) as error:
                 self.last_errors["database"] = type(error).__name__
+            if self.publish_gaps and published != self.collector_gaps:
+                try:
+                    await asyncio.to_thread(self.publish_gaps, self.collector_gaps)
+                    published = self.collector_gaps
+                    self.last_errors.pop("collector_status", None)
+                except OSError as error:
+                    self.last_errors["collector_status"] = type(error).__name__
             await asyncio.sleep(0 if count >= self.batch else max(0, deadline - time.monotonic()))

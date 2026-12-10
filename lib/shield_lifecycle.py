@@ -37,6 +37,7 @@ PYTHON_FILES = (
     "edge_access_log.py", "edge_policy.py", "edge_runtime.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
+    "srv_admin_bind.py", "ssh_whitelist.py",
 )
 
 
@@ -220,7 +221,8 @@ def stage_npmplus_mount(root):
     if NPMPLUS_SOCKET_VOLUME.strip() in {line.strip() for line in current.splitlines()}:
         return
     template = (BASE / "templates/srv" / relative).read_text()
-    if current == template.replace(NPMPLUS_SOCKET_VOLUME, ""):
+    legacy_comment = "      # 管理后台端口：仅对 Tailscale 私网放行，公网静默丢弃\n"
+    if current.replace(legacy_comment, "") == template.replace(NPMPLUS_SOCKET_VOLUME, ""):
         attrs = path.stat()
         atomic(path, template, stat.S_IMODE(attrs.st_mode), owner=(attrs.st_uid, attrs.st_gid))
         print("已更新 01-npmplus 编排。计划内执行 docker compose up -d --no-deps npmplus 应用挂载。")
@@ -241,15 +243,60 @@ def release_files():
     return paths
 
 
-def install(root=Path("/")):
+def preflight_release(root, domain, run):
+    required = [TPL / "systemd" / name for name in UNITS]
+    required += [TPL / "sysusers" / SYSUSER]
+    required += [BASE / WEB_ROOT / name for name in (
+        "index.html", "api.js", "app.js", "charts.js", "i18n.js", "styles.css", "shield.svg", "icons.svg",
+    )]
+    required += [BASE / "lib" / name for name in PYTHON_FILES]
+    for path in required:
+        require(path.is_file() and not path.is_symlink(), f"missing Shield release file: {path.name}")
+    files = {path.relative_to(BASE): path.read_bytes() for path in release_files()}
+    for path in required:
+        raw = files.get(path.relative_to(BASE), b"")
+        require(raw.strip(), f"missing or empty Shield release file: {path.name}")
+        if path.suffix == ".py":
+            try:
+                compile(raw, str(path), "exec")
+            except SyntaxError as error:
+                raise ValueError(f"invalid Shield Python file: {path.name}:{error.lineno}") from error
+    # Evaluate the gateway against production inputs in an isolated root.
+    owner = config_owner(root)
+    proxy = PROXY_ENV.relative_to("/")
+    audit_proxy_env(root / proxy, owner=owner)
+    with tempfile.TemporaryDirectory(prefix="vpskit-shield-check-") as tmp:
+        candidate = Path(tmp)
+        if root == Path("/"):
+            for name in UNITS:
+                (candidate / name).write_bytes(files[(TPL / "systemd" / name).relative_to(BASE)])
+            run("systemd-analyze", "verify", *(str(candidate / name) for name in UNITS))
+        for rel in (proxy, Path("srv/ops/ports.env")):
+            if (root / rel).is_file():
+                (candidate / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(root / rel, candidate / rel)
+        render_gateway(candidate, domain)
+        guard = candidate / "srv/ops/nginx-snippets/admin-shield-guard.conf"
+        routes = candidate / "srv/ops/s-ui-snippets/routing-and-warp.json"
+        if routes.is_file():
+            json.loads(routes.read_text())
+        raw = guard.read_bytes() if guard.is_file() else None
+        require(raw is None or raw.strip() and not re.search(rb"__[A-Z_]+__", raw),
+                "incomplete Shield Nginx guard")
+        return raw, files
+
+
+def install(root=Path("/"), *, files=None):
     root = Path(root)
+    if files is None:
+        files = {path.relative_to(BASE): path.read_bytes() for path in release_files()}
     unit_dir = root / "etc/systemd/system"
     sysusers = root / "etc/sysusers.d"
     unit_dir.mkdir(parents=True, exist_ok=True)
     sysusers.mkdir(parents=True, exist_ok=True)
     for name in UNITS:
-        atomic(unit_dir / name, (TPL / "systemd" / name).read_bytes(), 0o644)
-    atomic(sysusers / SYSUSER, (TPL / "sysusers" / SYSUSER).read_bytes(), 0o644)
+        atomic(unit_dir / name, files[(TPL / "systemd" / name).relative_to(BASE)], 0o644)
+    atomic(sysusers / SYSUSER, files[(TPL / "sysusers" / SYSUSER).relative_to(BASE)], 0o644)
     owner = config_owner(root)
     with proxy_lock(root, owner) as path:
         env = audit_proxy_env(path, owner=owner)
@@ -260,9 +307,8 @@ def install(root=Path("/")):
     runtime = root / RUNTIME.relative_to("/")
     with managed_directory(runtime, owner):
         check_mode(runtime, owner[0], 0o755, kind=stat.S_ISDIR)
-    files = [(p.relative_to(BASE), p.read_bytes()) for p in release_files()]
     digest = hashlib.sha256()
-    for path, data in files:
+    for path, data in files.items():
         digest.update(str(path).encode() + b"\0" + hashlib.sha256(data).digest())
     release = runtime / digest.hexdigest()[:24]
     current = runtime / "current"
@@ -271,7 +317,7 @@ def install(root=Path("/")):
     if not release.is_dir():
         with tempfile.TemporaryDirectory(prefix=".release-", dir=runtime) as staging:
             staged_release = Path(staging) / release.name
-            for path, data in files:
+            for path, data in files.items():
                 target = staged_release / path
                 target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 atomic(target, data, 0o644)

@@ -5,6 +5,7 @@ import asyncio
 from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import timezone
 import getpass
+import json
 import os
 from pathlib import Path
 import secrets
@@ -16,11 +17,12 @@ import sys
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from edge_access_log import discover_npm_logs
 from edge_policy import atomic, require
 from edge_runtime import Edge, lock, run
 from shield_auth import Auth, new_seed, otpauth_uri, totp_counter
 from shield_broker import Broker, BrokerClient, activation_socket, compliance, stack_inventory
-from shield_collector import Broadcast, Collector, FileSource, JournalSource
+from shield_collector import Broadcast, COLLECTOR_GAP_KEYS, Collector, FileSource, JournalSource
 from shield_geo import CountryLookup
 from shield_http import HTTPServer
 from shield_lifecycle import (BROKER_SOCKET, PANEL_SOCKET, ROOT_DATA, ENABLED_UNITS, NPMPLUS_UID, PROXY_ENV,
@@ -28,6 +30,8 @@ from shield_lifecycle import (BROKER_SOCKET, PANEL_SOCKET, ROOT_DATA, ENABLED_UN
                               refresh, restart_configured_proxy, service_user, srv_domain, stop, write_proxy_config)
 from shield_qr import terminal_qr
 from shield_store import DEFAULT_DB, Store, canonical, private_file
+
+COLLECTOR_STATUS = PANEL_SOCKET.with_name("collector-status.json")
 
 
 @contextmanager
@@ -77,7 +81,8 @@ def enrollment_seed():
 
 
 def ssh_action(action, args):
-    require(sys.stdin.isatty() or action == "status", "SSH 恢复须在本地终端或 SSH TTY 执行")
+    interactive = sys.stdin.isatty()
+    require(interactive or action in ("status", "enroll"), "SSH 恢复须在本地终端或 SSH TTY 执行")
     with private_umask(), ExitStack() as resources:
         private_root()
         path = ROOT_DATA / "auth.sqlite3"
@@ -87,14 +92,36 @@ def ssh_action(action, args):
         lock_path = ROOT_DATA / "ssh.lock"
         private_file(lock_path)
         resources.enter_context(lock(lock_path))
+        auth = resources.enter_context(closing(Auth(path))) if path.exists() else None
         if action == "status":
-            with closing(Auth(path)) as auth:
-                print(canonical(auth.ssh_status()))
+            print(canonical(auth.ssh_status() if auth else {"enrolled": False}))
             return
-        value = _password() if action in ("enroll", "reset-password") else None
-        seed, counter = enrollment_seed() if action in ("enroll", "reset-2fa") else (None, -1)
+        if action == "enroll" and auth and auth.ssh_status()["enrolled"]:
+            print("检测到本地已有 Shield 凭据，默认沿用现有密码与 2FA（日常升级无需重新初始化）")
+            if not interactive:
+                return
+            print("[1] 保留本地凭据（默认）\n[2] 仅重置密码\n[3] 仅重置 2FA\n[4] 同时重置密码和 2FA")
+            try:
+                choice = input("请选择 [1] ").strip()
+            except EOFError:
+                return
+            if choice in ("", "1"):
+                return
+            actions = {"2": "reset-password", "3": "reset-2fa", "4": "reset-credentials"}
+            require(choice in actions, "无效选项")
+            action = actions[choice]
+            try:
+                confirmed = input("输入大写 YES 确认重置，回车取消 ").strip() == "YES"
+            except EOFError:
+                confirmed = False
+            if not confirmed:
+                return
+        require(interactive, "首次注册须在本地终端或 SSH TTY 执行")
+        value = _password() if action in ("enroll", "reset-password", "reset-credentials") else None
+        seed, counter = enrollment_seed() if action in ("enroll", "reset-2fa", "reset-credentials") else (None, -1)
         key = signing_key(create=action == "enroll")
-        auth = resources.enter_context(closing(Auth(path)))
+        if auth is None:
+            auth = resources.enter_context(closing(Auth(path)))
         ledger = resources.enter_context(closing(Store(ROOT_DATA / "ledger.sqlite3", audit_key=key)))
         target = args.ip if action == "unlock" and args.ip else ""
         require(ledger.verify_audit_chain(), "audit verification failed")
@@ -107,6 +134,8 @@ def ssh_action(action, args):
                 auth.ssh_reset_password(value)
             elif action == "reset-2fa":
                 codes = auth.ssh_reset_2fa(seed, initial_counter=counter)
+            elif action == "reset-credentials":
+                codes = auth.ssh_reset_credentials(value, seed, initial_counter=counter)
             elif action == "revoke-sessions":
                 auth.ssh_revoke_sessions()
             else:
@@ -145,25 +174,49 @@ def http_sources(source_dir, host_zone):
     if name:
         with suppress(ValueError, ZoneInfoNotFoundError):
             npm_zone = ZoneInfo(name)
+    logs, gaps = discover_npm_logs(source_dir)
     return [
-        FileSource("npm", source_dir / "access.log", zone=npm_zone),
-        FileSource("npm-fallback", source_dir / "fallback_access.log", zone=npm_zone),
-        FileSource("npm-error", source_dir / "error.log", zone=npm_zone),
-        FileSource("npm-error", source_dir / "fallback_error.log", zone=npm_zone),
+        *(FileSource(source, path, zone=npm_zone) for path, source in logs.items()),
         FileSource("fail2ban", Path("/var/log/fail2ban.log"), zone=host_zone),
         *(JournalSource(name) for name in ("sshd", "ufw", "s-ui")),
-    ]
+    ], gaps
+
+
+def collector_status(path=COLLECTOR_STATUS):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_size <= 1024 and info.st_uid == service_user().pw_uid):
+                raise ValueError("invalid Shield collector status file")
+            gaps = json.loads(stream.read(1025))
+        if not isinstance(gaps, dict) or any(
+            key not in COLLECTOR_GAP_KEYS or type(count) is not int or not 0 < count < 2**63
+            for key, count in gaps.items()
+        ):
+            raise ValueError("invalid Shield collector gaps")
+        return gaps
+    except (OSError, ValueError, KeyError):
+        return {"collector_status_unavailable": 1}
+
+
+def service_status(*, chain=False):
+    result = audit(run, chain=chain)
+    if result.get("http") == "active":
+        result["collector_gaps"] = collector_status()
+    return result
 
 
 async def run_http(args):
     require(os.geteuid() != 0, "run Shield HTTP under an unprivileged account")
     origin, uids, gid = proxy_settings(args.origin, args.proxy_uid, args.proxy_gid, env=os.environ)
     zone = ZoneInfo(args.timezone) if args.timezone else host_timezone()
-    sources = http_sources(args.npm_logs, zone)
     store = Store(args.db)
     broadcast = Broadcast()
     country = CountryLookup(args.country_db)
-    collector = Collector(store, sources, broadcast, zone=zone, country_lookup=country)
+    collector = Collector(store, [], broadcast, zone=zone, country_lookup=country,
+                          refresh_sources=lambda: http_sources(args.npm_logs, zone),
+                          publish_gaps=lambda gaps: atomic(args.socket.with_name(COLLECTOR_STATUS.name), gaps))
     http = HTTPServer(store, BrokerClient(args.broker_socket, expected_uid=0), broadcast, path=args.socket, static=args.static,
                       origin=origin, proxy_uids=uids, proxy_gid=gid, collector=collector)
     terminate = termination_event()
@@ -203,7 +256,7 @@ def parser():
     proxy.add_argument("--proxy-uid", type=int, default=NPMPLUS_UID, help="trusted peer UID (default: 20010)")
     proxy.add_argument("--proxy-gid", type=int, help="socket group (default: proxy UID)")
     sub.add_parser("stacks", help="list the ten /srv stacks and container states")
-    sub.add_parser("compliance", help="check edge, Shield permissions, 2FA, audit and storage")
+    sub.add_parser("compliance", help="check edge, Shield permissions, 2FA, audit, storage and log coverage")
     sub.add_parser("audit-log", help="show the latest 50 redacted Shield audit entries")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--yes", action="store_true", help="stop and remove Shield service units")
@@ -249,7 +302,11 @@ def inspect(action):
                 enrolled = auth.ssh_status()["enrolled"]
             finally:
                 auth.close()
-        return {"items": compliance(edge, enrolled=enrolled, verify=lambda: ledger is not None and ledger.verify_audit_chain())}
+        result = {"items": compliance(edge, enrolled=enrolled,
+                                      verify=lambda: ledger is not None and ledger.verify_audit_chain())}
+        if COLLECTOR_STATUS.exists():
+            result["collector_gaps"] = collector_status()
+        return result
     finally:
         if ledger is not None:
             ledger.close()
@@ -305,12 +362,12 @@ def main(argv=None):
         refresh(run, changed, restart=True)
         run("systemctl", "enable", "--now", *ENABLED_UNITS)
         wait_for_http()
-        print(canonical(audit(run)))
+        print(canonical(service_status()))
     elif action in ("stop", "rollback"):
         require(action == "stop" or args.yes, "确认后使用 --shield rollback --yes")
         stop(run, remove=action == "rollback")
     else:
-        print(canonical(audit(run, chain=action == "audit")))
+        print(canonical(service_status(chain=action == "audit")))
 
 
 if __name__ == "__main__":

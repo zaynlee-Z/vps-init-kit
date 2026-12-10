@@ -166,6 +166,10 @@ _configure_swap() {
 }
 
 _configure_sysctl_bbr() {
+    if [[ "${ENABLE_BBR:-true}" != true ]]; then
+        log_info "ENABLE_BBR=${ENABLE_BBR}，跳过 BBR sysctl 配置与应用。"
+        return 0
+    fi
     local sysctl_file="/etc/sysctl.d/99-vpskit-tune.conf"
     modprobe tcp_bbr 2>/dev/null || true
 

@@ -235,7 +235,12 @@ class Store:
         )]
 
     @serialized
-    def ingest(self, events, cursors=()):
+    def unparsed_npm_lines(self):
+        row = self.db.execute("SELECT value FROM event_state WHERE name='unparsed_npm_lines'").fetchone()
+        return row[0] if row else 0
+
+    @serialized
+    def ingest(self, events, cursors=(), *, unparsed_npm_lines=0):
         now = int(self.clock())
         recent = []
         pulses = {}
@@ -300,6 +305,12 @@ class Store:
                    fingerprint=excluded.fingerprint,updated=excluded.updated""",
                 [(c.stream, c.device, c.inode, c.offset, c.fingerprint, now) for c in cursors],
             )
+            if unparsed_npm_lines:
+                self.db.execute(
+                    """INSERT INTO event_state VALUES ('unparsed_npm_lines',?)
+                       ON CONFLICT(name) DO UPDATE SET value=value+excluded.value""",
+                    (unparsed_npm_lines,),
+                )
             if self.usage() >= self.hard_limit:
                 raise sqlite3.OperationalError("Shield storage hard limit reached")
         if self.usage() >= self.soft_limit:

@@ -11,7 +11,8 @@
 # 预配置 UFW（支持新旧 SSH 双端口平滑过渡）
 firewall_setup_ufw() {
     local primary_ssh_port="$1"
-    local transition_old_port="${2:-}"
+    shift
+    local transition_old_port
 
     if [[ "${IS_CONTAINER:-false}" == "true" ]]; then
         log_warn "检测到容器环境 (${VIRT_TYPE})，部分宿主机可能限制 netfilter/iptables 权限，若失败将自动提示。"
@@ -19,36 +20,41 @@ firewall_setup_ufw() {
 
     if ! command -v ufw >/dev/null 2>&1; then
         log_info "正在安装 UFW 防火墙..."
-        apt_install_safe ufw
+        apt_install_safe ufw || return 1
     fi
 
     # 确保启用 IPv6 规则同步
     if [[ -f /etc/default/ufw ]] && grep -q '^IPV6=no' /etc/default/ufw; then
-        backup_register_target "/etc/default/ufw"
-        sed -i 's/^IPV6=no/IPV6=yes/' /etc/default/ufw
+        backup_register_target "/etc/default/ufw" || return 1
+        sed -i 's/^IPV6=no/IPV6=yes/' /etc/default/ufw || return 1
     fi
 
-    ufw default deny incoming >/dev/null
-    ufw default allow outgoing >/dev/null
-
     if is_valid_port "$primary_ssh_port"; then
-        ufw allow "${primary_ssh_port}/tcp" comment 'VPSKit SSH' >/dev/null
+        ufw allow "${primary_ssh_port}/tcp" comment 'VPSKit SSH' >/dev/null || return 1
         log_ok "UFW 已放行 SSH 端口: ${primary_ssh_port}/tcp"
     fi
 
-    if [[ -n "$transition_old_port" && "$transition_old_port" != "$primary_ssh_port" ]] && is_valid_port "$transition_old_port"; then
-        ufw allow "${transition_old_port}/tcp" comment 'VPSKit SSH Transition' >/dev/null
-        log_info "UFW 已临时保留过渡 SSH 端口: ${transition_old_port}/tcp（确认新端口可用后自动移除）"
-    fi
+    for transition_old_port in "$@"; do
+        if [[ "$transition_old_port" != "$primary_ssh_port" ]] && is_valid_port "$transition_old_port"; then
+            ufw allow "${transition_old_port}/tcp" comment 'VPSKit SSH Transition' >/dev/null || return 1
+            log_info "UFW 已临时保留过渡 SSH 端口: ${transition_old_port}/tcp"
+        fi
+    done
+    ufw default deny incoming >/dev/null || return 1
+    ufw default allow outgoing >/dev/null || return 1
 
     if [[ "${ENABLE_UFW_DOCKER_PROTECTION:-true}" == "true" ]]; then
-        _inject_ufw_docker_rules
-        _inject_ufw_docker_ipv6_rules
+        _inject_ufw_docker_rules || return 1
+        _inject_ufw_docker_ipv6_rules || return 1
     fi
 
     log_info "正在启用并重载 UFW 防火墙规则..."
-    if ! ufw --force enable >/dev/null 2>&1 || ! ufw reload >/dev/null 2>&1; then
+    if ! ufw --force enable; then
         log_warn "UFW 启用或重载遇到限制（常见于受限 OpenVZ/LXC 容器），请检查内核 netfilter 支持。"
+        return 1
+    fi
+    if ! ufw reload; then
+        log_err "UFW 重载失败。请核查 IPv4/IPv6 的 DOCKER-USER 链，并运行 vpskit --audit 验证。"
         return 1
     fi
     log_ok "UFW 防火墙及 Docker 防绕过保护已激活。"
@@ -64,7 +70,9 @@ firewall_cleanup_old_ssh_port() {
     fi
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw delete allow "${old_port}/tcp" >/dev/null 2>&1 || true
-        ufw delete allow ssh >/dev/null 2>&1 || true
+        if [[ "$old_port" == 22 ]]; then
+            ufw delete allow ssh >/dev/null 2>&1 || true
+        fi
         log_ok "已从 UFW 移除旧 SSH 端口 (${old_port}/tcp) 放行规则。"
     fi
 }
@@ -133,7 +141,7 @@ COMMIT
 # END VPSKIT UFW-DOCKER
 EOF
 
-    write_file_idempotent "$after_rules" 0640 < "$tmp_final" || true
+    write_file_idempotent "$after_rules" 0640 --ok-if-unchanged < "$tmp_final" || { rm -f "$tmp_clean" "$tmp_final"; return 1; }
     rm -f "$tmp_clean" "$tmp_final"
 }
 
@@ -196,16 +204,16 @@ COMMIT
 # END VPSKIT UFW6-DOCKER
 EOF
 
-    if write_file_idempotent "$after6_rules" 0640 < "$tmp_final"; then
-        log_ok "已向 ${after6_rules} 注入 IPv6 DOCKER-USER 防绕过保护。"
-    fi
+    write_file_idempotent "$after6_rules" 0640 --ok-if-unchanged < "$tmp_final" || { rm -f "$tmp_clean" "$tmp_final"; return 1; }
+    log_ok "已向 ${after6_rules} 注入 IPv6 DOCKER-USER 防绕过保护。"
     rm -f "$tmp_clean" "$tmp_final"
 }
 
 # Read only active literals and fresh cached DDNS answers; never resolve DNS here.
 _firewall_ssh_ignore_ips() {
     python3 "${VPSKIT_ROOT}/lib/ssh_whitelist.py" \
-        "${1:-/srv/ops/source-whitelist.conf}" "${2:-/srv/ops/edge-runtime/state/ddns.json}"
+        "${1:-/srv/ops/source-whitelist.conf}" "${2:-/srv/ops/edge-runtime/state/ddns.json}" \
+        --host "${@:3}"
 }
 
 # 配置并启动 Fail2ban（基于 Debian 13 systemd backend + ufw banaction）
@@ -215,7 +223,8 @@ firewall_setup_fail2ban() {
     apt_install_safe fail2ban python3-systemd
 
     local ignore_ips
-    ignore_ips="$(_firewall_ssh_ignore_ips)" || die "SSH 白名单无效，未更改 Fail2ban 配置。"
+    ignore_ips="$(_firewall_ssh_ignore_ips "" "" "$ssh_port" "${CURRENT_SSH_PORTS[@]:-}")" ||
+        die "无法核验 SSH 保护来源，未更改 Fail2ban 配置。"
     local ban_act="ufw"
     if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
         ban_act="nftables-multiport"
@@ -257,7 +266,7 @@ run_module_firewall() {
     local target_port="${ACTIVE_SSH_PORT:-$CURRENT_SSH_PORT}"
 
     if [[ "${ENABLE_UFW:-true}" == "true" ]]; then
-        firewall_setup_ufw "$target_port" "" || true
+        firewall_setup_ufw "$target_port" "${CURRENT_SSH_PORTS[@]:-$target_port}" || return 1
     fi
 
     if [[ "${ENABLE_FAIL2BAN:-true}" == "true" ]]; then

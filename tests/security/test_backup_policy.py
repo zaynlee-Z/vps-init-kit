@@ -1,16 +1,20 @@
 """Backup policy regression tests: non-root, temporary paths and mocked services."""
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import io
 import importlib.util
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'lib'))
 spec = importlib.util.spec_from_file_location('backup_policy', ROOT / 'lib/backup_policy.py')
 policy = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = policy
@@ -159,7 +163,25 @@ class BackupPolicyTests(unittest.TestCase):
     def test_retention_combines_archives_and_preserves_latest_per_stem(self):
         b = self.box
         snapshots = [b.snapshot(i) for i in range(4)]
-        archives = [b.file(f'{"root" if i % 2 else "var/backups/vps-init-kit/archives"}/vpskit-srv-backup-{i}.tar.gz', mtime=100 + i) for i in range(4)]
+        archives = []
+        for i in range(4):
+            parent = "root" if i % 2 else "var/backups/vps-init-kit/archives"
+            name = f"{parent}/vpskit-srv-backup-20261206-12000{i}.tar.gz"
+            path = b.fs / name
+            if i % 2:
+                path = b.file(name + ".gpg")
+                path.chmod(0o600)
+            else:
+                with tarfile.open(path, "w:gz") as archive:
+                    raw = b"SRV_DOMAIN=example.org\nNPM_NET_IP=172.22.0.10\nSUI_NET_IP=172.22.0.20\n"
+                    member = tarfile.TarInfo("srv/ops/ports.env")
+                    member.size = len(raw)
+                    archive.addfile(member, io.BytesIO(raw))
+            os.utime(path, (100 + i, 100 + i))
+            if i % 2:
+                info = path.stat()
+                os.setxattr(path, policy.ARCHIVE_ORIGIN, f"1:{info.st_size}:{info.st_mtime_ns}".encode())
+            archives.append(path)
         baks = [b.file(f'srv/data/cpa/config.yaml.bak.{i}', mtime=100 + i) for i in range(4)]
         rotations = [b.file(f'var/backups/dpkg.status.{i}.gz', mtime=100 + i) for i in range(4)]
         apt = [b.file(f'var/backups/apt.extended_states.{i}.gz', mtime=100 + i) for i in range(2)]
@@ -173,6 +195,33 @@ class BackupPolicyTests(unittest.TestCase):
         self.assertEqual([p.exists() for p in logs], [False, True])
         self.assertTrue(current_log.exists())
         self.assertLess(result.stdout.index('INDEX | RISK'), result.stdout.index('Deleted/executed'))
+
+    def test_only_standard_system_rotations_and_verified_toolkit_backups_are_safe(self):
+        b = self.box
+        families = ("dpkg.status", "apt.extended_states", "alternatives.tar", "dpkg.arch",
+                    "dpkg.diversions", "dpkg.statoverride", "group.bak", "gshadow.bak",
+                    "passwd.bak", "shadow.bak", "subuid.bak", "subgid.bak")
+        rotations = [(b.file(f"var/backups/{name}.1.gz", mtime=100),
+                      b.file(f"var/backups/{name}", mtime=200)) for name in families]
+        foreign = [b.file("var/backups/" + name, mtime=100) for name in (
+            "myapp-20260101.tar.gz", "myapp-20260102.tar.gz", "custom.sql.bak",
+            "custom.sql.bak.1.gz", "dpkg.status.business.gz", "apt.extended_states.1.extra",
+            "vps-init-kit/archives/custom-20260101.tar.gz",
+            "vps-init-kit/archives/vpskit-srv-backup-20260101-000000.tar.gz",
+            "vps-init-kit/archives/vpskit-srv-backup-20260101-000000.tar.gz.gpg",
+            "vps-init-kit/20260101-000000-third-party/files/data",
+        )]
+        overwritten = b.file("var/backups/vps-init-kit/archives/custom-backup.tar.gz")
+        overwritten.chmod(0o600)
+        info = overwritten.stat()
+        os.setxattr(overwritten, policy.ARCHIVE_ORIGIN, f"1:{info.st_size}:{info.st_mtime_ns}".encode())
+        overwritten.write_text("third-party archive replaced the original bytes")
+        foreign.append(overwritten)
+        preview = b.candidates(b.shell("backup_prune 0 0 0 true").stdout)
+        self.assertEqual(set(preview.values()), {("safe", str(old)) for old, _ in rotations})
+        b.shell("backup_prune 0 0 0 false")
+        self.assertTrue(all(not old.exists() and new.exists() for old, new in rotations))
+        self.assertTrue(all(path.exists() for path in foreign))
 
     def test_strays_noninteractive_and_explicit_confirmation(self):
         b = self.box
@@ -337,6 +386,45 @@ backup_restore_snapshot
         self.assertEqual(target.read_text(), 'original')
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
+    def test_concurrent_same_second_snapshot_sessions_keep_each_manifest(self):
+        b = self.box
+        script = r'''
+date() { printf '20261210-113000\n'; }
+install() { command install -d -m 0700 -- "${@: -1}"; }
+backup_init_session same
+backup_register_target "$VPSKIT_SCAN_ROOT/$1"
+backup_init_session repeated
+printf 'SNAP:%s\n' "$CURRENT_BACKUP_DIR"
+'''
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda i: b.shell(f'set -- target{i}\n' + script).stdout, range(8)))
+        snapshots = {Path(output.split('SNAP:')[1].strip()): i for i, output in enumerate(results)}
+        self.assertEqual(len(snapshots), 8)
+        listing = b.shell('backup_list_snapshots').stdout
+        for directory, i in snapshots.items():
+            self.assertRegex(directory.name, r'^20261210-113000-same\.[A-Za-z0-9]{6}$')
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(directory.is_symlink())
+            self.assertTrue(policy.snapshot(directory))
+            self.assertIn(str(directory), listing)
+            manifest = directory / 'manifest.tsv'
+            self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(manifest.read_text(), f'CREATED\t{b.fs}/target{i}\t-\n')
+        latest = min(snapshots)
+        os.utime(latest, None)
+        for directory, i in snapshots.items():
+            if directory != latest:
+                os.utime(directory, (1000, 1000))
+            b.file(f'target{i}')
+        b.shell('backup_restore_snapshot')
+        self.assertFalse((b.fs / f'target{snapshots[latest]}').exists())
+        self.assertEqual(len(list(b.fs.glob('target*'))), 7)
+        alias = b.base / 'linked-backups'
+        alias.symlink_to(b.backups, target_is_directory=True)
+        result = b.shell('BACKUP_ROOT_DIR=' + shlex.quote(str(alias)) + '\n' + script, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(list(b.backups.glob('*-same.*'))), 8)
+
     def test_cli_parsing_and_flag_usage(self):
         b = self.box
         # Source the real entry point with only its final main invocation removed.
@@ -365,7 +453,7 @@ backup_restore_snapshot
         original = config.read_bytes()
         module = b.base / 'srv.sh'
         module.write_text((ROOT / 'modules/07-srv-stacks.sh').read_text().replace('readonly SRV_ROOT="/srv"', 'readonly SRV_ROOT="$VPSKIT_SCAN_ROOT/srv"'))
-        script = 'source ' + shlex.quote(str(module)) + '''
+        script = 'VPSKIT_ROOT=$PWD\nsource ' + shlex.quote(str(module)) + '''
 chown() { :; }
 _srv_cpa_ensure_viewer_config
 _srv_cpa_ensure_viewer_config

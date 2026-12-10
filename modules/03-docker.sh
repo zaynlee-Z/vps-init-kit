@@ -4,7 +4,7 @@
 # 特性：
 #   - 采用 Debian 13 标准 deb822 格式 (/etc/apt/sources.list.d/docker.sources)
 #   - 自动感知国内外网络环境，支持切换国内镜像源 (阿里云/清华)
-#   - 使用 jq 非破坏性合并 /etc/docker/daemon.json（限制日志大小 + live-restore）
+#   - 非破坏性合并 /etc/docker/daemon.json（限制日志大小 + live-restore）
 # ==============================================================================
 
 run_module_docker() {
@@ -42,14 +42,23 @@ run_module_docker() {
     install -d -m 0755 /etc/apt/keyrings
 
     local keyring_path="/etc/apt/keyrings/docker.asc"
+    if [[ -e "$keyring_path" || -L "$keyring_path" ]]; then
+        if [[ ! -f "$keyring_path" || -L "$keyring_path" ||
+              "$(stat -c '%u:%g' -- "$keyring_path")" != 0:0 ]]; then
+            log_err "Docker APT 公钥必须是 root:root 所有的非软链普通文件：${keyring_path}"
+            return 1
+        fi
+    fi
     if [[ ! -s "$keyring_path" ]]; then
-        backup_register_target "$keyring_path"
+        backup_register_target "$keyring_path" || return 1
         log_info "正在拉取 Docker 官方 GPG 公钥..."
         if ! curl -fsSL --retry 3 "${repo_base}/gpg" -o "$keyring_path"; then
-            curl -fsSL --retry 3 "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/debian/gpg" -o "$keyring_path"
+            curl -fsSL --retry 3 "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/debian/gpg" -o "$keyring_path" || return 1
         fi
-        chmod a+r "$keyring_path"
+        [[ -f "$keyring_path" && ! -L "$keyring_path" && -s "$keyring_path" ]] || return 1
+        chown root:root "$keyring_path" || return 1
     fi
+    chmod 0644 "$keyring_path" || return 1
 
     # 清理可能遗留的单行 docker.list 避免 Duplicate sources.list 警告
     if [[ -f /etc/apt/sources.list.d/docker.list ]]; then
@@ -82,7 +91,7 @@ EOF
         docker-compose-plugin
 
     # 5. 非破坏性合并 /etc/docker/daemon.json（防止容器日志撑满小硬盘）
-    _configure_docker_daemon_json
+    _configure_docker_daemon_json || return 1
 
     # 6. 启动并设置开机自启
     systemctl enable --now docker
@@ -90,17 +99,9 @@ EOF
         if [[ -n "$(docker ps -q)" ]]; then
             log_warn '运行中的容器会沿用启动时的 /etc/resolv.conf。请在维护窗口重启受影响的容器；如需重启全部，可运行 docker restart $(docker ps -q)。'
         fi
-        systemctl restart docker
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-            ufw reload >/dev/null 2>&1 || true
-        fi
-    else
-        if ! systemctl reload docker 2>/dev/null; then
-            systemctl restart docker
-            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-                ufw reload >/dev/null 2>&1 || true
-            fi
-        fi
+        _docker_restart_and_reload_ufw || return 1
+    elif ! systemctl reload docker 2>/dev/null; then
+        _docker_restart_and_reload_ufw || return 1
     fi
 
     local docker_ver compose_ver
@@ -109,42 +110,77 @@ EOF
     log_ok "Docker 部署完成: ${docker_ver} | ${compose_ver}"
 }
 
-_configure_docker_daemon_json() {
-    local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
-    local current_json="{}"
-    DOCKER_DAEMON_DNS_CHANGED="false"
-
-    if [[ -s "$daemon_file" ]]; then
-        if jq -es 'length == 1 and (.[0] | type == "object")' "$daemon_file" >/dev/null 2>&1; then
-            current_json="$(cat "$daemon_file")"
-        else
-            log_warn "${daemon_file} JSON 格式异常，将备份后重建标准配置。"
+_docker_restart_and_reload_ufw() {
+    systemctl restart docker || return 1
+    command -v ufw >/dev/null || return 0
+    local ufw_state
+    if ! ufw_state="$(LC_ALL=C ufw status)"; then
+        log_err "Docker 重启后无法核验 UFW 状态。请核查 IPv4/IPv6 的 DOCKER-USER 链。"
+        return 1
+    fi
+    if grep -q '^Status: active$' <<< "$ufw_state"; then
+        if ! ufw reload; then
+            log_err "Docker 重启后 UFW 重载失败。请核查 IPv4/IPv6 的 DOCKER-USER 链，并运行 vpskit --audit 验证。"
+            return 1
         fi
     fi
+}
 
+_configure_docker_daemon_json() {
+    local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
     local live_restore_bool="true"
     [[ "${DOCKER_LIVE_RESTORE:-true}" != "true" ]] && live_restore_bool="false"
 
     # 若容器环境（如 LXC 嵌套 Docker）下 live-restore 可能受限，保持兼容
     [[ "${IS_CONTAINER:-false}" == "true" ]] && live_restore_bool="false"
 
-    local merged_json
-    merged_json="$(printf '%s' "$current_json" | jq \
-        --arg max_size "${DOCKER_LOG_MAX_SIZE:-10m}" \
-        --arg max_file "${DOCKER_LOG_MAX_FILE:-3}" \
-        --arg dns "${DOCKER_DNS_SERVERS-1.1.1.1,8.8.8.8}" \
-        --argjson live_restore "$live_restore_bool" \
-        '. * {
-            "log-driver": (."log-driver" // "json-file"),
-            "log-opts": ((."log-opts" // {}) + {
-                "max-size": $max_size,
-                "max-file": $max_file
-            }),
-            "live-restore": $live_restore
-        } | [$dns | scan("[^,[:space:]]+")] as $servers
-          | if ($servers | length > 0) and (.dns | type != "array" or length == 0)
-            then .dns = $servers else . end')"
+    local result dns_changed invalid
+    result="$(python3 - "$daemon_file" "${DOCKER_LOG_MAX_SIZE:-10m}" "${DOCKER_LOG_MAX_FILE:-3}" \
+        "${DOCKER_DNS_SERVERS-1.1.1.1,8.8.8.8}" "$live_restore_bool" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
 
-    write_file_idempotent "$daemon_file" 0644 --ok-if-unchanged <<< "$merged_json"
-    DOCKER_DAEMON_DNS_CHANGED="$(jq -s '.[0].dns != .[1].dns' <<< "$current_json"$'\n'"$merged_json")"
+path, max_size, max_file, dns, live_restore = sys.argv[1:]
+config = {}
+invalid = False
+try:
+    raw = Path(path).read_text(encoding="utf-8")
+    if raw:
+        config = json.loads(raw)
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+except FileNotFoundError:
+    pass
+except ValueError:
+    config = {}
+    invalid = True
+
+driver = config.get("log-driver")
+if driver is None or driver is False:
+    config["log-driver"] = driver = "json-file"
+if driver in ("json-file", "local"):
+    options = config.get("log-opts")
+    if options is None or options is False:
+        options = {}
+    if not isinstance(options, dict):
+        sys.exit("Docker log-opts must be a JSON object")
+    config["log-opts"] = options | {"max-size": max_size, "max-file": max_file}
+config["live-restore"] = live_restore == "true"
+servers = re.findall(r"[^,\s]+", dns)
+existing_dns = config.get("dns")
+dns_changed = bool(servers) and not (isinstance(existing_dns, list) and existing_dns)
+if dns_changed:
+    config["dns"] = servers
+print(str(dns_changed).lower(), str(invalid).lower())
+print(json.dumps(config, indent=2, allow_nan=False))
+PY
+    )" || return 1
+    read -r dns_changed invalid <<< "$result"
+    if [[ "$invalid" == true ]]; then
+        log_warn "${daemon_file} JSON 格式异常，将备份后重建标准配置。"
+    fi
+    write_file_idempotent "$daemon_file" 0644 --ok-if-unchanged <<< "${result#*$'\n'}" || return 1
+    DOCKER_DAEMON_DNS_CHANGED="$dns_changed"
 }

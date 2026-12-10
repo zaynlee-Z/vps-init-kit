@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -47,7 +46,6 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(shell(script, DOCKER_DNS_SERVERS='', WARP_RESTART_CALENDAR='').splitlines(),
                          ['4500', '', ''])
 
-    @unittest.skipUnless(shutil.which('jq'), 'Docker daemon JSON merge requires jq')
     def test_docker_dns_merge(self):
         for initial, override, expected, changed in (
             (None, None, DEFAULT_DNS, 'true'),
@@ -77,6 +75,27 @@ echo "$DOCKER_DAEMON_DNS_CHANGED"
                 if initial is not None:
                     self.assertIs(config['debug'], True)
 
+    def test_docker_log_options_follow_driver(self):
+        for driver, options in (
+            (None, {'labels': 'app'}), ('json-file', {'max-size': '1m'}), ('local', {'compress': 'false'}),
+            ('syslog', {'syslog-address': 'tcp://192.0.2.1:514'}), ('journald', {'tag': '{{.Name}}'}),
+            ('fluentd', None),
+        ):
+            with self.subTest(driver=driver), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, 'daemon.json')
+                data = {} if driver is None else {'log-driver': driver}
+                if options is not None:
+                    data['log-opts'] = options
+                path.write_text(json.dumps(data))
+                shell('source modules/03-docker.sh\n_configure_docker_daemon_json\n',
+                      DOCKER_DAEMON_JSON_FILE=str(path), DOCKER_LOG_MAX_SIZE='12m', DOCKER_LOG_MAX_FILE='4')
+                if driver in (None, 'json-file', 'local'):
+                    self.assertEqual(json.loads(path.read_text())['log-opts'],
+                                     options | {'max-size': '12m', 'max-file': '4'})
+                else:
+                    self.assertEqual(json.loads(path.read_text()).get('log-opts'), options)
+                self.assertEqual(json.loads(path.read_text())['log-driver'], driver or 'json-file')
+
     def test_docker_service_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
             etc = Path(tmp, 'etc')
@@ -95,6 +114,7 @@ echo "$DOCKER_DAEMON_DNS_CHANGED"
 source "$MODULE"
 log_step() { :; }
 backup_init_session() { :; }
+stat() { [[ "$*" == *docker.asc ]] && echo 0:0; }
 detect_network() { :; }
 apt_install_safe() { :; }
 apt_update_safe() { :; }
@@ -112,6 +132,61 @@ run_module_docker
                         warnings.unlink()
                     else:
                         self.assertFalse(warnings.exists())
+
+    def test_existing_docker_key_permissions_and_file_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            etc = Path(tmp, 'etc')
+            key = etc / 'apt/keyrings/docker.asc'
+            key.parent.mkdir(parents=True)
+            key.write_text('existing key')
+            key.chmod(0o600)
+            module = Path(tmp, 'docker.sh')
+            module.write_text((ROOT / 'modules/03-docker.sh').read_text().replace('/etc/', f'{etc}/'))
+            script = '''
+source "$MODULE"
+log_step() { :; }; log_err() { echo "$*"; }
+backup_init_session() { :; }; detect_network() { :; }
+apt_install_safe() { :; }; apt_update_safe() { :; }
+curl() { echo "unexpected download"; return 1; }
+dpkg() { [[ "$1" == --print-architecture ]] && echo amd64; }
+stat() { echo "$KEY_OWNER"; }
+docker() { :; }; systemctl() { :; }
+_configure_docker_daemon_json() { DOCKER_DAEMON_DNS_CHANGED=false; }
+if run_module_docker; then echo SUCCESS; else echo REJECTED; fi
+'''
+            self.assertIn('SUCCESS', shell(script, MODULE=str(module), KEY_OWNER='0:0'))
+            self.assertEqual(key.stat().st_mode & 0o777, 0o644)
+            self.assertIn('REJECTED', shell(script, MODULE=str(module), KEY_OWNER='1000:0'))
+            target = Path(tmp, 'key')
+            key.rename(target)
+            target.chmod(0o600)
+            key.symlink_to(target)
+            output = shell(script, MODULE=str(module), KEY_OWNER='0:0')
+            self.assertIn('REJECTED', output)
+            self.assertNotIn('unexpected download', output)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            key.unlink()
+            os.mkfifo(key)
+            self.assertIn('REJECTED', shell(script, MODULE=str(module), KEY_OWNER='0:0'))
+
+    def test_bbr_can_be_disabled(self):
+        script = '''
+source modules/02-base.sh
+log_info() { echo "$*"; }
+modprobe() { echo "$*" >> "$CALLS"; }
+sysctl() { echo "$*" >> "$CALLS"; echo bbr; }
+write_file_idempotent() { cat > "$CONFIG"; }
+_configure_sysctl_bbr
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            calls, config = Path(tmp, 'calls'), Path(tmp, 'sysctl.conf')
+            output = shell(script, ENABLE_BBR='false', CALLS=str(calls), CONFIG=str(config))
+            self.assertIn('ENABLE_BBR=false', output)
+            self.assertFalse(calls.exists())
+            self.assertFalse(config.exists())
+            shell(script, ENABLE_BBR='true', CALLS=str(calls), CONFIG=str(config))
+            self.assertIn('tcp_bbr\n--system\n', calls.read_text())
+            self.assertIn('net.ipv4.tcp_congestion_control = bbr', config.read_text())
 
     def test_hostname_mapping(self):
         cases = (
@@ -156,19 +231,40 @@ _ensure_hosts_hostname
     def test_timer_installation(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = shell('''
-source modules/07-srv-stacks.sh
+source <(sed "s#/etc/systemd/system/#$UNIT_DIR/#g" modules/07-srv-stacks.sh)
 VPSKIT_ROOT="$PWD"
 systemctl() { echo "$*"; }
-write_file_idempotent() { cat > "$UNIT_DIR/${1##*/}"; }
+write_file_idempotent() { cat > "$1"; }
+backup_register_target() { :; }
 _setup_warp_maintenance_timer
+grep -qxF 'OnCalendar=Mon *-*-* 01:00:00' "$UNIT_DIR/vpskit-warp-restart.timer"
+cmp "$UNIT_DIR/vpskit-warp-restart.service" templates/srv/systemd/vpskit-warp-restart.service
+unset WARP_RESTART_CALENDAR
+_setup_warp_maintenance_timer
+[[ -f "$UNIT_DIR/vpskit-warp-restart.timer" ]]
 WARP_RESTART_CALENDAR=""
 _setup_warp_maintenance_timer
+[[ ! -e "$UNIT_DIR/vpskit-warp-restart.timer" && ! -e "$UNIT_DIR/vpskit-warp-restart.service" ]]
+_setup_warp_maintenance_timer
 ''', UNIT_DIR=tmp, WARP_RESTART_CALENDAR='Mon *-*-* 01:00:00')
-            self.assertEqual(output.splitlines(), ['daemon-reload', 'enable --now vpskit-warp-restart.timer'])
-            self.assertIn('OnCalendar=Mon *-*-* 01:00:00\n',
-                          Path(tmp, 'vpskit-warp-restart.timer').read_text())
-            self.assertEqual(Path(tmp, 'vpskit-warp-restart.service').read_bytes(),
-                             (UNITS / 'vpskit-warp-restart.service').read_bytes())
+            self.assertEqual(output.splitlines(), ['daemon-reload', 'enable --now vpskit-warp-restart.timer',
+                                                   'disable --now vpskit-warp-restart.timer vpskit-warp-restart.service',
+                                                   'daemon-reload'])
+
+    def test_warp_disabled_audit_checks_without_running_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = shell('''
+source <(sed "s#/etc/systemd/system/#$UNIT_DIR/#g" modules/99-status.sh)
+_audit_pass() { echo "PASS $*"; }; _audit_warn() { :; }; _audit_fail() { echo "FAIL $*"; }
+_tailscale_corp_dns() { return 1; }
+docker() { :; }
+systemctl() { return 1; }
+_audit_dns_hostname_warp
+touch "$UNIT_DIR/vpskit-warp-restart.service"
+_audit_dns_hostname_warp
+''', UNIT_DIR=tmp, WARP_RESTART_CALENDAR='')
+            self.assertIn('PASS WARP 维护定时器已按配置停用', output)
+            self.assertIn('FAIL WARP_RESTART_CALENDAR 为空', output)
 
     def test_tailscale_guidance(self):
         stacks = (ROOT / 'modules/07-srv-stacks.sh').read_text()
@@ -222,13 +318,14 @@ detect_os() { :; }
 detect_virt() { :; }
 detect_ssh_state() { CURRENT_SSH_PORT=22222; }
 _audit_ssh_isolation() { :; }
+_audit_docker_user() { :; }
 _audit_directory_kernel_security() { :; }
 _audit_dns_hostname_warp() { :; }
 edge_managed() { [[ "$MANAGED" == yes ]]; }
 edge_cli() { [[ "$*" == --edge-audit ]]; }
 systemctl() { [[ "$*" == 'is-active --quiet vpskit-blacklist-auto.timer' && "$TIMER_ACTIVE" == yes ]]; }
 sshd() { echo 'passwordauthentication no'; }
-ufw() { return 1; }
+ufw() { echo 'Status: active'; }
 ss() { :; }
 run_module_security_audit
 ''', MANAGED=managed, TIMER_ACTIVE=timer_active)
@@ -237,6 +334,47 @@ run_module_security_audit
                 else:
                     result = 'PASS' if timer_active == 'yes' else 'WARN'
                     self.assertRegex(output, rf'\[{result}\][^\n]*{re.escape(expected)}')
+
+    def test_audit_cli_exit_status_and_menu_continuation(self):
+        script = r'''
+source <(sed -e 's#readonly VPSKIT_ROOT=.*#readonly VPSKIT_ROOT="$PWD"#' -e '$d' vpskit.sh)
+source <(sed 's#"/srv/ops/ports.env"#/dev/null#g' modules/99-status.sh)
+require_root() { :; }
+log_step() { :; }
+detect_os() { :; }
+detect_virt() { :; }
+run_all_detections() { :; }
+detect_ssh_state() { CURRENT_SSH_PORT=22222; }
+_audit_ssh_isolation() { :; }
+_audit_directory_kernel_security() { _audit_warn 'fixture warning'; }
+_audit_dns_hostname_warp() { :; }
+_audit_docker_user() { :; }
+edge_managed() { return 1; }
+systemctl() { return 1; }
+sshd() { echo "passwordauthentication $SSH_PASSWORD"; }
+ufw() { echo 'Status: active'; }
+ss() { :; }
+if [[ "$1" == menu ]]; then
+    ui_screen_header() { :; }
+    prompt_input() { read -r "$3"; }
+    status_and_audit_menu <<< $'2\n0'
+    echo menu-returned
+else
+    main "$@"
+fi
+'''
+        for args, password, status in (
+            (['--audit'], 'no', 0), (['--audit'], 'yes', 1),
+            (['--module', 'audit'], 'yes', 1), (['menu'], 'yes', 0),
+        ):
+            with self.subTest(args=args, password=password):
+                result = subprocess.run(['bash', '-c', script, 'audit-fixture', *args], cwd=ROOT, text=True,
+                                        capture_output=True, env=dict(os.environ, SSH_PASSWORD=password))
+                self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+                self.assertIn(f"FAIL={int(password == 'yes')}", result.stdout)
+                self.assertNotIn('异常退出', result.stderr)
+                if args == ['menu']:
+                    self.assertIn('menu-returned', result.stdout)
 
     def test_container_dns_audit(self):
         with tempfile.TemporaryDirectory() as tmp:

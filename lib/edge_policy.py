@@ -215,9 +215,11 @@ def firewall(c, *, include_proxy=True, include_manual_block=True, include_extend
             exemptions.append(
                 f"        ct state new fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
             )
+    template = (TPL / "nft/vpskit-edge.nft").read_text()
+    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__BANS__")),
+            "incomplete nftables template")
     return (
-        (TPL / "nft/vpskit-edge.nft")
-        .read_text()
+        template
         .replace("__SETS__", "\n".join(sets))
         .replace("__EXEMPT__", "\n".join(exemptions))
         .replace("__BANS__", "\n".join(bans))

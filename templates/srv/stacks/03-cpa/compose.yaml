@@ -14,8 +14,8 @@ services:
     pids_limit: 256
     mem_limit: 1g
     ports:
-      # B级：仅允许 Tailscale 私网访问管理页；公网由 NPMplus 仅转发 /v1/* 与 /v1beta/* 至 http://cpa:8317
-      - "${CPA_ADMIN_PORT:?必须设置 CPA_ADMIN_PORT}:8317/tcp"
+      # 管理端口默认发布到宿主机回环，API 由 NPMplus 反代
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${CPA_ADMIN_PORT:?必须设置 CPA_ADMIN_PORT}:8317/tcp"
       # A级：纯本机回环 OAuth 辅助端口
       - "127.0.0.1:${CPA_OAUTH_LOCAL_PORT:?必须设置 CPA_OAUTH_LOCAL_PORT}:8085/tcp"
     environment:
@@ -68,8 +68,7 @@ services:
     pids_limit: 128
     mem_limit: 256m
     ports:
-      # B级：Tailscale 私网直连备份入口，公网由 UFW DOCKER-USER 100% 隐身丢弃
-      - "${CPA_KEEPER_PORT:?必须设置 CPA_KEEPER_PORT}:8080/tcp"
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${CPA_KEEPER_PORT:?必须设置 CPA_KEEPER_PORT}:8080/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
       - WORK_DIR=/data

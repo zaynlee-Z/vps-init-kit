@@ -27,6 +27,14 @@ _edge_run_ui() {
     fi
 }
 
+_edge_enable_sync_timer() {
+    local timer="$1"
+    if ! systemctl enable --now "$timer" || ! systemctl is-active --quiet "$timer"; then
+        log_err "定时器 ${timer} 启用失败或未进入 active。检查 systemctl status ${timer} 后重试。"
+        return 1
+    fi
+}
+
 # 格式化秒数为易读时长
 _edge_format_ttl() {
     local sec="${1:-0}"
@@ -218,6 +226,10 @@ _edge_print_dashboard() {
         fi
     fi
     printf '  VPSKit Shield : %s\n' "$shield_status"
+    if [[ -f /srv/ops/edge-runtime/state/upgrade.json ]] &&
+        grep -Eq '"status": "(failed|running)"' /srv/ops/edge-runtime/state/upgrade.json; then
+        echo "  边缘升级 : 待续跑，可通过 [4] 重试或查看 --edge-audit。"
+    fi
     if [[ -f /etc/vpskit-shield/proxy.env ]]; then
         printf '  Shield 网关  : 已配置 | 使用 --shield audit 核验权限\n'
     fi
@@ -418,7 +430,11 @@ _edge_menu_upgrade_and_sync() {
         prompt_input "请选择操作" "0" s_choice
         case "$s_choice" in
             1)
-                _edge_run_ui --edge-upgrade && log_ok "边缘防护运行态规则已无损升级完成。"
+                if _edge_run_ui --edge-upgrade; then
+                    log_ok "边缘规则、Shield 与同步定时器已通过升级验证。"
+                else
+                    log_warn "请查看升级失败点，修复后从此菜单续跑，或在迁移与回滚菜单回退。"
+                fi
                 ;;
             2)
                 _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
@@ -736,28 +752,37 @@ edge_init_from_srv_wizard() {
         fi
     fi
 
-    local preview_json=""
-    if ! preview_json="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" python3 - <<'PY'
-import json
+    local preview
+    if ! preview="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" python3 - <<'PYTHON'
 from pathlib import Path
+
 from edge_runtime import Edge
 
-e = Edge(Path("/"))
-cfg = e.discover_srv_defaults()
-print(json.dumps(cfg, ensure_ascii=False))
-PY
+cfg = Edge(Path("/")).discover_srv_defaults()
+fields = (
+    cfg["domain"],
+    ",".join(cfg["wan"]),
+    " | ".join(f"{row['wan']}={row['address']}" for row in cfg["web"]),
+    ",".join(map(str, cfg["ssh_tcp"])),
+    ",".join(map(str, cfg["admin_tcp"])) or "无",
+    cfg["bridge_gateway"],
+)
+if any(not field or "\n" in field or "\r" in field for field in fields):
+    raise ValueError("invalid edge topology preview")
+print("\n".join(fields))
+PYTHON
     )"; then
-        log_warn "自动探测主机公网网卡/IP 或读取 /srv 失败，请先确认主机具备公网 IP 且已运行 --init-srv / --restore-srv。"
+        log_warn "无法生成边缘拓扑预览，请确认公网网卡/IP 与 /srv 端口档案有效。"
         return 1
     fi
-
-    local det_domain det_wan det_web det_ssh det_admin det_gw
-    det_domain="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["domain"])' "$preview_json")"
-    det_wan="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(d["wan"]))' "$preview_json")"
-    det_web="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(" | ".join(f"{r[\"wan\"]}={r[\"address\"]}" for r in d["web"]))' "$preview_json")"
-    det_ssh="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(map(str,d["ssh_tcp"])))' "$preview_json")"
-    det_admin="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(map(str,d["admin_tcp"])))' "$preview_json")"
-    det_gw="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["bridge_gateway"])' "$preview_json")"
+    local -a fields
+    mapfile -t fields <<< "$preview"
+    if [[ "${#fields[@]}" -ne 6 ]]; then
+        log_warn "边缘拓扑预览字段不完整，已中止初始化。"
+        return 1
+    fi
+    local det_domain="${fields[0]}" det_wan="${fields[1]}" det_web="${fields[2]}"
+    local det_ssh="${fields[3]}" det_admin="${fields[4]}" det_gw="${fields[5]}"
 
     echo ""
     printf '  %-18s : %s\n' "主域名 (domain)" "$det_domain"
@@ -783,13 +808,13 @@ PY
             done
         fi
 
-        if ! prompt_confirm "确认写入 /srv/ops/edge.json (0600)、渲染边缘配置并安装 systemd 单元吗？" "y"; then
+        if ! prompt_confirm "确认写入 /srv/ops/edge.json (0600)、渲染边缘配置并安装 systemd 单元吗？" "n"; then
             log_info "已取消边缘初始化。"
             return 0
         fi
     fi
 
-    edge_cli --edge-init-from-srv "${pass_args[@]}" >/dev/null
+    edge_cli --edge-init-from-srv "${pass_args[@]}" >/dev/null || return $?
     log_ok "已生成 /srv/ops/edge.json (0600)，渲染 /srv/ops/edge-runtime，并安装 systemd 单元。"
 
     if command -v nft >/dev/null 2>&1; then
@@ -825,12 +850,15 @@ PY
         if [[ "${NON_INTERACTIVE:-false}" != "true" ]] && prompt_confirm "检测到 npmplus 已运行且 Country.mmdb 就绪，是否立即跑三点探针并激活 08-edge 全套防护？" "n"; then
             log_info "正在运行容器内三点探针 (--edge-probe)..."
             if edge_cli --edge-probe; then
-                systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service
-                edge_cli --sync-drop
-                edge_cli --edge-migrate --commit
-                edge_cli --sync-whitelist
-                systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer vpskit-blacklist-auto.timer
-                edge_cli --edge-audit
+                systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service || return 1
+                edge_cli --sync-drop || return 1
+                edge_cli --edge-migrate --commit || return 1
+                edge_cli --sync-whitelist || return 1
+                local timer
+                for timer in vpskit-whitelist-sync.timer vpskit-drop-sync.timer vpskit-blacklist-auto.timer; do
+                    _edge_enable_sync_timer "$timer" || return 1
+                done
+                edge_cli --edge-audit || return 1
                 log_ok "08-edge 边缘防护已全部激活并通过审计！"
                 return 0
             else
@@ -848,7 +876,7 @@ PY
     echo "    3) 启用日志轮转、内核表、DROP 情报与切流:"
     echo "       sudo systemctl enable --now vpskit-npmplus-logrotate.timer vpskit-edge-nft.service"
     echo "       sudo vpskit --sync-drop && sudo vpskit --edge-migrate --commit && sudo vpskit --sync-whitelist"
-    echo "       sudo systemctl enable --now vpskit-whitelist-sync.timer vpskit-drop-sync.timer vpskit-blacklist-auto.timer"
+    echo "       sudo vpskit --edge-upgrade && sudo vpskit --edge-audit"
 }
 
 # 子面板 [6]: 迁移与受控回滚（循环操作，高危操作需 YES / FORCE）
@@ -897,6 +925,7 @@ _edge_menu_lifecycle() {
                 fi
                 ;;
             5)
+                log_info "永久票据可在封禁管理菜单中逐个解封，或执行 vpskit --edge-unban IP。"
                 if prompt_confirm_yes "确认旧侧已接管并卸载 inet vpskit_edge 表"; then
                     _edge_run_ui --edge-rollback --finish && log_ok "受控回滚收尾完成，已安全卸载内核表。"
                 else
@@ -1084,7 +1113,7 @@ _edge_menu_bl() {
                     install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/ &&
                         install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/ &&
                         systemctl daemon-reload &&
-                        systemctl enable --now vpskit-blacklist-auto.timer &&
+                        _edge_enable_sync_timer vpskit-blacklist-auto.timer &&
                         log_ok "已开启每 10 分钟定时自动拉黑。"
                 fi
                 ;;
@@ -1103,7 +1132,7 @@ _edge_menu_shield() {
     local -a proxy_args=()
     while true; do
         ui_screen_header "VPSKit Shield 安全管控面板与急救箱" "双救援 HTTPS 网关、Unix Socket 控制台与 SSH 凭据恢复"
-        printf '%s\n' '  [1] 服务状态与审计' '  [2] SSH 双因素注册' '  [3] 启动服务' \
+        printf '%s\n' '  [1] 服务状态与审计' '  [2] SSH 凭据注册或沿用' '  [3] 启动服务' \
             '  [4] 停用服务' '  [5] SSH 凭据急救' '  [6] 回滚并移除服务' \
             '  [7] /srv 服务栈' '  [8] 安全合规体检' '  [9] 最近 50 条脱敏审计流水' \
             '  [p] 配置 NPMplus 双救援域名代理 (proxy-config)' '  [0] 返回上级'

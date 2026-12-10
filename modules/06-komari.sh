@@ -6,28 +6,51 @@
 #   - 主控端 Komari Server: https://github.com/komari-monitor/komari
 # ==============================================================================
 
-readonly KOMARI_ZIG_RAW_BASE="https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main"
-readonly KOMARI_ZIG_CDN_BASE="https://fastly.jsdelivr.net/gh/luodaoyi/komari-zig-agent@main"
-
-# 拉取远程脚本至本地临时文件（支持国内外自动回退加速）
+# 网络失败可换源，内容校验失败则立即停止。
 _fetch_komari_script() {
-    local script_name="$1"
-    local out_file="$2"
-
-    detect_network
-    local urls=("${KOMARI_ZIG_RAW_BASE}/${script_name}" "${KOMARI_ZIG_CDN_BASE}/${script_name}")
-    if [[ "${IS_CN_NET:-false}" == "true" ]]; then
-        urls=("${KOMARI_ZIG_CDN_BASE}/${script_name}" "${KOMARI_ZIG_RAW_BASE}/${script_name}")
+    local script_name="$1" out_file="$2" expected="" actual
+    local ref="${KOMARI_ZIG_INSTALL_REF:-}"
+    case "$script_name" in
+        install.sh) expected="${KOMARI_ZIG_INSTALL_SHA256:-}" ;;
+        replace.sh) expected="${KOMARI_ZIG_REPLACE_SHA256:-}" ;;
+    esac
+    if [[ ! "$ref" =~ ^[a-fA-F0-9]{40}$ || ! "$expected" =~ ^[a-fA-F0-9]{64}$ ]]; then
+        rm -f -- "$out_file"
+        log_err "请在 config/local.conf 或环境中配置完整 KOMARI_ZIG_INSTALL_REF 和对应脚本的 SHA-256。"
+        return 1
     fi
 
-    local u
-    for u in "${urls[@]}"; do
-        if curl -fsSL --connect-timeout 5 --retry 2 "$u" -o "$out_file" 2>/dev/null && [[ -s "$out_file" ]]; then
-            return 0
+    detect_network
+    local raw="https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/${ref}/${script_name}"
+    local cdn="https://fastly.jsdelivr.net/gh/luodaoyi/komari-zig-agent@${ref}/${script_name}"
+    local urls=("$raw" "$cdn")
+    [[ "${IS_CN_NET:-false}" != "true" ]] || urls=("$cdn" "$raw")
+
+    local url
+    for url in "${urls[@]}"; do
+        if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --retry 2 "$url" -o "$out_file"; then
+            if actual="$(sha256sum < "$out_file")" && [[ "${actual%% *}" == "${expected,,}" ]]; then
+                return 0
+            fi
+            rm -f -- "$out_file"
+            log_err "Komari ${script_name} SHA-256 校验失败，安装已中止。"
+            return 1
         fi
     done
+    rm -f -- "$out_file"
+    log_err "两个下载源均无法获取 Komari ${script_name}。"
     return 1
 }
+
+# 在独立临时文件中完成校验、执行与清理。
+_run_komari_script() (
+    local script_name="$1" installer
+    shift
+    installer="$(mktemp /tmp/komari-zig.XXXXXXXX.sh)" || return 1
+    trap 'rm -f -- "$installer"' EXIT
+    _fetch_komari_script "$script_name" "$installer" || return 1
+    sh "$installer" "$@"
+)
 
 # 安装或更新被控端 Komari Zig Agent
 komari_install_zig_agent() {
@@ -35,8 +58,8 @@ komari_install_zig_agent() {
     require_root
 
     if ! command -v curl >/dev/null 2>&1; then
-        apt_update_safe
-        apt_install_safe curl ca-certificates
+        apt_update_safe || return 1
+        apt_install_safe curl ca-certificates || return 1
     fi
 
     local endpoint="${CLI_KOMARI_ENDPOINT:-${KOMARI_ENDPOINT:-}}"
@@ -72,14 +95,6 @@ komari_install_zig_agent() {
         fi
     fi
 
-    local tmp_installer
-    tmp_installer="$(mktemp /tmp/komari-zig-install.XXXXXX.sh)"
-    log_info "正在拉取 Komari Zig Agent 官方安装脚本..."
-    if ! _fetch_komari_script "install.sh" "$tmp_installer"; then
-        rm -f "$tmp_installer"
-        die "无法下载 Komari Zig Agent 安装脚本，请检查服务器网络连通性。"
-    fi
-
     local install_args=(
         "--endpoint" "$endpoint"
         "--token" "$token"
@@ -88,9 +103,8 @@ komari_install_zig_agent() {
     [[ "$disable_auto_update" == "true" ]] && install_args+=("--disable-auto-update")
     [[ "$ignore_cert" == "true" ]] && install_args+=("--ignore-unsafe-cert")
 
-    log_info "正在执行安装并注册 komari-agent.service ..."
-    sh "$tmp_installer" "${install_args[@]}"
-    rm -f "$tmp_installer"
+    log_info "正在校验并执行固定版本的 Komari 安装脚本..."
+    _run_komari_script install.sh "${install_args[@]}" || return 1
 
     sleep 1
     if systemctl is-active --quiet komari-agent 2>/dev/null; then
@@ -110,15 +124,7 @@ komari_replace_go_with_zig() {
     log_step "平滑替换官方 Go 版 komari-agent 为 Zig 版"
     require_root
 
-    local tmp_replace
-    tmp_replace="$(mktemp /tmp/komari-zig-replace.XXXXXX.sh)"
-    if ! _fetch_komari_script "replace.sh" "$tmp_replace"; then
-        rm -f "$tmp_replace"
-        die "无法拉取 replace.sh 脚本，请检查网络连通性。"
-    fi
-
-    sh "$tmp_replace"
-    rm -f "$tmp_replace"
+    _run_komari_script replace.sh || return 1
     log_ok "已成功替换为 Komari Zig Agent！"
 }
 
@@ -203,7 +209,7 @@ run_module_komari_init() {
     # 若已通过命令行或配置文件提供了 Endpoint 与 Token，直接静默安装
     if [[ -n "${CLI_KOMARI_ENDPOINT:-${KOMARI_ENDPOINT:-}}" && -n "${CLI_KOMARI_TOKEN:-${KOMARI_TOKEN:-}}" ]]; then
         komari_install_zig_agent
-        return 0
+        return $?
     fi
 
     if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
@@ -225,7 +231,7 @@ run_module_komari() {
     # 若命令行直接带齐了参数，直接执行 Agent 安装无需进子菜单
     if [[ -n "${CLI_KOMARI_ENDPOINT:-}" && -n "${CLI_KOMARI_TOKEN:-}" ]]; then
         komari_install_zig_agent
-        return 0
+        return $?
     fi
 
     while true; do
@@ -240,7 +246,8 @@ run_module_komari() {
                 status_line="${C_RED}已停止 (komari-agent.service)${C_RESET}"
             fi
         fi
-        printf '  本机探针状态: %b\n\n' "$status_line"
+        printf '  本机探针状态: %b\n' "$status_line"
+        printf '  固定安装版本: %s\n\n' "${KOMARI_ZIG_INSTALL_REF:-未配置（见 config/defaults.conf）}"
         echo "  [1] 安装 / 更新 Zig 探针"
         echo "  [2] Go 探针平滑替换为 Zig"
         echo "  [3] 部署 Komari 主控面板"
@@ -252,8 +259,8 @@ run_module_komari() {
         local choice=""
         prompt_input "请选择操作" "0" choice
         case "$choice" in
-            1) komari_install_zig_agent ;;
-            2) komari_replace_go_with_zig ;;
+            1) komari_install_zig_agent || log_warn "探针安装未完成。" ;;
+            2) komari_replace_go_with_zig || log_warn "探针替换未完成。" ;;
             3) komari_deploy_server_docker ;;
             4)
                 systemctl status komari-agent --no-pager -l 2>/dev/null || log_warn "未检测到 komari-agent 服务。"

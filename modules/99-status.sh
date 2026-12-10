@@ -98,7 +98,10 @@ run_module_status() {
     printf '  %-18s : %s\n' "根分区磁盘占用" "$disk_info"
     printf '  %-18s : %s\n' "TCP 拥塞控制" "$bbr_status"
     echo "  --------------------------------------------------------------------"
-    printf '  %-18s : 端口=%b%s%b | 密码登录=%s | Root策略=%s\n' "SSH 安全策略" "$C_BOLD" "$CURRENT_SSH_PORT" "$C_RESET" "$ssh_pw_auth" "$ssh_root_login"
+    printf '  %-18s : 端口=%b%s%b | 密码登录=%s | Root策略=%s\n' "SSH 安全策略" "$C_BOLD" "${CURRENT_SSH_PORTS[*]:-$CURRENT_SSH_PORT}" "$C_RESET" "$ssh_pw_auth" "$ssh_root_login"
+    if declare -F _ssh_tx_pending >/dev/null && _ssh_tx_pending; then
+        printf '  %-18s : %s\n' "SSH 加固事务" "待确认或回滚"
+    fi
     _ssh_isolation_status
     printf '  %-18s : %b\n' "UFW 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
@@ -111,6 +114,20 @@ run_module_status() {
 # ==============================================================================
 # 深度安全与 /srv 架构合规审计 (vpskit --audit)
 # ==============================================================================
+_audit_docker_user() {
+    local family="$1" rules="$2" detail
+    if grep -q "VPSKIT UFW.*-DOCKER\|BEGIN UFW AND DOCKER" "$rules" 2>/dev/null; then
+        _audit_pass "IPv${family} Docker 防绕过配置标记已就位 ($rules)"
+    else
+        _audit_fail "缺失 IPv${family} Docker 防绕过规则 ($rules)"
+    fi
+    if detail="$(python3 "${VPSKIT_ROOT}/lib/docker_user_audit.py" "$family" 2>&1)"; then
+        _audit_pass "IPv${family} 运行态 FORWARD → DOCKER-USER 与网桥拦截已核验"
+    else
+        _audit_fail "IPv${family} 运行态 DOCKER-USER 核验失败：${detail}"
+    fi
+}
+
 run_module_security_audit() {
     require_root
     log_step "VPS 深度安全与 /srv 架构合规审计"
@@ -133,10 +150,14 @@ run_module_security_audit() {
         _audit_fail "SSH 密码登录未关闭 (当前=${ssh_pw})，存在暴力破解风险！"
     fi
 
-    if [[ "${CURRENT_SSH_PORT:-22}" != "22" ]]; then
-        _audit_pass "SSH 已迁移至高位随机端口 (${CURRENT_SSH_PORT}/tcp)"
+    if [[ " ${CURRENT_SSH_PORTS[*]:-${CURRENT_SSH_PORT:-22}} " != *" 22 "* ]]; then
+        _audit_pass "当前 SSH 端口为 ${CURRENT_SSH_PORTS[*]:-$CURRENT_SSH_PORT}/tcp"
     else
         _audit_warn "SSH 仍在使用默认 22 端口"
+    fi
+
+    if declare -F _ssh_tx_pending >/dev/null && _ssh_tx_pending; then
+        _audit_warn "SSH 加固事务待确认或回滚，可执行 vpskit --ssh-rollback。"
     fi
 
     _audit_ssh_isolation
@@ -144,19 +165,11 @@ run_module_security_audit() {
 
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
     local ufw_out=""
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw_out="$(ufw status 2>/dev/null || true)"
+    if command -v ufw >/dev/null && ufw_out="$(LC_ALL=C ufw status 2>/dev/null)" &&
+        grep -q '^Status: active$' <<< "$ufw_out"; then
         _audit_pass "UFW 防火墙处于激活状态"
-        if grep -q "VPSKIT UFW-DOCKER\|BEGIN UFW AND DOCKER" /etc/ufw/after.rules 2>/dev/null; then
-            _audit_pass "IPv4 Docker 防绕过规则 (after.rules DOCKER-USER) 已就位"
-        else
-            _audit_fail "缺失 IPv4 Docker 防绕过规则 (/etc/ufw/after.rules)"
-        fi
-        if grep -q "VPSKIT UFW6-DOCKER\|BEGIN UFW AND DOCKER" /etc/ufw/after6.rules 2>/dev/null; then
-            _audit_pass "IPv6 Docker 防绕过规则 (after6.rules DOCKER-USER) 已就位"
-        else
-            _audit_warn "尚未注入 IPv6 Docker 防绕过规则 (运行 sudo vpskit -m firewall 或 --init-srv 可自动补齐)"
-        fi
+        _audit_docker_user 4 /etc/ufw/after.rules
+        _audit_docker_user 6 /etc/ufw/after6.rules
     else
         _audit_fail "UFW 防火墙未启用！"
     fi
@@ -176,8 +189,7 @@ run_module_security_audit() {
 
     # 4. /srv 架构边界、后台管理口隐身与固定内网 IP 核查
     if [[ -f "/srv/ops/ports.env" ]]; then
-        # shellcheck disable=SC1091
-        source "/srv/ops/ports.env"
+        _srv_load_ports "/srv/ops/ports.env" || _audit_warn "无法安全读取 /srv 端口档案。"
 
         local leaked_admin=()
         local p
@@ -195,6 +207,14 @@ run_module_security_audit() {
 
         # 检查运行中核心容器的固定内网 IP 与 08-warp 公网零暴露
         if command -v docker >/dev/null 2>&1; then
+            local admin_bindings
+            if admin_bindings="$(python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" audit 2>&1)"; then
+                if [[ -n "$admin_bindings" ]]; then
+                    _audit_pass "$admin_bindings"
+                fi
+            else
+                _audit_fail "管理栈端口绑定核验失败：${admin_bindings}"
+            fi
             if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'warp'; then
                 local warp_ports
                 warp_ports="$(docker port warp 2>/dev/null || true)"
@@ -317,6 +337,9 @@ run_module_security_audit() {
     echo "  --------------------------------------------------------------------"
     printf '  审计汇总: %bPASS=%d%b | %bWARN=%d%b | %bFAIL=%d%b\n\n' \
         "$C_GREEN" "$pass_cnt" "$C_RESET" "$C_YELLOW" "$warn_cnt" "$C_RESET" "$C_RED" "$fail_cnt" "$C_RESET"
+    if (( fail_cnt > 0 )); then
+        return 1
+    fi
 }
 
 _audit_dns_hostname_warp() {
@@ -334,6 +357,17 @@ _audit_dns_hostname_warp() {
         _audit_pass "${hosts_file} 已映射本机短主机名 ${name}"
     else
         _audit_warn "${hosts_file} 缺少有效的本机短主机名映射（${name:-未知}）"
+    fi
+
+    local timer=vpskit-warp-restart.timer
+    local unit=/etc/systemd/system/vpskit-warp-restart
+    if [[ ${WARP_RESTART_CALENDAR+x} && -z "$WARP_RESTART_CALENDAR" ]]; then
+        if [[ -e "${unit}.timer" || -L "${unit}.timer" || -e "${unit}.service" || -L "${unit}.service" ]] ||
+            systemctl is-enabled --quiet "$timer" 2>/dev/null || systemctl is-active --quiet "$timer" 2>/dev/null; then
+            _audit_fail "WARP_RESTART_CALENDAR 为空，但 WARP 维护单元仍存在或正在运行，请重新应用 srv 配置"
+        else
+            _audit_pass "WARP 维护定时器已按配置停用"
+        fi
     fi
 
     local corp_dns running container resolv_path warp_running=false
@@ -379,8 +413,8 @@ _audit_dns_hostname_warp() {
     else
         _audit_warn "无法读取 warp 内存上限"
     fi
-    if systemctl show-environment >/dev/null 2>&1; then
-        if systemctl is-enabled --quiet vpskit-warp-restart.timer 2>/dev/null; then
+    if [[ -n "${WARP_RESTART_CALENDAR-default}" ]] && systemctl show-environment >/dev/null 2>&1; then
+        if systemctl is-enabled --quiet "$timer" 2>/dev/null; then
             _audit_pass "vpskit-warp-restart.timer 已启用"
         else
             _audit_warn "vpskit-warp-restart.timer 未启用"
@@ -432,6 +466,13 @@ _audit_ssh_isolation() {
     if [[ -n "$user" && "$allow" == "$expected" ]]; then
         rescue=true
         _audit_pass "AllowUsers 仅允许 ${user} 与 Tailscale/回环 root"
+        local rescue_keys=/root/.ssh/authorized_keys
+        if _ssh_root_rescue_path_safe "$rescue_keys" && [[ -s "$rescue_keys" ]] &&
+           _validate_pubkey_content "$(cat -- "$rescue_keys")"; then
+            _audit_pass "root 救援公钥文件权限与公钥格式有效"
+        else
+            _audit_fail "root 救援已启用，但 /root/.ssh/authorized_keys 缺失、权限不安全或无有效公钥"
+        fi
     elif [[ -n "$user" && "$allow" == "$user" ]]; then
         _audit_pass "AllowUsers 仅允许 ${user}，root 救援关闭"
     else

@@ -13,8 +13,7 @@ services:
       # 公网 HTTPS / HTTP3 (QUIC) 统一入口（采用 DNS API 签发泛域名证书，无需暴露 80 端口）
       - "443:443/tcp"
       - "443:443/udp"
-      # 管理后台端口：仅对 Tailscale 私网放行，公网静默丢弃
-      - "${NPM_ADMIN_PORT}:81/tcp"
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${NPM_ADMIN_PORT}:81/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
       - PUID=20010

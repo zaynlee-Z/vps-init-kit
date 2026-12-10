@@ -6,8 +6,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # 仅对 Tailscale 私网 (tailscale0) 放行，公网受 UFW DOCKER-USER 拦截
-      - "${DOCKGE_PORT}:5001/tcp"
+      - "${ADMIN_BIND_PREFIX:-127.0.0.1:}${DOCKGE_PORT}:5001/tcp"
     environment:
       - TZ=${TZ:-Etc/UTC}
       - DOCKGE_STACKS_DIR=/srv/stacks

@@ -9,7 +9,7 @@ passwd root  # root 密码必须可用；非交互模式遇到锁定/未设置�
 bash vpskit.sh -m security --ssh-user sshgate --pubkey-github YOUR_GITHUB_USER
 ```
 
-保留当前终端。按安全门禁提示，在另一个终端执行 `ssh -p 22222 sshgate@SERVER_IP`，在新会话里执行 `su -`，确认切换到 root 后再输入 `yes`。`--skip-ssh-confirm` 显式跳过这两项人工验证；不会跳过 root 密码和公钥检查。
+保留当前终端。在另一个终端按门禁提示测试 SSH 登录并执行 `su -`，成功取得 root 后在原终端输入 `YES`。门禁期间保留原监听端口。中断或超过 180 秒未确认时，工具会恢复原账号、PAM、SSH 监听与 UFW。可输入 `rollback`，或从另一个 root 会话运行 `vpskit --ssh-rollback` 立即恢复。`--skip-ssh-confirm` 仅适用于保留 SSH 监听端口的操作。
 
 配置可在 `config/local.conf` 中覆盖：
 
@@ -22,7 +22,7 @@ SSH_ALLOW_TAILSCALE_ROOT=true
 
 默认公网拒绝 root；`AllowUsers` 只允许专用 SSH 用户及来自 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`、`127.0.0.1`、`::1` 的 root。救援地址上的 root 只允许公钥认证。关闭 `SSH_ALLOW_TAILSCALE_ROOT` 后 `AllowUsers` 中也移除 root。`--permit-root` 覆盖全局认证策略，但不会扩展 `AllowUsers` 的地址范围。这里的 Tailscale 救援是基于来源地址的普通 OpenSSH 规则。
 
-专用账号的 home 为 `0700`，shell 默认 `umask 077`。禁用 SSH TCP/agent/X11 转发、隧道及 GatewayPorts；保留原有 SFTP/SCP 子系统。脚本检查每一条公钥；若新账号没有公钥，优先复用原受管 SSH 用户的公钥，其次使用 root 公钥（均逐行验证）。救援启用时也验证 root 的密钥。
+专用账号的 home 为 `0700`，shell 默认 `umask 077`。禁用 SSH TCP/agent/X11 转发、隧道及 GatewayPorts；保留原有 SFTP/SCP 子系统。脚本检查每一条公钥；若新账号没有公钥，优先复用原受管 SSH 用户的公钥，其次使用 root 公钥（均逐行验证）。救援启用需要有效的 `/root/.ssh/authorized_keys`。文件及其目录必须由 root 所有，禁止符号链接和组/其他用户写入。可用 `vpskit -m security --root-rescue-pubkey "$(cat ~/.ssh/vps-root-rescue.pub)"` 提供独立公钥，或在「SSH 密钥与端口安全加固」菜单中粘贴公钥并核对 SHA256 指纹。没有有效救援公钥时，工具会关闭 Tailscale 和回环来源的 root 登录并给出提示。
 
 `/root`、`/opt/vps-init-kit`、备份根目录、`/srv/ops` 为 `0700`，工具日志为 `0600`。`/srv`、`stacks`、`data` 为 `0750 root:root`，`logs` 为 `0750 root:adm`，不递归修改容器数据目录的 UID。非容器主机应用安全 sysctl；只有 `/proc` 重挂载测试成功后，才在 fstab 持久化 `hidepid=2`。
 
@@ -42,7 +42,7 @@ vpskit --passwd-ssh-user               # 默认读取受管 SSH 用户，选择�
 vpskit --passwd-ssh-user sshgate        # 显式指定非 root 账号
 vpskit --passwd-ssh-user sshgate --lock # 锁定本地密码，也可配合 -y 无人值守执行
 vpskit --rename-ssh-user ops           # 重命名或迁移至 ops，保留当前 SSH 端口
-vpskit --ssh-user-manage               # 用户、密码与日志子菜单；主菜单快捷键 u
+vpskit --ssh-user-manage               # 主菜单 [7] SSH 与账号，含加固、日志和回滚
 ```
 
 这些密码操作不改变 SSH 策略：公网 SSH 始终仅允许公钥认证。root 密码用于 `su -`；专用用户的本地密码可用于本地认证。设置密码需要交互终端，`--lock` 仅用于 `--passwd-ssh-user`。重新运行交互式 security 配置时，用户名默认采用当前受管用户；已有 root 密码也会询问是否修改，并可选设置专用用户的本地密码。

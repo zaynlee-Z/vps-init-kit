@@ -605,7 +605,8 @@ function overview(container) {
     desktopHealth.replaceChildren(badge(t(statusKey), tone, 'shield'));
     status.className = 'edge-health ' + tone;
     status.replaceChildren(div('health-icon', icon('shield')), div('', text('strong', t(statusKey)),
-      text('small', t(Object.keys(data.collector_errors || {}).length ? 'collectorWarning' : 'edge'))),
+      text('small', t(Object.keys(data.collector_gaps || {}).length || Object.keys(data.collector_errors || {}).length
+        ? 'collectorWarning' : 'edge'))),
     dot(tone));
   });
   [trendCell, mitigationCell, subnets].forEach(busy);
@@ -1101,10 +1102,16 @@ function audit(container) {
       }));
     });
     load(checks, () => request('compliance'), (data) => {
+      const gaps = Object.entries(data.collector_gaps || {});
+      const collection = data.collector_gaps && div('check-unit',
+        div('between', text('strong', t('logCoverage')),
+          badge(t(gaps.length ? 'warn' : 'pass'), gaps.length ? 'amber' : 'teal')),
+        gaps.map(([key, count]) => div('', text('small', t('collector.' + key, { count: number(count) })))));
       checks.replaceChildren(...data.items.map((item) => div('check-unit',
         div('between', div('inline', icon(item.state === 'pass' ? 'check' : 'info', item.state === 'pass' ? 'teal' : 'amber'),
           text('strong', t('check.' + item.id))), badge(t(item.state), item.state === 'pass' ? 'teal' : 'amber')),
         item.id === 'storage' && quotaBlock(item))));
+      if (collection) checks.append(collection);
     });
     load(entries, () => request('audit-log'), (data) => entries.replaceChildren(historyRows(data)));
     verify();

@@ -6,11 +6,15 @@ import datetime
 import gzip
 import io
 import json
+import os
 from pathlib import Path
+import py_compile
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -22,6 +26,8 @@ if not REPO.is_relative_to("/tmp"):
 sys.path.insert(0, str(REPO / "lib"))
 import edge_runtime as rt
 import edge_policy as p
+import edge_cli
+import srv_restore
 
 CFG = p.TPL / "edge.example.json"
 SNIPS = REPO / "templates/srv/nginx-snippets"
@@ -45,6 +51,205 @@ def ndjson(nets, **meta):
         )
         + "\n"
     ).encode()
+
+
+class BatchOneTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.live = self.root / "srv"
+        self.arc = self.root / "archive.tar.gz"
+        self.ports = "".join(f"{key}={32000 + index}\n" for index, key in
+                             enumerate(sorted(srv_restore.PORTS)))
+        self.ports += (
+            "SRV_DOMAIN=example.org\nSUI_ADMIN_USER=admin\nSUI_SUB_PATH=/sub/\n"
+            "N100_TS_IP=100.64.0.254\nNPM_NET_IP=172.22.0.10\nSUI_NET_IP=172.22.0.20\n"
+            "WARP_NET_IP=172.22.0.80\nPROM_SCRAPE_TOKEN=prom-fixture\nKEEPER_LOGIN_PASSWORD=keeper\n"
+            "SUBBOOST_DB_PASSWORD=fixture\nSUBBOOST_ENCRYPTION_KEY=fixture\nSUBBOOST_JWT_SECRET=fixture\n"
+            "SUBBOOST_CRON_SECRET=fixture\nSUBBOOST_SETUP_TOKEN=\n"
+        )
+
+    def archive(self, entries=(), *, ports=None):
+        with tarfile.open(self.arc, "w:gz") as archive:
+            if ports is not False:
+                entries = (("srv/ops/ports.env", tarfile.REGTYPE, "", 0o600,
+                            self.ports if ports is None else ports), *entries)
+            for name, kind, link, mode, content in entries:
+                item = tarfile.TarInfo(name)
+                item.type, item.linkname, item.mode = kind, link, mode
+                item.uid = os.geteuid()
+                item.gid = os.getegid()
+                data = content.encode()
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data) if item.isreg() else None)
+
+    def restore(self):
+        module = self.root / "srv-module.sh"
+        module.write_text(
+            (REPO / "modules/07-srv-stacks.sh").read_text()
+            .replace('readonly SRV_ROOT="/srv"', f"readonly SRV_ROOT={shlex.quote(str(self.live))}")
+            .replace('readonly SRV_PORTS_FILE="/srv/ops/ports.env"', 'readonly SRV_PORTS_FILE="$SRV_ROOT/ops/ports.env"')
+            .replace('/run/vpskit-srv-archive.lock', '"$SRV_ROOT.lock"')
+        )
+        code = r'''
+VPSKIT_ROOT="$1"
+source "$VPSKIT_ROOT/lib/common.sh"
+source "$2"
+NON_INTERACTIVE=true
+require_root() { :; }
+detect_os() { :; }
+detect_network() { PUBLIC_IPV4=192.0.2.48; }
+edge_managed() { return 1; }
+nft() { return 1; }
+_ensure_service_uid() { :; }
+chown() { :; }
+_srv_stop_running_containers() { touch "$SRV_ROOT.stop-called"; }
+docker() {
+    [[ "$1 $2" == "network inspect" ]] || return 1
+    echo '[{"Subnet":"172.22.0.0/24","Gateway":"172.22.0.1"}]'
+}
+_setup_tailscale_ufw_and_fail2ban() { [[ "$SRV_DOMAIN" == example.org ]]; }
+_setup_warp_maintenance_timer() { :; }
+_generate_srv_runbook() { :; }
+edge_cli() { [[ "$*" == "--edge-render --domain example.org" ]]; }
+srv_restore_archive "$3"
+'''
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", code, "restore", str(REPO),
+                               str(module), str(self.arc)], cwd=REPO, text=True,
+                              env={**os.environ, "VPSKIT_LOG_FILE": str(self.root / "restore.log")},
+                              capture_output=True, timeout=20)
+
+    def test_restore_rejects_unsafe_members_and_bad_ports_before_live_changes(self):
+        marker = self.root / "outside"
+        marker.write_text("unchanged")
+        archive_entries = (
+            (str(marker), tarfile.REGTYPE, "", 0o600, "invalid"),
+            ("srv/data/../outside", tarfile.REGTYPE, "", 0o600, "invalid"),
+            ("srv/data/cpa/fifo", tarfile.FIFOTYPE, "", 0o600, ""),
+            ("srv/data/cpa/character", tarfile.CHRTYPE, "", 0o600, ""),
+            ("srv/data/cpa/block", tarfile.BLKTYPE, "", 0o600, ""),
+            ("srv/data/cpa/setuid", tarfile.REGTYPE, "", 0o4755, "invalid"),
+            ("srv/data/cpa/setgid", tarfile.REGTYPE, "", 0o2755, "invalid"),
+            ("srv/data/cpa/link", tarfile.SYMTYPE, str(marker), 0o777, ""),
+            ("srv/data/cpa/link", tarfile.SYMTYPE, "../../../outside", 0o777, ""),
+            ("srv/data/cpa/link", tarfile.LNKTYPE, "srv/../outside", 0o600, ""),
+            ("srv/data/cpa/link", tarfile.LNKTYPE, str(marker), 0o600, ""),
+        )
+        for entry in archive_entries:
+            with self.subTest(entry=entry[0]):
+                self.archive((entry,))
+                result = self.restore()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(self.live.exists())
+                self.assertFalse(self.live.with_suffix(".stop-called").exists())
+                self.assertEqual(marker.read_text(), "unchanged")
+        for ports in (False, "SRV_DOMAIN=example.org\n",
+                      self.ports + f'SRV_DOMAIN="$(touch {self.root / "executed"})"\n'):
+            with self.subTest(ports=ports):
+                self.archive(ports=ports)
+                self.assertNotEqual(self.restore().returncode, 0)
+                self.assertFalse((self.root / "executed").exists())
+                self.assertFalse(self.live.exists())
+
+    def test_restore_merges_valid_archive_and_never_sources_ports_env(self):
+        marker = self.root / "executed"
+        self.live.mkdir()
+        outside = self.root / "keep"
+        outside.write_text("unrelated data")
+        outside.chmod(0o640)
+        (self.live / "data").mkdir()
+        (self.live / "data/existing").write_text("preserved")
+        hmac = self.live / "data/cpa/plugin-data/reductant/hmac.key"
+        hmac.parent.mkdir(parents=True)
+        hmac.symlink_to(outside)
+        (self.live / "logs/npmplus").mkdir(parents=True)
+        (self.live / "logs/npmplus/access.log").symlink_to(outside)
+        extra = f'BASH_ENV="$(touch {marker})"\n$(touch {marker})\n'
+        self.archive((
+            ("srv/data/cpa/config.yaml", tarfile.REGTYPE, "", 0o644, "port: 8317\n"),
+            ("srv/data/npmplus/tls/cert", tarfile.REGTYPE, "", 0o600, "fixture"),
+            ("srv/data/npmplus/tls/live-cert", tarfile.SYMTYPE, "cert", 0o777, ""),
+            ("srv/data/npmplus/tls/copied-cert", tarfile.LNKTYPE, "srv/data/npmplus/tls/cert", 0o600, ""),
+            ("srv/stacks/07-derper/.env", tarfile.REGTYPE, "", 0o640, "DERP_HOST=old.example.org\n"),
+        ), ports=self.ports + extra)
+        outcome = self.restore()
+        self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+        self.assertFalse(marker.exists())
+        self.assertNotIn("BASH_ENV", (self.live / "ops/ports.env").read_text())
+        self.assertEqual((self.live / "ops/ports.env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.live / "data/existing").read_text(), "preserved")
+        self.assertEqual((self.live / "data/cpa/config.yaml").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.live / "stacks/07-derper/.env").read_text(), "DERP_HOST=192.0.2.48\n")
+        self.assertEqual((self.live / "data/npmplus/tls/live-cert").read_text(), "fixture")
+        cert = self.live / "data/npmplus/tls/copied-cert"
+        self.assertEqual(cert.read_text(), "fixture")
+        self.assertEqual(cert.stat().st_nlink, 1)
+        self.assertTrue((self.live / "logs/npmplus/access.log").is_symlink())
+        self.assertTrue(hmac.is_symlink())
+        self.assertEqual(outside.read_text(), "unrelated data")
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o640)
+
+    def test_restore_preflight_refuses_existing_symlink_directory(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.live / "data").mkdir(parents=True)
+        (self.live / "data/cpa").symlink_to(outside, target_is_directory=True)
+        self.archive((("srv/data/cpa/config.yaml", tarfile.REGTYPE, "", 0o600, "fixture"),))
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.live.with_suffix(".stop-called").exists())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.live / "ops/ports.env").exists())
+
+    def test_edge_wizard_compiles_preview_and_propagates_discovery_errors(self):
+        module = REPO / "modules/08-edge.sh"
+        source = module.read_text()
+        preview = source.split("python3 - <<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+        snippet = self.root / "preview.py"
+        snippet.write_text(preview + "\n")
+        py_compile.compile(str(snippet), doraise=True)
+        (self.root / "lib").mkdir()
+        fixture = self.root / "lib/edge_runtime.py"
+        fixture.write_text("""
+class Edge:
+    def __init__(self, root):
+        pass
+    def discover_srv_defaults(self):
+        return dict(domain='example.org', wan=['ens7', 'ens8'],
+                    web=[{'wan': 'ens7', 'address': '192.0.2.10'},
+                         {'wan': 'ens8', 'address': '2001:db8::8'}],
+                    ssh_tcp=[22222], admin_tcp=[], bridge_gateway='172.22.0.1')
+""")
+        code = r'''
+VPSKIT_ROOT="$1"
+source "$2"
+NON_INTERACTIVE=true
+require_root() { :; }
+log_step() { :; }
+log_ok() { :; }
+log_info() { :; }
+log_warn() { echo "$*" >&2; }
+edge_managed() { return 1; }
+nft() { return 1; }
+edge_cli() { printf '%s\n' "$*" >> "$VPSKIT_ROOT/edge-called"; }
+edge_init_from_srv_wizard
+'''
+        def wizard():
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", code, "wizard", str(self.root), str(module)],
+                                  cwd=REPO, text=True, capture_output=True, timeout=15)
+
+        result = wizard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ens7=192.0.2.10 | ens8=2001:db8::8", result.stdout)
+        calls = self.root / "edge-called"
+        self.assertIn("--edge-init-from-srv", calls.read_text())
+        calls.unlink()
+        fixture.write_text(fixture.read_text().replace("ssh_tcp=[22222]", "ssh_tcp=[]"))
+        result = wizard()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("无法生成边缘拓扑预览", result.stderr)
+        self.assertFalse(calls.exists())
 
 
 class PolicyTests(unittest.TestCase):
@@ -761,6 +966,104 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(grace.exists())
             self.assertEqual(p.read_json(e.state / "last-rollback.json")["bans"], rows)
 
+    def test_jail_claims_preserve_shared_kind_deadlines_and_legacy_calls(self):
+        edge = self.edge
+        addr = "192.0.2.7"
+        key = f"guard/{addr}"
+        store = edge.state / "tickets.json"
+        action = (rt.FB / "action-vpskit-edge.conf").read_text()
+        self.assertEqual(action.count("--jail <name>"), 2)
+        jails = configparser.RawConfigParser()
+        jails.read(rt.FB / "jail-vpskit-edge.local")
+        for name, kind in rt.JAILS.items():
+            self.assertEqual(jails[name]["action"], f"vpskit-edge[kind={kind}, name={name}]")
+        with (patch.object(edge_cli, "Edge", return_value=edge), patch.object(edge_cli.os, "geteuid", return_value=0),
+              patch.object(rt.time, "time", return_value=100),
+              patch.object(rt, "nft") as nft):
+            edge_cli.main(["--edge-ticket", "ban", "guard", addr, "50", "100"])
+            edge_cli.main(["--edge-ticket", "ban", "guard", addr, "150", "100", "--jail", "npmplus-guard"])
+            edge_cli.main(["--edge-ticket", "ban", "guard", addr, "20", "100", "--claim", "npmplus-tls-scan"])
+            self.assertEqual(p.read_json(store)[key],
+                             {"fail2ban": 150, "f2b:npmplus-guard": 250, "f2b:npmplus-tls-scan": 120})
+            self.assertIn("timeout 150s", nft.call_args.args[0])
+            edge_cli.main(["--edge-ticket", "unban", "guard", addr, "--jail", "npmplus-tls-scan"])
+            self.assertIn("timeout 150s", nft.call_args.args[0])
+            edge_cli.main(["--edge-ticket", "unban", "guard", addr])
+            self.assertEqual(p.read_json(store)[key], {"f2b:npmplus-guard": 250})
+
+            edge.ticket("ban", "recidive", addr, -1, jail="vpskit-recidive")
+            edge.ticket("ban", "recidive", addr, 13, jail="ufw-trap-scan")
+            self.assertIn("add element", nft.call_args.args[0])
+            self.assertNotIn("timeout", nft.call_args.args[0])
+            edge.ticket("ban", "recidive", addr, 30, source="shield")
+            edge.ticket("unban", "recidive", addr, jail="vpskit-recidive")
+            self.assertIn("timeout 30s", nft.call_args.args[0])
+            edge.ticket("unban", "recidive", addr, source="shield")
+            self.assertIn("timeout 13s", nft.call_args.args[0])
+
+    def test_rollback_unban_clears_inventory_and_readbacks_under_publish_lock(self):
+        edge = self.edge
+        transfer = edge.state / "rollback.json"
+        permanent = dict(kind="recidive", ip="45.141.233.7", expiry=-1)
+        finite = dict(kind="guard", ip="2606:4700:45::7", expiry=time.time() + 300)
+        live = [permanent, finite]
+        p.atomic(transfer, {"bans": live, "inventory_ok": True})
+        p.atomic(edge.state / "handoff.json", live)
+        p.atomic(edge.state / "tickets.json", {f"recidive/{permanent['ip']}": {"f2b:vpskit-recidive": -1}})
+
+        def nft(batch):
+            with (edge.state / "publish.lock").open("a") as held:
+                with self.assertRaises(BlockingIOError):
+                    rt.fcntl.flock(held, rt.fcntl.LOCK_EX | rt.fcntl.LOCK_NB)
+            for row in live[:]:
+                if f"{{ {row['ip']} }}" in batch:
+                    self.assertNotIn(row, p.read_json(transfer)["bans"])
+                    live.remove(row)
+
+        with (patch.object(rt, "run"), patch.object(edge, "bans", side_effect=lambda: live[:]) as bans,
+              patch.object(rt, "nft", side_effect=nft), contextlib.redirect_stdout(io.StringIO())):
+            edge.unban(permanent["ip"])
+            self.assertEqual(bans.call_count, 2)
+            self.assertEqual(p.read_json(transfer)["bans"], [finite])
+            self.assertEqual(p.read_json(edge.state / "handoff.json"), [finite])
+            self.assertEqual(p.read_json(edge.state / "tickets.json"), {})
+            edge.ticket("ban", "recidive", permanent["ip"], -1, jail="vpskit-recidive")
+            self.assertEqual(live, [finite])
+            edge.unban("all")
+            self.assertEqual(bans.call_count, 4)
+            self.assertEqual(p.read_json(transfer)["released"], [permanent, finite])
+            self.assertFalse(p.read_json(transfer)["bans"])
+            self.assertFalse(live)
+
+        with (patch.object(rt, "run"), patch.object(rt, "table_exists", return_value=True),
+              patch.object(rt, "nft") as nft, patch.object(edge, "legacy") as legacy,
+              contextlib.redirect_stdout(io.StringIO())):
+            edge.rollback(finish=True, force=False)
+            legacy.assert_not_called()
+            nft.assert_called_once_with("delete table " + rt.TABLE)
+        self.assertFalse(transfer.exists())
+        self.assertEqual(p.read_json(edge.state / "last-rollback.json")["released"], [permanent, finite])
+
+    def test_rollback_permanent_ticket_instructions_and_force_audit(self):
+        edge = self.edge
+        addr = "45.141.233.7"
+        rows = [{"kind": "recidive", "ip": addr, "expiry": -1}]
+        p.atomic(edge.state / "rollback.json", {"bans": rows, "inventory_ok": True})
+        with (patch.object(rt, "run") as run, patch.object(rt, "nft") as nft,
+              patch.object(edge, "bans", return_value=rows), contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(ValueError, f"--edge-unban {addr}"):
+                edge.rollback(finish=True, force=False)
+            with self.assertRaisesRegex(ValueError, "kernel readback"):
+                edge.unban(addr)
+            self.assertNotIn("add element", nft.call_args.args[0])
+            p.atomic(edge.state / "rollback.json", {"bans": rows, "inventory_ok": True})
+            edge.rollback(finish=True, force=True)
+        nft.assert_called_once()
+        run.assert_any_call("nft", "destroy", "table", "inet", "vpskit_edge")
+        audit = p.read_json(edge.state / "last-rollback.json")
+        self.assertEqual(audit["bans"], rows)
+        self.assertIn(addr, " ".join(audit["warnings"]))
+
     def test_rollback_with_npmplus_stopped_restores_fail2ban_and_finishes_handoff(self):
         edge = self.edge
         (edge.state / "legacy-overlay").mkdir()
@@ -1277,7 +1580,7 @@ main "$@"
         self.assertEqual(sec["enabled"], "true")
         self.assertEqual(sec["backend"], "systemd")
         self.assertEqual(filt["Definition"]["journalmatch"], "CONTAINER_NAME=s-ui")
-        self.assertEqual(sec["action"], "vpskit-edge[kind=proxy]")
+        self.assertEqual(sec["action"], "vpskit-edge[kind=proxy, name=sui-reality-scan]")
         self.assertEqual(sec["bantime"], "-1")
         self.assertEqual(sec["maxretry"], "15")
         self.assertEqual(sec["findtime"], "20s")
@@ -1378,6 +1681,144 @@ main "$@"
                     with self.assertRaises(ValueError):
                         e.check_ports()
 
+    def test_upgrade_preflight_rejects_each_component_before_publication(self):
+        e = self.edge
+        (e.state / "enabled").touch()
+        p.atomic(e.state / "migration.json", {"phase": "active"})
+        watch = [e.ops / "edge.json", e.nftdir / "edge.nft", e.ng / "http-base.conf",
+                 e.state / "migration.json", e.state / "ddns.json", e.state / "upgrade.json"]
+        baseline = [path.read_bytes() if path.is_file() else None for path in watch]
+        real = rt.run
+
+        for failure in ("shield", "nft", "fail2ban", "nginx"):
+            with self.subTest(failure=failure):
+                def run(*args, **kwargs):
+                    if args[:2] == ("nft", "-j"):
+                        return '{"nftables":[]}'
+                    if args[:2] == ("fail2ban-client", "-c"):
+                        staged_jail = Path(args[2]) / "jail.d/99-vpskit-edge.local"
+                        self.assertIn("[npmplus-guard]", staged_jail.read_text())
+                        self.assertFalse((e.etc / "fail2ban/jail.d/99-vpskit-edge.local").exists())
+                        if failure == "fail2ban":
+                            raise RuntimeError("invalid staged Fail2ban")
+                        return ""
+                    if args[-2:] == ("cat", rt.NPM_MAIN_CONF):
+                        return f"events {{}}\nhttp {{\n  include {rt.MOUNT}/http-base.conf;\n}}\n"
+                    if "mktemp" in args:
+                        return rt.NPM_MAIN_CONF + ".vpskit-upgrade.12345678"
+                    if args[:2] == ("sh", "-n"):
+                        return real(*args, **kwargs)
+                    return ""
+
+                def nft(batch, *, check=False):
+                    self.assertTrue(check, "preflight attempted a live nft write")
+                    if failure == "nft":
+                        raise RuntimeError("invalid staged nft")
+
+                def nginx(*args):
+                    self.assertEqual(args[0], "-t")
+                    staged, = e.ng.glob(".upgrade-*/http-base.conf")
+                    self.assertIn('"ops-kit.example.com" admin;', staged.read_text())
+                    if failure == "nginx":
+                        raise RuntimeError("invalid staged Nginx")
+
+                def shield(cfg):
+                    if failure == "shield":
+                        with patch.object(edge_cli.shield_lifecycle, "WEB_ROOT", Path("missing-web")):
+                            return edge_cli.shield_lifecycle.preflight_release(self.root, cfg["domain"], run)
+
+                with (patch.object(e, "root", Path("/")),
+                      patch.object(e, "_fail2ban_whitelist_content", return_value=b"[DEFAULT]\nvpskit_whitelist_ips =\n"),
+                      patch.object(rt, "run", side_effect=run), patch.object(rt, "nft", side_effect=nft),
+                      patch.object(rt, "npm_nginx", side_effect=nginx),
+                      patch.object(e, "publish_sites") as sites):
+                    with self.assertRaisesRegex(RuntimeError, "本次尚未发布"):
+                        e.upgrade_runtime(preflight=shield)
+                    sites.assert_not_called()
+                self.assertEqual([path.read_bytes() if path.is_file() else None for path in watch], baseline)
+                self.assertFalse(list(e.ng.glob(".upgrade-*")))
+
+        (e.ops / "edge.json").write_text('{"domain": "invalid path"}')
+        with patch.object(rt, "run") as run, self.assertRaisesRegex(RuntimeError, "本次尚未发布"):
+            e.upgrade_runtime()
+        run.assert_not_called()
+
+    def test_upgrade_failure_journal_is_actionable_and_resume_keeps_original_generation(self):
+        e = self.edge
+        (e.state / "enabled").touch()
+        p.atomic(e.state / "migration.json", {"phase": "active"})
+        before = p.sha((e.nftdir / "edge.nft").read_bytes())
+        with (patch.object(rt, "run", return_value='{"nftables":[]}'),
+              patch.object(rt, "nft"), patch.object(e, "_sync_fail2ban_overlay") as fail2ban):
+            fail2ban.side_effect = RuntimeError("jail switch failed")
+            with self.assertRaisesRegex(RuntimeError, "切换 Fail2ban.*--edge-upgrade.*--edge-rollback"):
+                e.upgrade_runtime(shield_generation="old-shield")
+            journal = p.read_json(e.state / "upgrade.json")
+            self.assertEqual(journal["status"], "failed")
+            self.assertEqual(journal["before"]["firewall"], before)
+            self.assertEqual(journal["before"]["shield"], "old-shield")
+            fail2ban.side_effect = None
+            def fail_shield(_):
+                raise RuntimeError("offline Shield install failure")
+
+            with self.assertRaisesRegex(RuntimeError, "Shield.*--edge-rollback"):
+                e.upgrade_runtime(finish=fail_shield)
+            self.assertEqual(p.read_json(e.state / "upgrade.json")["before"], journal["before"])
+            e.upgrade_runtime(shield_generation="later-shield")
+            result = p.read_json(e.state / "upgrade.json")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["before"], journal["before"])
+
+    def test_cli_timer_enable_and_active_failures_propagate_for_every_unit(self):
+        e = self.edge
+        (e.state / "enabled").touch()
+        for timer in rt.SYNC_TIMERS:
+            for command in ("enable", "is-active"):
+                with self.subTest(timer=timer, command=command):
+                    def run(*args, **kwargs):
+                        if args[:2] == ("nft", "-j"):
+                            return '{"nftables":[]}'
+                        if args[:2] == ("systemctl", command) and args[-1] == timer:
+                            raise RuntimeError(f"systemctl {command} failed (1)")
+                        return ""
+
+                    lifecycle = edge_cli.shield_lifecycle
+                    with (patch.object(e, "root", Path("/")), patch.object(edge_cli, "Edge", return_value=e),
+                          patch.object(edge_cli.os, "geteuid", return_value=0),
+                          patch.object(edge_cli, "stage_admin_bindings"),
+                          patch.object(lifecycle, "preflight_release", return_value=(None, {})),
+                          patch.object(lifecycle, "render_gateway"), patch.object(lifecycle, "stage_npmplus_mount"),
+                          patch.object(lifecycle, "install"), patch.object(lifecycle, "refresh"),
+                          patch.object(e, "_preflight_nginx_upgrade"),
+                          patch.object(e, "_fail2ban_whitelist_content", return_value=b"[DEFAULT]\nvpskit_whitelist_ips =\n"),
+                          patch.object(rt, "run", side_effect=run) as calls, patch.object(rt, "nft")):
+                        with self.assertRaisesRegex(RuntimeError, f"{timer}.*systemctl {command} failed"):
+                            edge_cli.main(["--edge-upgrade"])
+                        calls.assert_any_call("systemctl", "enable", "--now", timer)
+                        if command == "is-active":
+                            calls.assert_any_call("systemctl", "is-active", "--quiet", timer)
+                    journal = p.read_json(e.state / "upgrade.json")
+                    self.assertEqual(journal["status"], "failed")
+                    self.assertIn(timer, journal["step"])
+
+    def test_sync_timer_menu_reports_inactive_timer(self):
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", r"""
+source "$1"
+systemctl() {
+    echo "$*"
+    [[ "$1" != is-active ]]
+}
+log_err() { printf '%s\n' "$*" >&2; }
+_edge_enable_sync_timer vpskit-drop-sync.timer
+""", "edge-menu-timer", str(REPO / "modules/08-edge.sh")],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enable --now vpskit-drop-sync.timer", result.stdout)
+        self.assertIn("is-active --quiet vpskit-drop-sync.timer", result.stdout)
+        self.assertIn("vpskit-drop-sync.timer", result.stderr)
+
     def test_sui_upgrade_from_active_pre_proxy_snapshot(self):
         e = self.edge
         snapshot = e.nftdir / "edge.nft"
@@ -1428,8 +1869,12 @@ main "$@"
             self.assertIn('"ops-kit.example.com" admin;', (e.ng / "http-base.conf").read_text())
             self.assertEqual((e.etc / rt.WHITELIST_DEFAULTS).read_text(),
                              "[DEFAULT]\nvpskit_whitelist_ips = 198.51.100.42/32\n")
-            nft.assert_called_once()
-            commands = nft.call_args.args[0].splitlines()
+            checks = [call for call in nft.call_args_list if call.kwargs.get("check")]
+            writes = [call for call in nft.call_args_list if not call.kwargs.get("check")]
+            self.assertEqual(len(checks), 2)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(checks[-1].args, writes[0].args)
+            commands = writes[0].args[0].splitlines()
             self.assertEqual(len(commands), 20)
             for v in (4, 6):
                 for name, flags, rules_fn in (
@@ -1450,12 +1895,16 @@ main "$@"
                 (e.base / "npmplus-build/patch-logging.sh").read_text(),
             )
             (e.etc / "systemd/system").mkdir(parents=True, exist_ok=True)
-            with patch.object(e, "root", Path("/")), patch.object(e, "protected", return_value=[]):
+            with (patch.object(e, "root", Path("/")), patch.object(e, "protected", return_value=[]),
+                  patch.object(e, "_preflight_nginx_upgrade")):
                 e.upgrade_runtime()
             commands = [call.args for call in calls.call_args_list]
             enable = ("systemctl", "enable", "--now", "vpskit-blacklist-auto.timer")
             restart = ("systemctl", "restart", "vpskit-blacklist-auto.timer")
             self.assertLess(commands.index(enable), commands.index(restart))
+            for timer in rt.SYNC_TIMERS:
+                calls.assert_any_call("systemctl", "enable", "--now", timer)
+                calls.assert_any_call("systemctl", "is-active", "--quiet", timer)
             calls.assert_any_call("fail2ban-client", "reload")
             self.assertTrue((e.etc / "fail2ban/filter.d/sui-reality-scan.conf").is_file())
             for rel_dst, _, _ in rt.EXTRA_FILTERS:
@@ -1573,7 +2022,7 @@ main "$@"
         rec_flt = (fb / "filter-vpskit-recidive.conf").read_text()
         rec_re = re.compile(re.search(r"^failregex\s*=\s*(.+)$", rec_flt, re.M).group(1).replace("<ADDR>", r"(?P<addr>[0-9a-fA-F:.]+)"))
         self.assertEqual(rec_re.search(" fail2ban.actions        [456]: NOTICE  [sshd] Ban 85.217.149.65").group("addr"), "85.217.149.65")
-        self.assertEqual(rec_re.search(" fail2ban.actions [456]: NOTICE [ufw-port-scan] Restore Ban 45.141.233.18").group("addr"), "45.141.233.18")
+        self.assertIsNone(rec_re.search(" fail2ban.actions [456]: NOTICE [ufw-port-scan] Restore Ban 45.141.233.18"))
         for non_hit in (
             " fail2ban.actions [456]: NOTICE [vpskit-recidive] Ban 85.217.149.65",
             " fail2ban.actions [456]: NOTICE [sshd] Unban 85.217.149.65",
@@ -1837,11 +2286,11 @@ main "$@"
             self.assertEqual([r["cidr"] for r in subnets], ["2606:4700:33::/64"])
             self.assertEqual(subnets[0]["sources"], {"fw": 4})
             candidates = {r["ip"]: r["reason"] for r in e.bl_suggest_ips()}
-            for addr, reason in (("45.141.233.1", "fw_trap"), ("45.141.233.2", "fw_trap"),
-                                 ("45.141.233.7", "npm400"), ("45.141.233.11", "ssh_intrusion"),
+            for addr, reason in (("45.141.233.1", "fw_trap"), ("45.141.233.7", "npm400"),
                                  ("2606:4700:44::1", "f2b")):
                 self.assertEqual(candidates[addr], reason)
-            for addr in ("45.141.233.3", "45.141.233.4", "45.141.233.5", "45.141.233.8", "45.141.233.9", "100.64.0.7"):
+            for addr in ("45.141.233.2", "45.141.233.3", "45.141.233.4", "45.141.233.5",
+                         "45.141.233.8", "45.141.233.9", "45.141.233.11", "100.64.0.7"):
                 self.assertNotIn(addr, candidates)
             subnets_only = e.bl_auto(dry_run=True, include_ips=False)
             self.assertEqual(len(subnets_only), 1)
@@ -1908,6 +2357,7 @@ main "$@"
         scans = "\n".join(f"[UFW BLOCK] IN=eth0 OUT= SRC=45.141.233.{host} DST=8.8.8.8 PROTO=TCP DPT=30585"
                           for host in range(1, 5))
         with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else ""),
+              patch.object(edge, "protected", return_value=[]),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(ValueError, "cannot verify access logs"):
                 edge.bl_auto(dry_run=True)
@@ -1916,6 +2366,77 @@ main "$@"
             fallback.mkdir()
             with self.assertRaisesRegex(ValueError, "cannot verify access logs"):
                 edge.bl_auto(dry_run=True)
+
+    def test_per_host_npm_logs_share_redacted_parser_for_audit_and_intel(self):
+        edge = self.edge
+        logs = edge.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        (logs / "access.log").touch()
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        date = now.strftime("%d/%b/%Y:%H:%M:%S %z")
+        peer = "45.141.234.42"
+        token = "path-only-private-token"
+        proxy_log = logs / "proxy-host-1_access.log"
+        proxy_log.write_text(f'[{date}] - 200 302 - GET https sub.example "/sub/{token}" [Client {peer}]\n'
+                             f'[{date}] sub.example 45.141.235.42 0.001 "GET /sub/{token} HTTP/2.0" 444 0\n'
+                             f"[{now.isoformat()}] peer={peer} site=sub svc=s-ui-sub method=GET reason=none status=403\n")
+        with (patch.object(rt, "run", side_effect=lambda *args: Path(args[-1]).read_text() if args[0] == "tail" else ""),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            intel = edge._collect_security_intel()
+            self.assertIn(p.ip.ip_address(peer), intel["active_safe_ips"])
+            self.assertNotIn(p.ip.ip_address("45.141.235.42"), intel["events"])
+            self.assertTrue(intel["access_window_complete"])
+            edge.diagnose()
+            self.assertIn("45.141.235.42", out.getvalue())
+            self.assertNotIn(token, out.getvalue())
+            (logs / "proxy-host-2_access.log.2026-12-08").touch()
+            self.assertFalse(edge._collect_security_intel()["access_window_complete"])
+
+        proxy_log.write_text(f"[{now.isoformat()}] peer=172.22.0.1 site=sub svc=s-ui-sub method=GET reason=none status=200\n")
+        nginx = ("log_format alog '[$time_iso8601] peer=$vpskit_peer site=$vpskit_site "
+                 "method=$vpskit_method reason=$vpskit_reason status=$status';\n"
+                 "access_log /data/nginx/logs/access.log alog;")
+        def run(*args):
+            return nginx if args[0] == "docker" else Path(args[-1]).read_text()
+        with patch.object(rt, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "桥网关"):
+                edge.check_logs(full_coverage=False)
+
+    def test_auto_blacklist_fails_closed_and_protects_long_lived_ssh(self):
+        edge = self.edge
+        logs = edge.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        when = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        web, ssh, utmp, allowed, other = [f"45.141.233.{n}" for n in range(1, 6)]
+        (logs / "access.log").write_text(f"[{when}] peer={web} site=api method=GET reason=none status=302\n")
+        path = edge.ops / "source-whitelist.conf"
+        path.write_text(allowed + "\n")
+        scans = "\n".join(f"[UFW BLOCK] IN=eth0 OUT= SRC={addr} DST=8.8.8.8 PROTO=TCP DPT=3389"
+                          for addr in [web, ssh, utmp, allowed, other] for _ in range(15))
+        command_output = {
+            ("ss", "-Htnp", "state", "established"): f'0 0 192.0.2.1:39000 [::ffff:{ssh}]:56000 users:(("sshd-session",pid=8,fd=3))\n',
+            ("who",): f"fixture pts/0 2026-12-08 09:32 ({utmp})\n",
+        }
+
+        def run(*args):
+            return scans if "-k" in args else command_output.get(args, "")
+
+        with (patch.object(rt, "run", side_effect=run), patch.dict(os.environ, {}, clear=True),
+              patch.object(edge, "protected", return_value=[]), contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual([row.split()[0] for row in edge.bl_auto(dry_run=True)], [other])
+            for invalid in (None, "this is invalid", "offline.example.net"):
+                with self.subTest(invalid=invalid), patch.object(rt, "resolve", return_value=("temporary", [])):
+                    if invalid is None:
+                        path.unlink()
+                    else:
+                        path.write_text(invalid + "\n")
+                    with self.assertRaisesRegex(ValueError, "cannot verify source whitelist"):
+                        edge.bl_auto()
+            self.assertNotIn(other, (edge.ops / "source-blacklist.conf").read_text())
+            path.write_text(allowed + "\n")
+            with patch.object(edge, "protected", side_effect=RuntimeError("ip query failed")):
+                with self.assertRaisesRegex(ValueError, "cannot verify protected networks"):
+                    edge.bl_auto()
 
     def test_unban_removes_automatic_parents_and_preserves_manual_ranges(self):
         e = self.edge
