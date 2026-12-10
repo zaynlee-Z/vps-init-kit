@@ -9,9 +9,12 @@ Docker services, with secret redaction and clean Ctrl+C teardown.
 from __future__ import annotations
 
 import argparse
+import asyncio
 from collections import Counter
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, replace
 from datetime import datetime
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import queue
@@ -27,17 +30,23 @@ from edge_access_log import NPM_LOG_DIR, discover_npm_logs, parse_access_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 REDACT_PATTERNS = (
-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\b(Basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"""(?i)\b((?:Bearer|Basic)(?:\s+|%20|\\t|\\u0020))([^\s"'<>;,\\]+)"""), r"\1[REDACTED]"),
     (
         re.compile(
             r"(?i)\b(api[_-]?key|x-api-key|x-goog-api-key|token|access_token|secret|password|passwd|auth|key)"
-            r"([=:]\s*[\"']?)([^&\s\"',;\}]{4,})"
+            r"([\"']?\s*[=:]\s*[\"']?)([^&\s\"',;\}]+)"
         ),
         r"\1\2[REDACTED]",
     ),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]+"), "sk-[REDACTED]"),
 )
+# Request targets can carry opaque credentials under a custom subscription path.
+PRIVATE_TARGET = re.compile(
+    r"""(?i)(?:\b[a-z][a-z0-9+.-]*://|\b(?:sub|subscriptions?|subscribe)(?=/|%2f)|"""
+    r"""\b(?:[a-z0-9-]{1,63}\.)+[a-z][a-z0-9-]*(?=/|%2f)|"""
+    r"""(?<![\w./])(?:\\?/|%2f|\\u002f))[^\s"'<>]+"""
+)
+MAX_LINE_BYTES = 8192
 
 CORE_SOURCES = ("ssh", "npm", "sui", "f2b", "fw", "cpa", "derp")
 EXTRA_CONTAINERS = ("filebrowser", "subboost", "vaultwarden", "dockge", "komari", "cpa-keeper")
@@ -142,12 +151,15 @@ def sanitize_text(line: str, *, max_len: int | None = 280) -> str:
 
 
 def _clean_ip_token(val: str) -> str:
-    v = val.strip().rstrip(":,;")
+    v = val.strip().rstrip(",;")
     if v.startswith("["):
         end = v.find("]")
         if end > 1:
             return v[1:end]
-    # Strip trailing :port from IPv4:port (exactly one colon)
+    with suppress(ValueError):
+        return str(ip_address(v))
+    # A colon can delimit a log field or a port.
+    v = v.removesuffix(":")
     if v.count(":") == 1 and "." in v:
         host, port = v.split(":", 1)
         if port.isdigit():
@@ -170,7 +182,16 @@ def _extract_kv(text: str, key: str) -> str:
     return m.group(1) if m else ""
 
 
-def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> FormattedEvent | None:
+def format_event(source: str, raw_line: str, *, raw_mode: bool = False,
+                 max_len: int | None = 280) -> FormattedEvent | None:
+    event = _format_event(source, raw_line, raw_mode=raw_mode)
+    if event:
+        summary = PRIVATE_TARGET.sub("[REDACTED]", event.summary)
+        return replace(event, summary=sanitize_text(summary, max_len=None if raw_mode else max_len))
+    return None
+
+
+def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEvent | None:
     if source == "npm":
         access = parse_access_log(raw_line)
         if access and access.time is not None and access.status is not None:
@@ -201,7 +222,7 @@ def format_event(source: str, raw_line: str, *, raw_mode: bool = False) -> Forma
                 return FormattedEvent("npm", "deny", "ERR ", extract_ip(raw_line), "Nginx 错误", True)
         return None
 
-    text = sanitize_text(raw_line, max_len=None if raw_mode else 280)
+    text = sanitize_text(raw_line, max_len=None)
     if not text:
         return None
 
@@ -407,7 +428,7 @@ def discover_sources(
                 skipped.append("sui(容器未运行)")
         elif name == "f2b":
             f2b_log = root / "var/log/fail2ban.log"
-            if f2b_log.is_file() and has_tail:
+            if f2b_log.is_file() and not f2b_log.is_symlink() and has_tail:
                 active.append(SourceSpec("f2b", ("tail", "-n", "0", "-F", str(f2b_log)), str(f2b_log)))
             elif has_journalctl:
                 active.append(SourceSpec("f2b", ("journalctl", "-f", "-n", "0", "-o", "short-iso", "-u", "fail2ban"), "journald fail2ban"))
@@ -435,6 +456,102 @@ def discover_sources(
             else:
                 skipped.append(f"{name}(容器未运行)")
     return active, skipped
+
+
+@asynccontextmanager
+async def _follow_process(cmd, *, stderr=subprocess.STDOUT):
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        *cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+        start_new_session=True, limit=MAX_LINE_BYTES,
+    ))
+    try:
+        yield await asyncio.shield(spawn)
+    finally:
+        # Ownership includes cancellation during process creation.
+        with suppress(OSError):
+            proc = await spawn
+            if proc.returncode is None or not proc.stdout.at_eof():
+                _kill_group(proc, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(_reap(proc), .3)
+                except TimeoutError:
+                    _kill_group(proc, signal.SIGKILL)
+                    await _reap(proc)
+
+
+async def _reap(proc):
+    # Drain a paused pipe in bounded chunks so asyncio can reap the child.
+    while await proc.stdout.read(MAX_LINE_BYTES):
+        pass
+    await proc.wait()
+
+
+async def _new_lines(reader):
+    oversized = False
+    while True:
+        try:
+            line = await reader.readuntil(b"\n")
+        except asyncio.LimitOverrunError as error:
+            await reader.readexactly(error.consumed)
+            oversized = True
+            continue
+        except asyncio.IncompleteReadError:
+            return
+        if not oversized and len(line) <= MAX_LINE_BYTES:
+            yield line.decode("utf-8", "replace")
+        oversized = False
+
+
+async def _listen(spec, stdout, pending):
+    async for line in _new_lines(stdout):
+        event = format_event(spec.name, line, max_len=None)
+        if event is not None:
+            await pending.put((spec.name, event))
+    await pending.put((spec.name, None))
+
+
+async def _discover_running_containers():
+    known = {*ALL_KNOWN_SOURCES, "npmplus", "s-ui", "derper"}
+    if shutil.which("docker"):
+        try:
+            async with asyncio.timeout(5), _follow_process(
+                ("docker", "ps", "--format", "{{.Names}}"), stderr=subprocess.DEVNULL,
+            ) as proc:
+                names = {name async for line in _new_lines(proc.stdout) if (name := line.strip()) in known}
+                if await proc.wait() == 0:
+                    return names
+        except (OSError, TimeoutError):
+            pass
+    return set()
+
+
+@asynccontextmanager
+async def follow_sources(sources, *, root=Path("/")):
+    """Follow allowlisted sources with bounded memory and connection-owned readers."""
+    if not set(sources).issubset(ALL_KNOWN_SOURCES):
+        raise ValueError("unknown inbound source")
+    containers = await _discover_running_containers() if set(sources) - {"ssh", "f2b", "fw"} else set()
+    specs, _ = discover_sources(sources, root=root, running_containers=containers)
+    pending = asyncio.Queue(maxsize=64)
+    workers = {}
+    children = []
+    async with AsyncExitStack() as processes:
+        try:
+            for spec in specs:
+                try:
+                    proc = await processes.enter_async_context(_follow_process(spec.cmd))
+                except OSError:
+                    continue
+                children.append(proc)
+                workers[spec.name] = asyncio.create_task(_listen(spec, proc.stdout, pending))
+            yield list(workers), pending
+        finally:
+            for proc in children:
+                if proc.returncode is None:
+                    _kill_group(proc, signal.SIGTERM)
+            for task in workers.values():
+                task.cancel()
+            await asyncio.gather(*workers.values(), return_exceptions=True)
 
 
 def _reader_worker(spec: SourceSpec, out_q: queue.Queue, stop_event: threading.Event, procs: list[subprocess.Popen], proc_lock: threading.Lock):

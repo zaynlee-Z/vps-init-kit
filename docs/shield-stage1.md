@@ -13,7 +13,9 @@ sudo vpskit --shield audit
 
 HTTP 监听 `/run/vpskit-shield-http/http.sock`。Root Broker 由 systemd 在 `/run/vpskit-shield/broker.sock` 激活，并用 Linux `SO_PEERCRED` 核验 Shield 进程的 UID。默认服务使用本地 Unix 通道，并从发布包内的 `templates/shield/web` 提供桌面及移动端控制台。
 
-NPMplus 通过 `ops-kit.<主域名>` 提供 HTTPS 入口，使用 `admin-shield-guard.conf` 覆盖代理头并持续转发 `/api/events` 与 `/api/stream` 的 SSE。注册后可从主菜单 `[s]` 查看合规和最近审计流水。双救援部署见 [README](../README.md#vpskit-shield-面板与-ssh-急救)。
+NPMplus 通过 `ops-kit.<主域名>` 提供 HTTPS 入口，使用 `admin-shield-guard.conf` 覆盖代理头并转发 `/api/events`、`/api/stream` 与 `/api/live-inbound` 的 SSE。已有 Proxy Host 的 Advanced 内容为手工配置时，升级后从 `/srv/ops/nginx-snippets/admin-shield-guard.conf` 同步新增的实时流 location，保留自定义域名和 ACL。注册后可从主菜单 `[s]` 查看合规和最近审计流水。双救援部署见 [README](../README.md#vpskit-shield-面板与-ssh-急救)。
+
+实时访问页可以切换核心入站实时流和 30 天访问记录。核心入站流从打开时开始监听，最多允许三个并发连接，事件不落库。暂停、切换页面或关闭浏览器标签页会释放监听。30 天查询和 90 天态势统计由已有采集器提供。
 
 `sudo vpskit --shield proxy-config --origin https://ops-kit.<主域名> --proxy-uid 20010` 将代理设置写入 root 所有的 `/etc/vpskit-shield/proxy.env`。配置代理后目录权限为 `0750`，Socket 为 `0660`，默认组为代理 UID 对应的 GID `20010`。纯本地模式使用 `0700` 和 `0600`。已有 systemd drop-in 中显式的 `serve` 参数优先于环境文件。
 

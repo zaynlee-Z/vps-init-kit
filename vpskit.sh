@@ -188,7 +188,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --npm-repair [--rebuild]                  NPMplus 异常自愈：清理残留 Socket 并重启（--rebuild 重建边缘加固镜像并同步策略）
   --live [sources] [--ip IP] [--deny-only] [--raw]
                                             实时入站请求监控：从进入时刻起捕获 ssh/npm/sui/f2b/fw/cpa/derp 等新事件
-                                            NPMplus 始终仅显示脱敏字段
+                                            NPMplus 始终仅显示脱敏字段；Shield → 实时访问也可按需查看
   --passwd-root                            交互式修改 root 密码（su - 使用，SSH 公钥认证不变）
   --passwd-ssh-user [username] [--lock]      设置/修改/锁定本地密码（默认受管 SSH 用户）
   --rename-ssh-user <username>              安全重命名或切换 SSH 专用用户

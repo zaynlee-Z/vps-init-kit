@@ -17,7 +17,7 @@ import time
 from urllib.parse import parse_qs, unquote
 
 from edge_policy import is_global_unicast
-from shield_broker import WRITES, RPCError, fields, integer, peer_uid
+from shield_broker import MAX_LIVE_STREAMS, WRITES, RPCError, fields, integer, live_filters, peer_uid, until_disconnect
 from shield_lifecycle import parse_origin, proxy_settings
 from shield_store import WINDOWS, address, canonical, network, quota_check
 
@@ -85,7 +85,15 @@ def number(text, low=0, high=2 ** 53 - 1):
 
 def query_parameters(route, raw):
     values = query_values(raw)
-    if route == "search":
+    if route == "live-inbound":
+        if "sources" in values:
+            values["sources"] = values["sources"].split(",")
+        if "deny_only" in values:
+            if values["deny_only"] not in ("true", "false"):
+                raise ValueError("invalid Boolean")
+            values["deny_only"] = values["deny_only"] == "true"
+        live_filters(values)
+    elif route == "search":
         fields(values, (), ("ip", "service", "status", "blocked", "start", "end", "limit", "before"))
         if "status" in values and values["status"] not in ("1xx", "2xx", "3xx", "4xx", "5xx", "other"):
             values["status"] = number(values["status"], 0, 599)
@@ -139,6 +147,7 @@ class HTTPServer:
         self.heartbeat = heartbeat
         self.server, self.socket_identity = None, None
         self.connections, self.tasks = set(), set()
+        self.live_streams = 0
 
     def _bind(self, sock):
         uid = os.geteuid()
@@ -325,6 +334,31 @@ class HTTPServer:
                 with suppress(asyncio.CancelledError, OSError):
                     await disconnect
 
+    async def _live_sse(self, writer, context, params):
+        await self.broker.call("auth.session", context=context, touch=False)
+        if self.live_streams >= MAX_LIVE_STREAMS:
+            reject(429, "stream_limit", "too many live inbound streams")
+        self.live_streams += 1
+        try:
+            async with self.broker.live(context=context, **params) as receive:
+                frame = await receive()
+                await self._headers(writer, 200, (("Content-Type", "text/event-stream; charset=utf-8"),
+                                                  ("X-Accel-Buffering", "no")))
+                writer.write(b"retry: 2000\n\n")
+                with suppress(RPCError, OSError, TimeoutError):
+                    while not writer.is_closing():
+                        event, data = frame["event"], frame["data"]
+                        if event == "inbound":
+                            data["country"] = self._country(data["peer"])
+                        if event == "heartbeat":
+                            writer.write(b": heartbeat\n\n")
+                        else:
+                            writer.write(f"event: {event}\ndata: {canonical(data)}\n\n".encode())
+                        await asyncio.wait_for(writer.drain(), 5)
+                        frame = await receive()
+        finally:
+            self.live_streams -= 1
+
     def _static_file(self, path):
         if self.static is None:
             return None
@@ -343,6 +377,17 @@ class HTTPServer:
         return data, TYPES[file.suffix]
 
     async def _api(self, route, method, query, headers, body, context, reader, writer):
+        if route == "live-inbound":
+            if method != "GET":
+                reject(405, "method", "expected GET")
+            self._check_origin(headers)
+            # Same-origin EventSource GETs can omit Origin.
+            if ("origin" in headers and headers["origin"] != self.origin or
+                    self.origin and "origin" not in headers and headers.get("sec-fetch-site") != "same-origin"):
+                reject(403, "origin", "unexpected origin")
+            params = query_parameters(route, query)
+            await until_disconnect(reader, lambda: self._live_sse(writer, context, params))
+            return
         if route in ("events", "stream"):
             if method != "GET":
                 reject(405, "method", "expected GET")
@@ -450,7 +495,7 @@ class HTTPServer:
                 status, code, message = error.status, error.code, str(error)
             elif isinstance(error, RPCError):
                 code, message = error.code, str(error)
-                status = {"auth": 401, "locked": 429, "peer": 403, "invalid": 400, "inactive": 409,
+                status = {"auth": 401, "locked": 429, "stream_limit": 429, "peer": 403, "invalid": 400, "inactive": 409,
                           "unavailable": 503, "audit": 503, "operation_failed": 409}.get(code, 502)
             elif isinstance(error, asyncio.LimitOverrunError):
                 status, code, message = 431, "headers", "headers too large"

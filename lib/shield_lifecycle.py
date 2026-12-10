@@ -37,7 +37,7 @@ NPMPLUS_SOCKET_VOLUME = "      - /run/vpskit-shield-http:/run/vpskit-shield-http
 PROXY_KEYS = ("SHIELD_ORIGIN", "SHIELD_PROXY_UID", "SHIELD_PROXY_GID", "SHIELD_PROXY_MANAGED")
 WEB_ROOT = Path("templates/shield/web")
 PYTHON_FILES = (
-    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "safe_paths.py",
+    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "live_inbound.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
     "srv_admin_bind.py", "ssh_whitelist.py",
@@ -246,6 +246,18 @@ def release_files():
     return paths
 
 
+def live_sse_location(contents):
+    contents = re.sub(r"(?m)#.*$", "", contents)
+    match = re.search(r"(?m)^\s*location\s*=\s*/api/live-inbound\s*\{([^{}]*)\}", contents)
+    if not match:
+        return False
+    directives = {" ".join(line.split()) for line in match[1].split(";")}
+    return {
+        "proxy_pass http://unix:/run/vpskit-shield-http/http.sock",
+        "proxy_buffering off", "proxy_cache off", "proxy_read_timeout 3600s", "proxy_ignore_client_abort off",
+    }.issubset(directives)
+
+
 def preflight_release(root, domain, run):
     required = [TPL / "systemd" / name for name in UNITS]
     required += [TPL / "sysusers" / SYSUSER]
@@ -286,6 +298,7 @@ def preflight_release(root, domain, run):
         raw = guard.read_bytes() if guard.is_file() else None
         require(raw is None or raw.strip() and not re.search(rb"__[A-Z_]+__", raw),
                 "incomplete Shield Nginx guard")
+        require(raw is None or live_sse_location(raw.decode()), "incomplete Shield live inbound proxy")
         return raw, files
 
 
@@ -514,6 +527,10 @@ def audit_web(runtime, *, uid=0):
     require(attrs.st_uid == uid and len(release.parts) == 1 and current.resolve().parent == runtime,
             "Shield release link drift")
     check_mode(current.resolve(), uid, 0o755, kind=stat.S_ISDIR)
+    live = current / "lib/live_inbound.py"
+    check_mode(live.parent, uid, 0o755, kind=stat.S_ISDIR)
+    check_mode(live, uid, 0o644, kind=stat.S_ISREG)
+    require(live.read_bytes() == (BASE / "lib/live_inbound.py").read_bytes(), "Shield live inbound parser drift")
     folder = current.resolve()
     for part in WEB_ROOT.parts:
         folder /= part

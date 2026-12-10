@@ -55,8 +55,12 @@ export async function request(route, { data, query, step, allowUnauthorized = fa
 }
 
 export async function signIn(challenge, code, recovery) {
+  const started = performance.now();
   const session = await request('auth/2fa', { data: { challenge, code, recovery }, allowUnauthorized: true });
   csrf = session.csrf;
+  setGrant(session.step_up && session.step_up_expires
+    ? { token: session.step_up, deadline: deadline(session.step_up_expires, session.step_up_ttl_seconds, started) }
+    : null);
   return session;
 }
 
@@ -76,14 +80,16 @@ export function resetCredentials() {
   setGrant(null);
 }
 
+function deadline(expires, ttlSeconds, started) {
+  return ttlSeconds ? started + ttlSeconds * 1000 : performance.now() + expires * 1000 - Date.now();
+}
+
 export async function unlock(code) {
   const activeGeneration = generation;
   const started = performance.now();
   const result = await request('step-up/unlock', { data: { code }, allowUnauthorized: true });
   if (activeGeneration !== generation) throw new APIError(0, 'cancelled');
-  const deadline = result.ttl_seconds ? started + result.ttl_seconds * 1000
-    : performance.now() + result.expires * 1000 - Date.now();
-  setGrant({ token: result.token, deadline });
+  setGrant({ token: result.token, deadline: deadline(result.expires, result.ttl_seconds, started) });
 }
 
 export async function lock() {
@@ -117,6 +123,16 @@ export async function write(method, data) {
 }
 
 export function subscribe({ onAccess, onReset, onStatus }) {
+  return openStream('/api/events', { access: onAccess, reset: onReset }, onStatus, onReset);
+}
+
+export function subscribeInbound({ sources, ip, denyOnly, onInbound, onSources, onStatus }) {
+  const query = new URLSearchParams({ sources: sources.join(','), deny_only: String(denyOnly) });
+  if (ip) query.set('ip', ip);
+  return openStream('/api/live-inbound?' + query, { inbound: onInbound, sources: onSources }, onStatus);
+}
+
+function openStream(path, events, onStatus, onReconnect) {
   let stream;
   let state = 'connecting';
   let closed = false;
@@ -125,23 +141,27 @@ export function subscribe({ onAccess, onReset, onStatus }) {
   onStatus(state);
 
   function connect() {
-    stream = new EventSource('/api/events');
+    stream = new EventSource(path);
     stream.addEventListener('open', () => {
-      if (state === 'reconnecting') onReset();
+      if (closed) return;
+      if (state === 'reconnecting') onReconnect?.();
       onStatus(state = 'live');
       clearTimeout(check);
       check = undefined;
       retry = 2500;
     });
-    stream.addEventListener('access', (event) => {
-      let record;
-      try { record = JSON.parse(event.data); } catch { return; }
-      onAccess(record);
-    });
-    stream.addEventListener('reset', onReset);
+    for (const [name, handler] of Object.entries(events)) {
+      stream.addEventListener(name, (event) => {
+        if (closed) return;
+        let record;
+        try { record = JSON.parse(event.data); } catch { return; }
+        handler(record);
+      });
+    }
     stream.addEventListener('error', () => {
+      if (closed) return;
       onStatus(state = 'reconnecting');
-      if (closed || check) return;
+      if (check) return;
       check = setTimeout(async () => {
         try {
           await request('auth/session', { allowUnauthorized: true });
@@ -152,6 +172,7 @@ export function subscribe({ onAccess, onReset, onStatus }) {
         }
         if (!closed && stream.readyState === EventSource.CLOSED) {
           // EventSource retries interrupted streams but stops on some HTTP errors.
+          stream.close();
           retry = Math.min(retry * 2, 20000);
           connect();
         }

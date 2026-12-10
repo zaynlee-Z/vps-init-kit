@@ -616,7 +616,7 @@ live_inbound_menu() {
         ui_screen_header "主菜单 > 实时监控" \
             "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \
             "vpskit --live [sources] [--deny-only] [--ip <IP>]"
-        printf '  %b[1]%b 核心入站实时流\n' "$C_GREEN" "$C_RESET"
+        printf '  %b[1]%b 核心入站实时流（Web 入口：Shield → 实时访问）\n' "$C_GREEN" "$C_RESET"
         printf '  %b[2]%b 仅看拦截与异常\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[3]%b Web 与全部容器实时流\n' "$C_CYAN" "$C_RESET"
         printf '  %b[4]%b 追踪指定 IP / 关键字\n' "$C_CYAN" "$C_RESET"

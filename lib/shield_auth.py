@@ -291,11 +291,17 @@ class Auth:
                     self.db.execute("DELETE FROM challenges WHERE id=?", (entry["id"],))
                 self._clear_failures("login", ip)
                 session, csrf = random_token(), random_token()
+                identity = {"id": digest(session), "ip": ip, "channel": channel}
                 self.db.execute(
                     "INSERT INTO sessions(id,ip,channel,csrf,created,used) VALUES (?,?,?,?,?,?)",
-                    (digest(session), ip, channel, digest(csrf), now, now),
+                    (identity["id"], ip, channel, digest(csrf), now, now),
                 )
-                return {"session": session, "csrf": csrf, "expires": now + SESSION_SECONDS}
+                result = {"session": session, "csrf": csrf, "expires": now + SESSION_SECONDS}
+                if not recovery:
+                    grant = self._issue_step(identity, now)
+                    result.update(step_up=grant["token"], step_up_expires=grant["expires"],
+                                  step_up_ttl_seconds=grant["ttl_seconds"])
+                return result
             self._fail("login", ip, now)
         raise AuthError("invalid second factor")
 
@@ -316,7 +322,7 @@ class Auth:
 
     def session(self, token, ip, channel, *, csrf=None, touch=True):
         now = int(self.clock())
-        with self.transaction():
+        with (self.transaction() if touch else self.lock):
             row = self._session(token, ip, channel, now, csrf=csrf, touch=touch)
             return {"authenticated": True, "expires": row["created"] + SESSION_SECONDS,
                     "step_up_expires": row["step_expires"] if (row["step_expires"] or 0) > now else None}
@@ -325,6 +331,11 @@ class Auth:
         payload = canonical([row["id"], row["ip"], row["channel"], nonce, expires]).encode()
         return hmac.new(bytes.fromhex(self._get("step_key")), b"step\0" + payload, hashlib.sha256).hexdigest()
 
+    def _issue_step(self, row, now):
+        nonce, expires = random_token(), now + STEP_SECONDS
+        self.db.execute("UPDATE sessions SET step_nonce=?,step_expires=? WHERE id=?", (nonce, expires, row["id"]))
+        return {"token": self._grant(row, nonce, expires), "expires": expires, "ttl_seconds": STEP_SECONDS}
+
     def step_up(self, token, ip, channel, csrf, code):
         now = int(self.clock())
         with self.transaction():
@@ -332,9 +343,7 @@ class Auth:
             self._throttle("step", ip, now)
             if self._totp(code, now):
                 self._clear_failures("step", ip)
-                nonce, expires = random_token(), now + STEP_SECONDS
-                self.db.execute("UPDATE sessions SET step_nonce=?,step_expires=? WHERE id=?", (nonce, expires, row["id"]))
-                return {"token": self._grant(row, nonce, expires), "expires": expires, "ttl_seconds": STEP_SECONDS}
+                return self._issue_step(row, now)
             self._fail("step", ip, now)
         raise AuthError("invalid step-up code")
 

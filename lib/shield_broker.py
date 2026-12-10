@@ -1,7 +1,8 @@
 """Unix peer-authenticated broker for a fixed set of VPSKit edge operations."""
 
 import asyncio
-from contextlib import redirect_stdout, suppress
+from contextlib import asynccontextmanager, redirect_stdout, suppress
+from dataclasses import asdict
 import io
 from ipaddress import IPv4Address
 import json
@@ -20,6 +21,7 @@ import time
 from edge_policy import DNS_NAME, ISO, PUBLIC_ROLES, blacklist, countries, is_global_unicast, read_json, role_sites, site_host, whitelist
 import edge_runtime
 from edge_runtime import BAN_KINDS, lock
+import live_inbound
 import shield_lifecycle as lifecycle
 from shield_auth import AuthError, Locked, TOKEN_RE
 from shield_store import DEFAULT_DB, address, canonical, database_usage, network, quota_check
@@ -28,9 +30,12 @@ BROKER_SOCKET = Path("/run/vpskit-shield/broker.sock")
 MAX_FRAME = 256 * 1024
 FRAME = struct.Struct(">I")
 CREDENTIALS = struct.Struct("3i")
+MAX_LIVE_STREAMS = 3
+LIVE_HEARTBEAT = 5
 PROFILE = re.compile(r"[a-zA-Z0-9_-]{1,48}")
 ERROR_NUMBERS = {"method": -32601, "invalid": -32602, "peer": -32001, "auth": -32002,
-                 "locked": -32003, "inactive": -32004, "audit": -32005, "operation_failed": -32006}
+                 "locked": -32003, "inactive": -32004, "audit": -32005, "operation_failed": -32006,
+                 "stream_limit": -32007}
 
 
 class RPCError(RuntimeError):
@@ -64,6 +69,21 @@ async def write_frame(writer, payload):
         raise ValueError("response exceeds broker limit")
     writer.write(FRAME.pack(len(payload)) + payload)
     await writer.drain()
+
+
+async def until_disconnect(reader, serve):
+    """Cancel the connection's work on EOF, including while opening upstream streams."""
+    disconnect = asyncio.create_task(reader.read(1))
+    work = asyncio.create_task(serve())
+    try:
+        done, _ = await asyncio.wait((disconnect, work), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return work.result()
+    finally:
+        for task in (disconnect, work):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(disconnect, work, return_exceptions=True)
 
 
 def activation_socket(path):
@@ -106,6 +126,17 @@ def boolean(value):
     if type(value) is not bool:
         raise ValueError("expected a Boolean")
     return value
+
+
+def live_filters(values):
+    fields(values, (), ("sources", "ip", "deny_only"))
+    sources = values.get("sources", list(live_inbound.CORE_SOURCES))
+    if (not isinstance(sources, list) or not 1 <= len(sources) <= len(live_inbound.ALL_KNOWN_SOURCES)
+            or any(source not in live_inbound.ALL_KNOWN_SOURCES for source in sources)
+            or len(set(sources)) != len(sources)):
+        raise ValueError("invalid live sources")
+    ip = str(address(string(values["ip"], 64))) if "ip" in values else None
+    return sources, ip, boolean(values.get("deny_only", False))
 
 
 def context(value, *, session=False, csrf=False):
@@ -237,7 +268,8 @@ def compliance(edge, *, enrolled, verify):
             return False
         tailscale = r'^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.'
         return (
-            re.search(r'(?m)^\s*if\s*\(\s*\$vpskit_peer\s*~\s*"' + re.escape(tailscale) + r'"\s*\)' + allowed,
+            lifecycle.live_sse_location(contents)
+            and re.search(r'(?m)^\s*if\s*\(\s*\$vpskit_peer\s*~\s*"' + re.escape(tailscale) + r'"\s*\)' + allowed,
                       rules)
             and re.search(
                 r"(?m)^\s*location\s+(?:~\s+\^/|/)\s*\{[^}]*?\bproxy_pass\s+http://unix:/run/vpskit-shield-http/http\.sock:?;",
@@ -262,8 +294,11 @@ class Broker:
         self.path, self.idle = Path(path), idle
         self.server = None
         self.active = 0
+        self.live_streams = 0
         self.last_request = 0
         self.connections = set()
+        self.live_connections = set()
+        self.stopping = False
         self.tasks = set()
         self.sync = RLock()
         self.socket_identity = None
@@ -529,6 +564,46 @@ class Broker:
         fields(params)
         return "", edge.policy if method == "policy.sync" else edge.drop
 
+    async def _live(self, writer, request_id, params):
+        fields(params, ("context",), ("sources", "ip", "deny_only"))
+        args = context(params["context"], session=True)
+        selected, ip, deny_only = live_filters({key: value for key, value in params.items() if key != "context"})
+        await asyncio.to_thread(self.auth.session, *args, touch=False)
+        if self.live_streams >= MAX_LIVE_STREAMS:
+            raise RPCError("stream_limit", "too many live inbound streams")
+        self.live_streams += 1
+
+        async def send(event, data):
+            await asyncio.wait_for(write_frame(writer, {
+                "jsonrpc": "2.0", "id": request_id, "result": {"event": event, "data": data},
+            }), 5)
+
+        try:
+            async with live_inbound.follow_sources(selected, root=self.edge.root) as (active, pending):
+                await send("sources", active)
+                next_auth = time.monotonic() + LIVE_HEARTBEAT
+                while True:
+                    if time.monotonic() >= next_auth:
+                        await asyncio.to_thread(self.auth.session, *args, touch=False)
+                        await send("heartbeat", None)
+                        next_auth = time.monotonic() + LIVE_HEARTBEAT
+                    try:
+                        source, event = await asyncio.wait_for(pending.get(), max(0, next_auth - time.monotonic()))
+                    except TimeoutError:
+                        continue
+                    if event is None:
+                        active.remove(source)
+                        await send("sources", active)
+                        continue
+                    try:
+                        peer = str(address(event.peer))
+                    except ValueError:
+                        peer = ""
+                    if (not ip or ip == peer) and (not deny_only or event.is_deny):
+                        await send("inbound", {**asdict(event), "peer": peer, "ts": int(time.time())})
+        finally:
+            self.live_streams -= 1
+
     async def handle(self, reader, writer):
         task = asyncio.current_task()
         self.tasks.add(task)
@@ -548,8 +623,17 @@ class Broker:
                 if request["jsonrpc"] != "2.0" or type(request["id"]) is not int:
                     raise ValueError("invalid RPC envelope")
                 request_id = request["id"]
-                result = await asyncio.to_thread(self.dispatch, request["method"], request["params"])
-                await asyncio.wait_for(write_frame(writer, {"jsonrpc": "2.0", "id": request_id, "result": result}), 5)
+                if request["method"] == "live-inbound":
+                    if self.stopping:
+                        return
+                    self.live_connections.add(writer)
+                    try:
+                        await until_disconnect(reader, lambda: self._live(writer, request_id, request["params"]))
+                    finally:
+                        self.live_connections.discard(writer)
+                else:
+                    result = await asyncio.to_thread(self.dispatch, request["method"], request["params"])
+                    await asyncio.wait_for(write_frame(writer, {"jsonrpc": "2.0", "id": request_id, "result": result}), 5)
             finally:
                 self.active -= 1
                 self.last_request = time.monotonic()
@@ -578,6 +662,7 @@ class Broker:
                 await writer.wait_closed()
 
     async def start(self, inherited=None):
+        self.stopping = False
         if inherited is None:
             # A systemd socket survives broker exit. Direct mode owns and removes its own socket.
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -616,8 +701,11 @@ class Broker:
             await self.close()
 
     async def close(self):
+        self.stopping = True
         if self.server is not None:
             self.server.close()
+        for writer in tuple(self.live_connections):
+            writer.close()
         if self.tasks:
             await asyncio.gather(*tuple(self.tasks), return_exceptions=True)
         for writer in tuple(self.connections):
@@ -637,18 +725,42 @@ class BrokerClient:
         self.expected_uid = expected_uid
 
     async def call(self, method, **params):
+        timeout = max(self.timeout, 240) if method in WRITES else self.timeout
         try:
-            async with asyncio.timeout(max(self.timeout, 240) if method in WRITES else self.timeout):
+            async with asyncio.timeout(timeout), self._connect(method, params) as reader:
+                return await self._response(reader, timeout=timeout)
+        except TimeoutError as error:
+            raise RPCError("unavailable", "broker unavailable") from error
+
+    @asynccontextmanager
+    async def _connect(self, method, params):
+        try:
+            async with asyncio.timeout(self.timeout):
                 reader, writer = await asyncio.open_unix_connection(str(self.path), limit=MAX_FRAME)
-                try:
+            try:
+                async with asyncio.timeout(self.timeout):
                     if self.expected_uid is not None and peer_uid(writer) != self.expected_uid:
                         raise RPCError("peer", "unexpected broker UID")
                     await write_frame(writer, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-                    response = await read_frame(reader)
-                finally:
-                    writer.close()
-                    with suppress(OSError):
-                        await writer.wait_closed()
+                yield reader
+            finally:
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+        except (OSError, ValueError, TimeoutError) as error:
+            raise RPCError("unavailable", "broker unavailable") from error
+
+    @asynccontextmanager
+    async def live(self, **params):
+        async with self._connect("live-inbound", params) as reader:
+            async def receive():
+                return await self._response(reader)
+            yield receive
+
+    async def _response(self, reader, *, timeout=None):
+        try:
+            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+                response = await read_frame(reader)
         except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError) as error:
             raise RPCError("unavailable", "broker unavailable") from error
         if not isinstance(response, dict) or response.get("id") not in (None, 1) or response.get("jsonrpc") != "2.0":

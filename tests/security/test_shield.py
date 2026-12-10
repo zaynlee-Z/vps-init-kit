@@ -1,7 +1,7 @@
 """Offline validation of the Shield backend, web release, and toolbox integration."""
 
 import asyncio
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 import configparser
 from datetime import datetime, timezone
 import fcntl
@@ -30,11 +30,12 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import edge_cli
 import edge_runtime as edge_runtime
+import live_inbound
 import shield_cli
 import shield_lifecycle as lifecycle
 from edge_access_log import LEGACY_FORMAT, SERVICE_FORMAT, NPM_ACCESS_LOG
 from shield_auth import Auth, AuthError, Locked, new_seed, otpauth_uri, totp, totp_counter
-from shield_broker import Broker, BrokerClient, RPCError, compliance
+from shield_broker import MAX_LIVE_STREAMS, Broker, BrokerClient, RPCError, compliance
 from shield_collector import Broadcast, Collector, FileSource, JournalSource, parse_event
 from shield_geo import CountryDB, CountryLookup, MARKER
 from shield_http import HTTPServer, SECURITY
@@ -366,6 +367,8 @@ class AuthTests(Workspace, unittest.TestCase):
             self.assertNotEqual(values["password"], PASSWORD)
             self.assertNotIn(self.codes[0], [row[0] for row in db.execute("SELECT digest FROM recovery")])
         self.assertTrue(self.auth.session(recovery["session"], *self.identity)["authenticated"])
+        self.assertNotIn("step_up", recovery)
+        self.assertNotIn("step_up_expires", recovery)
 
     def test_session_limits_context_csrf_and_step_revocation(self):
         data = self.factor()
@@ -376,7 +379,13 @@ class AuthTests(Workspace, unittest.TestCase):
             self.auth.session(token, PEER, "other")
         with self.assertRaises(AuthError):
             self.auth.step_up(token, *self.identity, csrf, totp(SEED, self.clock()))
-        self.clock.now += 30
+        self.assertEqual(data["step_up_expires"], self.clock() + 300)
+        self.assertTrue(self.auth.require_step(token, *self.identity, csrf, data["step_up"]))
+        self.clock.now += 299
+        self.assertTrue(self.auth.require_step(token, *self.identity, csrf, data["step_up"]))
+        self.clock.now += 1
+        with self.assertRaises(AuthError):
+            self.auth.require_step(token, *self.identity, csrf, data["step_up"])
         with self.assertRaises(AuthError):
             self.auth.step_up(token, *self.identity, "x" * 43, totp(SEED, self.clock()))
         grant = self.auth.step_up(token, *self.identity, csrf, totp(SEED, self.clock()))
@@ -643,12 +652,13 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         asyncio.get_running_loop().slow_callback_duration = .5
         self.setup_workspace()
         self.auth = Auth(self.root / "auth.sqlite", clock=self.clock)
-        self.auth.enroll(PASSWORD, SEED)
+        self.codes = self.auth.enroll(PASSWORD, SEED)
         self.store = Store(self.root / "events.sqlite", clock=self.clock)
         self.ledger = Store(self.root / "ledger.sqlite", clock=self.clock, audit_key=KEY)
         for store in (self.auth, self.store, self.ledger):
             self.addCleanup(store.close)
         self.edge = Mock()
+        self.edge.root = self.root
         self.edge.state = self.root / "state"
         self.edge.state.mkdir()
         (self.edge.state / "enabled").touch()
@@ -710,17 +720,27 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         await writer.wait_closed()
         return status, raw, result if raw_body else json.loads(result)
 
-    async def session(self, **request_options):
+    async def session(self, *, recovery=False, **request_options):
         status, _, response = await self.request("POST", "/api/auth/login", {"password": PASSWORD}, **request_options)
         self.assertEqual(status, 200)
         challenge = response["data"]["challenge"]
         status, raw, response = await self.request("POST", "/api/auth/2fa", {
-            "challenge": challenge, "code": totp(SEED, self.clock()),
+            "challenge": challenge, "code": self.codes[0] if recovery else totp(SEED, self.clock()),
+            "recovery": recovery,
         }, **request_options)
         self.assertEqual(status, 200)
         cookie = next(row for row in raw.decode().splitlines() if row.startswith("Set-Cookie: __Host-shield="))
         self.assertIn("Secure; SameSite=Strict; HttpOnly", cookie)
-        return {"Cookie": cookie.split(": ", 1)[1].split(";", 1)[0], "X-CSRF-Token": response["data"]["csrf"]}
+        data = response["data"]
+        headers = {"Cookie": cookie.split(": ", 1)[1].split(";", 1)[0], "X-CSRF-Token": data["csrf"]}
+        if recovery:
+            self.assertNotIn("step_up", data)
+            self.assertNotIn("step_up_expires", data)
+        else:
+            self.assertEqual(data["step_up_expires"], self.clock() + 300)
+            self.assertEqual(data["step_up_ttl_seconds"], 300)
+            headers["X-Shield-Step-Up"] = data["step_up"]
+        return headers
 
     async def test_proxy_auth_static_and_both_sse_paths(self):
         self.http.origin = "https://ops-kit.example.org"
@@ -751,6 +771,161 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             status, _, _ = await self.request("GET", "/api/auth/session", headers=forwarded | auth, host=host)
             self.assertEqual(status, 401)
 
+    async def test_live_inbound_rejects_unauthorized_and_invalid_requests(self):
+        self.http.origin = "https://ops-kit.example.org"
+        self.http.authority = "ops-kit.example.org"
+        host = self.http.authority
+        origin = {"Origin": self.http.origin}
+        path = "/api/live-inbound"
+        with patch.object(live_inbound, "discover_sources") as discover:
+            self.assertEqual((await self.request("GET", path, host=host, headers=origin))[0], 401)
+            auth = await self.session(host=host, headers=origin)
+            for headers in ({}, {"Origin": ""}, {"Origin": "https://outside.invalid"},
+                            {"Sec-Fetch-Site": "same-site"}, origin | {"Sec-Fetch-Site": "cross-site"}):
+                self.assertEqual((await self.request("GET", path, host=host, headers=auth | headers))[0], 403)
+            for query in ("sources=nginx", "sources=npm,ssh,unknown", "sources=ssh,ssh", "sources=",
+                          "sources=--help", "ip=8.8.8.0/24", "ip=fe80::1%25eth0", "ip=8.8.8.8,1.1.1.1",
+                          "deny_only=1", "argv=tail", "sources=npm&sources=ssh"):
+                with self.subTest(query=query):
+                    self.assertEqual((await self.request("GET", path + "?" + query, host=host,
+                                                         headers=auth | origin))[0], 400)
+            self.assertEqual((await self.request("POST", path, {}, auth | origin, host=host))[0], 405)
+            ctx = {"ip": "127.0.0.1", "channel": f"local-{os.geteuid()}",
+                   "session": auth["Cookie"].split("=", 1)[1]}
+            for params in ({"sources": ["unlisted-container"]}, {"sources": ["ssh"], "argv": ["echo"]},
+                           {"ip": "8.8.8.0/24"}, {"deny_only": "true"}):
+                async with self.rpc.live(context=ctx, **params) as receive:
+                    with self.assertRaises(RPCError) as error:
+                        await receive()
+                    self.assertEqual(error.exception.code, "invalid")
+            discover.assert_not_called()
+
+    async def test_live_inbound_sse_filters_redacts_and_reaps_children(self):
+        self.http.origin = "https://ops-kit.example.org"
+        self.http.authority = "ops-kit.example.org"
+        host = self.http.authority
+        headers = await self.session(host=host, headers={"Origin": self.http.origin})
+        headers["Sec-Fetch-Site"] = "same-origin"
+        lookup = Mock(return_value="SG")
+        self.http.collector = SimpleNamespace(country_lookup=lookup)
+        path = f"/api/live-inbound?sources=ssh&ip={PEER}&deny_only=true"
+        processes = []
+        original_spawn = asyncio.create_subprocess_exec
+
+        async def track_spawn(*args, **kwargs):
+            proc = await original_spawn(*args, **kwargs)
+            processes.append(proc)
+            return proc
+
+        script = "\n".join((
+            "import signal, time",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            f"print('Accepted publickey for ops from {PEER}')",
+            "print('Failed password for ops from 8.8.8.8')",
+            f"print('x' * 17000 + ' Failed password for ops from {PEER}')",
+            f"print('Failed password for ops from {PEER} Bearer abc sk-private /custom-prefix/path-secret '",
+            "      'details=' + 'x' * 320 + ' end-of-summary')",
+            "time.sleep(60)",
+        ))
+        fixture = live_inbound.SourceSpec("ssh", (sys.executable, "-u", "-c", script), "offline fixture")
+
+        async def event(reader, kind):
+            frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 5)
+            self.assertTrue(frame.startswith(f"event: {kind}\ndata: ".encode()), frame)
+            return json.loads(frame.split(b"data: ", 1)[1])
+
+        async def cleanup(writer):
+            writer.close()
+            await writer.wait_closed()
+
+        with (patch.object(live_inbound, "discover_sources", return_value=([fixture], [])),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=track_spawn),
+              patch("shield_broker.LIVE_HEARTBEAT", .5),
+              patch.object(self.store, "ingest", side_effect=AssertionError("live stream wrote to SQLite"))):
+            async with AsyncExitStack() as streams:
+                readers, writers = [], []
+                for _ in range(MAX_LIVE_STREAMS):
+                    status, raw, reader, writer = await self.request("GET", path, headers=headers, host=host, stream=True)
+                    streams.push_async_callback(cleanup, writer)
+                    self.assertEqual(status, 200)
+                    self.assertIn(b"Content-Type: text/event-stream", raw)
+                    self.assertIn(b"X-Accel-Buffering: no", raw)
+                    self.assertEqual(await asyncio.wait_for(reader.readuntil(b"\n\n"), 5), b"retry: 2000\n\n")
+                    self.assertEqual(await event(reader, "sources"), ["ssh"])
+                    readers.append(reader)
+                    writers.append(writer)
+
+                result = await event(readers[0], "inbound")
+                self.assertEqual(set(result), {"ts", "source", "severity", "badge", "peer", "country", "summary", "is_deny"})
+                self.assertEqual((result["source"], result["severity"], result["badge"], result["peer"],
+                                  result["country"], result["is_deny"]), ("ssh", "deny", "DENY", PEER, "SG", True))
+                self.assertIsInstance(result["ts"], int)
+                self.assertTrue(result["summary"].endswith("end-of-summary"))
+                for secret in ("abc", "private", "path-secret"):
+                    self.assertNotIn(secret, result["summary"])
+                lookup.assert_any_call(PEER)
+                status, _, reply = await self.request("GET", path, headers=headers, host=host)
+                self.assertEqual((status, reply["error"]["code"]), (429, "stream_limit"))
+                ctx = {"ip": "127.0.0.1", "channel": f"local-{os.geteuid()}",
+                       "session": headers["Cookie"].split("=", 1)[1]}
+                async with self.rpc.live(context=ctx, sources=["ssh"]) as receive:
+                    with self.assertRaises(RPCError) as error:
+                        await receive()
+                    self.assertEqual(error.exception.code, "stream_limit")
+
+                await cleanup(writers[0])
+                async with asyncio.timeout(3):
+                    while self.broker.live_streams == MAX_LIVE_STREAMS:
+                        await asyncio.sleep(.01)
+                self.assertIsNotNone(processes[0].returncode)
+                self.assertEqual(self.http.live_streams, MAX_LIVE_STREAMS - 1)
+
+                self.auth.ssh_revoke_sessions()
+                for reader in readers[1:]:
+                    await asyncio.wait_for(reader.read(), 5)
+                self.assertEqual(self.broker.live_streams, 0)
+                self.assertTrue(all(proc.returncode is not None for proc in processes))
+                self.assertEqual(self.http.live_streams, 0)
+        self.assertEqual(self.store.search()["items"], [])
+
+    async def test_live_inbound_disconnect_during_process_start(self):
+        headers = await self.session()
+        command = (sys.executable, "-c", "import time; time.sleep(60)")
+        fixture = live_inbound.SourceSpec("ssh", command, "offline fixture")
+        spawned, resume = asyncio.Event(), asyncio.Event()
+        original_spawn = asyncio.create_subprocess_exec
+        proc = None
+
+        async def tracked_spawn(*args, **kwargs):
+            nonlocal proc
+            proc = await original_spawn(*args, **kwargs)
+            spawned.set()
+            await resume.wait()
+            return proc
+
+        with (patch.object(live_inbound, "discover_sources", return_value=([fixture], [])),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=tracked_spawn)):
+            _, writer = await asyncio.open_unix_connection(str(self.http.path))
+            try:
+                writer.write((f"GET /api/live-inbound?sources=ssh HTTP/1.1\r\n"
+                              f"Host: localhost\r\nCookie: {headers['Cookie']}\r\n\r\n").encode())
+                await writer.drain()
+                await asyncio.wait_for(spawned.wait(), 5)
+                writer.close()
+                await writer.wait_closed()
+                async with asyncio.timeout(2):
+                    while self.http.live_streams:
+                        await asyncio.sleep(.01)
+                resume.set()
+                async with asyncio.timeout(2):
+                    while self.broker.live_streams:
+                        await asyncio.sleep(.01)
+                self.assertIsNotNone(proc.returncode)
+            finally:
+                resume.set()
+                writer.close()
+                await writer.wait_closed()
+
     async def test_http_auth_sse_and_audited_write_flow(self):
         status, _, _ = await self.request("GET", "/api/search")
         self.assertEqual(status, 401)
@@ -758,14 +933,10 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
                                           {"Origin": "https://elsewhere.invalid"})
         self.assertEqual(denied, 403)
         headers = await self.session()
-        self.clock.now += 30
-        status, raw, result = await self.request("POST", "/api/step-up/unlock", {
-            "code": totp(SEED, self.clock()),
-        }, headers)
+        status, raw, _ = await self.request("GET", "/api/auth/session", headers=headers)
         self.assertEqual(status, 200)
         for header in (b"Content-Security-Policy:", b"X-Frame-Options: DENY", b"Referrer-Policy: no-referrer"):
             self.assertIn(header, raw)
-        headers["X-Shield-Step-Up"] = result["data"]["token"]
 
         def guard(target, caller):
             self.assertEqual(str(target.network_address), PEER)
@@ -805,9 +976,6 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
 
     async def test_strict_unban_reports_static_publication_failure(self):
         headers = await self.session()
-        self.clock.now += 30
-        _, _, data = await self.request("POST", "/api/step-up/unlock", {"code": totp(SEED, self.clock())}, headers)
-        headers["X-Shield-Step-Up"] = data["data"]["token"]
 
         def unban(addr, *, strict=False, publish_locked=False):
             if strict:
@@ -926,7 +1094,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.request("GET", "/api/overview?window=" + window, headers=headers))[0], 400)
 
     async def test_stage_two_writes_require_grant_and_audit(self):
-        headers = await self.session()
+        headers = await self.session(recovery=True)
         operations = {
             "unban.whitelist": {"ip": PEER, "note": "confirmed"},
             "blacklist.add": {"source": PEER, "note": "shield-diagnose-permanent"},
@@ -1132,10 +1300,9 @@ class IntegrationTests(Workspace, unittest.TestCase):
         self.assertIn("broker", result.stdout)
         self.assertIn("audit-log", result.stdout)
 
-    def test_web_dom_renders_permanent_action_country_and_fail2ban_statuses(self):
+    def test_web_dom_login_inbound_stream_and_diagnosis(self):
         node = shutil.which("node")
-        if not node:
-            self.skipTest("Node.js is required for the offline DOM smoke test")
+        self.assertIsNotNone(node, "Node.js is required for the offline DOM smoke test")
         script = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -1147,51 +1314,165 @@ class Element {
     this.children = [];
     this.attrs = {};
     this.handlers = {};
-    this.classList = { toggle() {} };
+    this.classList = { toggle: (name, on) => { this[name] = on; } };
     this.isConnected = true;
   }
   setAttribute(key, value) {
     this.attrs[key] = String(value);
     if (key === 'disabled') this.disabled = true;
     if (key === 'id') this.id = value;
+    if (key === 'value') this.value = value;
   }
   removeAttribute(key) { delete this.attrs[key]; }
-  append(...items) { this.children.push(...items); }
-  replaceChildren(...items) { this.children = items; }
+  append(...items) {
+    items.filter(x => x instanceof Element).forEach(x => { x.parent = this; });
+    this.children.push(...items);
+  }
+  prepend(item) { item.parent = this; this.children.unshift(item); }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
   addEventListener(event, handler) { (this.handlers[event] ??= []).push(handler); }
-  fire(event) { return Promise.all((this.handlers[event] || []).map(fn => fn({currentTarget: this}))); }
+  removeEventListener(event, handler) { this.handlers[event] = this.handlers[event].filter(fn => fn !== handler); }
+  fire(event) {
+    return Promise.all((this.handlers[event] || []).map(fn => fn({currentTarget: this, preventDefault() {}})));
+  }
+  focus() {}
   showModal() { this.open = true; }
   close() { this.open = false; void this.fire('close'); }
-  remove() { this.isConnected = false; }
+  remove() { this.isConnected = false; this.parent.children = this.parent.children.filter(x => x !== this); }
+  get childElementCount() { return this.children.length; }
+  get lastElementChild() { return this.children.at(-1); }
   find(test) {
     return [...(test(this) ? [this] : []), ...this.children.filter(x => x instanceof Element).flatMap(x => x.find(test))];
   }
-  querySelector(selector) { return this.find(x => x.attrs.class === selector.slice(1))[0]; }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+  querySelectorAll(selector) { return this.find(x => classes(x, selector.slice(1))); }
   set textContent(text) { this.children = [text]; }
   get textContent() { return this.children.map(x => x instanceof Element ? x.textContent : x).filter(Boolean).join(' '); }
 }
 
+const streams = [];
+class Source {
+  constructor(url) { this.url = new URL(url, location.origin); this.handlers = {}; streams.push(this); }
+  addEventListener(name, handler) { this.handlers[name] = handler; }
+  emit(name, value) { this.handlers[name]({data: JSON.stringify(value)}); }
+  close() { this.closed = true; }
+}
+
 const body = new Element('body');
-const document = {body, documentElement: {}, createElement: tag => new Element(tag),
-  createElementNS: (_, tag) => new Element(tag), querySelector: tag => new Element(tag),
-  querySelectorAll: () => body.find(x => x.tag === 'dialog' && x.open)};
+const appRoot = new Element('div');
+const nodes = {'#app': appRoot, '#alerts': new Element('div'), '#skip': new Element('a')};
+const document = Object.assign(new Element('document'), {body, documentElement: {}, cookie: '',
+  createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+  querySelector: tag => nodes[tag], querySelectorAll: () => body.find(x => x.tag === 'dialog' && x.open)});
+const location = {origin: 'https://shield.example.test', protocol: 'https:', pathname: '/traffic'};
 const peer = '18.143.235.216';
 let blockDisabled = '';
 const writes = [];
-const ctx = vm.createContext({document, Node: Element, window: {addEventListener() {}},
-  setInterval() {}, setTimeout() {}, configureAPI() {},
-  request: async route => ({diagnose: {country: 'SG', block_disabled: blockDisabled, layers: []},
-    search: {items: []}, priors: {ban: 1, fail2ban: 3}})[route],
-  write: async (method, payload) => writes.push(JSON.stringify({method, payload})),
+let milliseconds = 0;
+const calls = [];
+const ctx = vm.createContext({document, Node: Element, window: new Element('window'), location,
+  URL, URLSearchParams, EventSource: Source, performance: {now: () => milliseconds},
+  setInterval() {}, setTimeout() {}, clearTimeout() {},
+  fetch: async (url, options) => {
+    const route = url.pathname.slice(5);
+    calls.push(url);
+    if (route.startsWith('operations/')) {
+      assert.equal(options.headers['X-Shield-Step-Up'], 'initial-grant');
+      writes.push({method: route.slice(11), payload: JSON.parse(options.body)});
+    }
+    const data = {
+      'auth/2fa': {csrf: 'csrf', ...(route === 'auth/2fa' && !JSON.parse(options.body).recovery
+        ? {step_up: 'initial-grant', step_up_expires: 1780646700, step_up_ttl_seconds: 300} : {})},
+      diagnose: {country: 'SG', block_disabled: blockDisabled, layers: []},
+      search: {items: []}, overview: {db_bytes: 0, quota_bytes: 1024}, priors: {ban: 1, fail2ban: 3},
+    }[route];
+    return {ok: true, json: async () => ({ok: true, data})};
+  },
 });
 const i18n = fs.readFileSync('i18n.js', 'utf8').replace(/^export /gm, '');
+const api = fs.readFileSync('api.js', 'utf8').replace(/^export /gm, '');
 const app = fs.readFileSync('app.js', 'utf8').replace(/^import .*;\n/gm, '').replace(/void start\(\);\s*$/, '');
-vm.runInContext(i18n + '\n' + app, ctx);
+vm.runInContext(i18n + '\n' + api + '\n' + app, ctx);
 const run = code => vm.runInContext(code, ctx);
 const classes = (node, name) => (node.attrs.class || '').split(' ').includes(name);
 const settle = () => new Promise(resolve => setImmediate(resolve));
+const control = label => appRoot.find(x => x.tag === 'button' && x.textContent === label)[0];
+const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound').at(-1);
 
 (async () => {
+  run('state.enrolled = true; render()');
+  let password = appRoot.find(x => x.tag === 'input' && x.attrs.type === 'password')[0];
+  assert.ok(appRoot.textContent.includes('管理员密码'));
+  assert.equal(password.attrs.placeholder, '请输入密码');
+  assert.equal(password.attrs.minlength, undefined);
+  assert.doesNotMatch(appRoot.textContent, /至少\s*8|8\s*位/);
+  run('toggleLanguage(); render()');
+  password = appRoot.find(x => x.tag === 'input' && x.attrs.type === 'password')[0];
+  assert.ok(appRoot.textContent.includes('Admin password'));
+  assert.equal(password.attrs.placeholder, 'Enter password');
+  assert.doesNotMatch(appRoot.textContent, /at least 8/i);
+  run('toggleLanguage()');
+  await run("signIn('challenge', '123456', false)");
+  run('startSession()');
+  const timer = appRoot.querySelector('.window-button');
+  assert.equal(timer.textContent, '2FA 安全窗 05:00');
+  assert.ok(timer['is-unlocked']);
+  assert.equal(inbound().url.searchParams.get('sources'), 'npm,ssh,sui,f2b,fw,cpa,derp');
+  assert.ok(control('核心入站实时流（不落库）'));
+  assert.ok(control('30 天访问记录（入库）'));
+  inbound().emit('open');
+  inbound().emit('sources', ['ssh', 'npm']);
+  assert.match(appRoot.querySelector('.inbound-online').textContent, /正在监听：SSH · NPMplus/);
+  const record = {ts: 1780646400, peer, country: 'SG', source: 'ssh', severity: 'deny',
+    badge: 'DENY', is_deny: true, summary: 'Failed password [REDACTED]'};
+  inbound().emit('inbound', record);
+  const row = appRoot.querySelector('.inbound-row');
+  assert.ok(row.textContent.includes('🇸🇬 SG'));
+  assert.ok(row.textContent.includes(record.summary));
+  assert.equal(row.querySelector('.red').textContent, 'DENY');
+  await row.querySelector('.ip-button').fire('click');
+  await settle();
+  const inboundDrawer = document.querySelectorAll()[0];
+  assert.equal(inboundDrawer.querySelectorAll('.layer').length, 5);
+  inboundDrawer.close();
+  for (let i = 0; i < 306; i++) inbound().emit('inbound', {...record, summary: 'Event ' + i});
+  assert.equal(appRoot.querySelectorAll('.inbound-row').length, 300);
+  assert.equal(appRoot.querySelectorAll('.inbound-summary').at(-1).textContent, 'Event 6');
+  await control('清空屏幕').fire('click');
+  assert.equal(appRoot.querySelectorAll('.inbound-row').length, 0);
+  let previous = inbound();
+  await control('暂停').fire('click');
+  assert.ok(previous.closed);
+  await control('继续').fire('click');
+  assert.equal(inbound().closed, undefined);
+  previous = inbound();
+  await control('仅看拦截').fire('click');
+  assert.ok(previous.closed);
+  assert.equal(inbound().url.searchParams.get('deny_only'), 'true');
+  const ipField = appRoot.find(x => x.attrs.placeholder === '筛选来源 IP')[0];
+  ipField.value = '2001:db8::1';
+  await ipField.parent.fire('submit');
+  assert.equal(inbound().url.searchParams.get('ip'), ipField.value);
+  previous = inbound();
+  await control('NPMplus').fire('click');
+  assert.ok(previous.closed);
+  assert.equal(inbound().url.searchParams.get('sources'), 'ssh,sui,f2b,fw,cpa,derp');
+  previous = inbound();
+  document.hidden = true;
+  await document.fire('visibilitychange');
+  assert.ok(previous.closed);
+  document.hidden = false;
+  await document.fire('visibilitychange');
+  assert.equal(inbound().closed, undefined);
+  previous = inbound();
+  await control('30 天访问记录（入库）').fire('click');
+  assert.ok(previous.closed);
+  assert.ok(calls.some(url => url.pathname === '/api/search' && url.searchParams.has('start')));
+  await control('核心入站实时流（不落库）').fire('click');
+  previous = inbound();
+  location.pathname = '/audit';
+  run('render()');
+  assert.ok(previous.closed);
   const feed = run(`accessList(['unban', 'found'].map(reason => ({ip: '${peer}', service: 'fail2ban',
                            country: 'SG', reason, blocked: false, last_seen: 1780646400})))`);
   assert.equal(feed.find(x => classes(x, 'country-badge')).length, 4);
@@ -1212,7 +1493,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   const confirm = document.querySelectorAll().at(-1);
   await confirm.find(x => x.tag === 'button' && classes(x, 'danger'))[0].fire('click');
   await clicking;
-  assert.deepEqual(writes.map(JSON.parse), [{method: 'blacklist.add', payload: {source: peer, note: 'shield-diagnose-permanent'}}]);
+  assert.deepEqual(writes, [{method: 'blacklist.add', payload: {source: peer, note: 'shield-diagnose-permanent'}}]);
   for (const [reason, hint] of [['allowlisted', '有效白名单'], ['protected', '此来源受保护']]) {
     blockDisabled = reason;
     run(`diagnose('${peer}')`);
@@ -1221,6 +1502,14 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
     assert.ok(protectedDrawer.find(x => x.tag === 'button' && x.textContent === '永久拉黑')[0].disabled);
     assert.ok(protectedDrawer.textContent.includes(hint));
   }
+  milliseconds = 300000;
+  assert.equal(run('secondsLeft()'), 0);
+  await run("signIn('challenge', 'recovery', true)");
+  assert.equal(run('secondsLeft()'), 0);
+  const css = fs.readFileSync('styles.css', 'utf8');
+  assert.match(css, /html,\s*body\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*overflow-x:\s*clip/);
+  assert.match(css, /#app,\s*\.screen,\s*\.topbar,\s*\.panel\s*\{[^}]*min-width:\s*0/);
+  assert.doesNotMatch(css, /\.chips\s*\{[^}]*margin-right:\s*-/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run([node, "-"], input=script, cwd=ROOT / WEB_ROOT, capture_output=True,
@@ -1360,6 +1649,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
             os.umask(previous)
 
     def test_gateway_template_routing_and_guard_logging(self):
+        self.assertIn("live_inbound.py", lifecycle.PYTHON_FILES)
         templates = ROOT / "templates/srv"
         guard = (templates / "nginx-snippets/admin-shield-guard.conf").read_text()
         self.assertIn('if ($vpskit_peer = "__SUI_NET_IP__")', guard)
@@ -1370,7 +1660,8 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
         self.assertNotIn("$http_x_forwarded_for", guard)
         self.assertNotIn("$remote_addr", guard)
         locations = dict(re.findall(r"^location ([^\n]+) \{\n(.*?)\n\}", guard, re.M | re.S))
-        self.assertEqual(list(locations), ["~ ^/", "= /api/events", "= /api/stream"])
+        self.assertEqual(list(locations), ["~ ^/", "= /api/events", "= /api/stream", "= /api/live-inbound"])
+        self.assertIn("proxy_ignore_client_abort off;", locations["= /api/live-inbound"])
         self.assertNotIn("location / {", guard)
         for scope, block in locations.items():
             for directive in ("proxy_pass http://unix:/run/vpskit-shield-http/http.sock;",
@@ -1420,6 +1711,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
             good.replace('    return 444;', '    # return 444;'),
             good.replace('    proxy_pass ', '    # proxy_pass '),
             good.replace('/run/vpskit-shield-http/http.sock;', '/run/other.sock;'),
+            good.replace('location = /api/live-inbound', 'location = /api/old-live'),
         ):
             with self.subTest(broken=broken):
                 guard.write_text(broken)

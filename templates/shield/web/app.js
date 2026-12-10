@@ -1,5 +1,5 @@
 import { t, locale, toggleLanguage, number, percent, clock, stamp, gib } from './i18n.js';
-import { configureAPI, request, write, signIn, unlock, lock, ensureWindow, secondsLeft, resetCredentials, subscribe } from './api.js';
+import { configureAPI, request, write, signIn, unlock, lock, ensureWindow, secondsLeft, resetCredentials, subscribe, subscribeInbound } from './api.js';
 import { trendChart } from './charts.js';
 
 const root = document.querySelector('#app');
@@ -11,11 +11,15 @@ const services = ['vaultwarden', 'cpa-api', 'filebrowser', 'subboost', 's-ui', '
   'dockge', 'npmplus', 'cpa-admin', 'cpa', 's-ui-sub', 'derper', 'warp', 'vpskit-shield',
   'firewall', 'fail2ban', 'fallback', 'custom', 'unknown'];
 const pools = ['guard', 'scan', 'proxy', 'portscan', 'recidive', 'ssh'];
+const coreInbound = ['npm', 'ssh', 'sui', 'f2b', 'fw', 'cpa', 'derp'];
+const extraInbound = ['filebrowser', 'subboost', 'vaultwarden', 'dockge', 'komari', 'cpa-keeper'];
+const maxInboundRows = 300;
 const categories = { '444': 'red', '451': 'amber', '401-403': 'blue', reality: 'violet', 'ssh-portscan': 'teal', other: 'muted' };
 const enrollmentCommand = 'sudo vpskit --shield ssh enroll';
 const state = {
   authenticated: false, enrolled: null, challenge: null, recovery: false, stream: 'connecting',
-  overviewWindow: '24h', traffic: { mode: 'live', ip: '', service: '', access: '' },
+  overviewWindow: '24h', trafficMode: 'inbound', traffic: { mode: '30d', ip: '', service: '', access: '' },
+  inbound: { sources: new Set(coreInbound), ip: '', denyOnly: false, paused: false },
   radar: { mode: 'dynamic', pool: 'all', search: '' },
 };
 let main;
@@ -406,7 +410,7 @@ function loginLayout() {
     card.append(div('enrollment', text('h2', t('enrollment')), text('p', t('enrollmentHint')), command(enrollmentCommand),
       button(t('checkEnrollment'), checkEnrollment, { kind: 'button wide', glyph: 'refresh' })));
   } else {
-    const password = input({ type: 'password', minlength: 8, maxlength: 1024, autocomplete: 'current-password',
+    const password = input({ type: 'password', maxlength: 1024, autocomplete: 'current-password',
       required: true, placeholder: t('passwordHint') });
     const verifier = otp();
     const recoveryCode = input({ type: 'text', required: true, maxlength: 32, autocomplete: 'off',
@@ -703,6 +707,141 @@ function overview(container) {
 }
 
 function traffic(container) {
+  const controls = segments([['inbound', 'inboundLive'], ['history', 'trafficRecords']], state.trafficMode,
+    (mode) => { if (state.trafficMode !== mode) { state.trafficMode = mode; render(); } },
+    t('trafficMode'), 'traffic-modes');
+  container.append(titleBlock('traffic'), controls);
+  if (state.trafficMode === 'inbound') inboundTraffic(container);
+  else trafficHistory(container);
+}
+
+function inboundName(source) {
+  const label = t('inbound.' + source);
+  return label === 'inbound.' + source ? serviceName(source) : label;
+}
+
+function inboundRow(row) {
+  const tone = { ok: 'teal', info: 'blue', warn: 'amber', deny: 'red' }[row.severity] || 'muted';
+  return element('article', { class: 'inbound-row' },
+    div('inbound-meta', code(clock(row.ts)), badge(inboundName(row.source), 'muted'),
+      badge(row.badge.trim(), tone), sourceWithCountry(row.peer ? ipButton(row.peer) : code('—'), row.country)),
+    text('p', row.summary, 'inbound-summary'));
+}
+
+function validInboundIP(value) {
+  if (!value) return true;
+  if (!value.includes(':')) {
+    const parts = value.split('.');
+    return parts.length === 4 && parts.every((part) => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255);
+  }
+  if (!/^[a-f0-9:.]{2,45}$/i.test(value)) return false;
+  try { return Boolean(new URL(location.protocol + '//[' + value + ']/').hostname); } catch { return false; }
+}
+
+function inboundTraffic(container) {
+  const filter = state.inbound;
+  const online = element('p', { class: 'inbound-online', role: 'status' });
+  const rows = div('inbound-list');
+  const waiting = div('inbound-wait', empty('inboundEmpty'));
+  const error = element('p', { class: 'form-error', role: 'alert' });
+  let closeInbound;
+  let liveSources = [];
+  let streamStatus = 'connecting';
+  let hasSources = false;
+
+  function showStatus() {
+    let message = t(streamStatus);
+    if (streamStatus === 'live' && hasSources) {
+      const labels = liveSources.map(inboundName).join(' · ');
+      message = labels ? t('inboundOnline', { sources: labels }) : t('inboundOffline');
+    }
+    online.replaceChildren(dot(streamStatus === 'live' && liveSources.length ? 'teal' : 'amber'), message);
+  }
+
+  function disconnect() {
+    closeInbound?.();
+    closeInbound = undefined;
+    liveSources = [];
+    hasSources = false;
+  }
+
+  function connect() {
+    disconnect();
+    if (filter.paused || document.hidden || !filter.sources.size) {
+      streamStatus = !filter.sources.size ? 'inboundChoose' : 'inboundPaused';
+      showStatus();
+      return;
+    }
+    closeInbound = subscribeInbound({
+      sources: [...filter.sources], ip: filter.ip, denyOnly: filter.denyOnly,
+      onStatus: (value) => { streamStatus = value; if (value !== 'live') hasSources = false; showStatus(); },
+      onSources: (sources) => { liveSources = sources; hasSources = true; showStatus(); },
+      onInbound: (row) => {
+        waiting.hidden = true;
+        rows.prepend(inboundRow(row));
+        if (rows.childElementCount > maxInboundRows) rows.lastElementChild.remove();
+      },
+    });
+  }
+
+  function clear() {
+    rows.replaceChildren();
+    waiting.hidden = false;
+  }
+
+  const change = () => { clear(); connect(); };
+  const sourcePicker = element('div', { class: 'inbound-sources', role: 'group', 'aria-label': t('inboundSources') },
+    [...coreInbound, ...extraInbound].map((source) => {
+      const control = button(inboundName(source), () => {
+        if (filter.sources.has(source)) filter.sources.delete(source);
+        else filter.sources.add(source);
+        control.setAttribute('aria-pressed', filter.sources.has(source));
+        change();
+      }, { kind: 'segment' });
+      control.setAttribute('aria-pressed', filter.sources.has(source));
+      return control;
+    }));
+  const ip = searchForm(t('inboundIP'), filter.ip, (value) => {
+    error.textContent = validInboundIP(value) ? '' : t('inboundIPError');
+    if (!error.textContent && filter.ip !== value) {
+      filter.ip = value;
+      change();
+    }
+  });
+  const denied = button(t('blockedOnly'), () => {
+    filter.denyOnly = !filter.denyOnly;
+    denied.setAttribute('aria-pressed', filter.denyOnly);
+    change();
+  }, { kind: 'segment' });
+  denied.setAttribute('aria-pressed', filter.denyOnly);
+  const pause = button('', () => {
+    filter.paused = !filter.paused;
+    showPause();
+    connect();
+  });
+  function showPause() {
+    const label = t(filter.paused ? 'inboundResume' : 'inboundPause');
+    pause.setAttribute('aria-label', label);
+    pause.textContent = label;
+  }
+  showPause();
+  container.append(panel('inboundLive', div('', div('traffic-filters',
+    sourcePicker, div('inbound-filters', ip, denied, pause, button(t('inboundClear'), clear)),
+    error, online), waiting, rows), { glyph: 'traffic' }));
+  const resumeVisible = () => { if (document.hidden || !closeInbound) connect(); };
+  document.addEventListener('visibilitychange', resumeVisible);
+  window.addEventListener('pagehide', disconnect);
+  window.addEventListener('pageshow', resumeVisible);
+  screenCleanups.push(() => {
+    disconnect();
+    document.removeEventListener('visibilitychange', resumeVisible);
+    window.removeEventListener('pagehide', disconnect);
+    window.removeEventListener('pageshow', resumeVisible);
+  });
+  connect();
+}
+
+function trafficHistory(container) {
   const filter = state.traffic;
   const controls = segments([['live', 'liveSSE'], ...windows.slice(0, 2), ['30d', 'all30']], filter.mode,
     (mode) => { filter.mode = mode; render(); }, t('period'), 'period');
@@ -722,9 +861,9 @@ function traffic(container) {
       (value) => choose('access', value), t('status'), 'choice')),
   segments([['', 'all'], ...services.map((service) => [service, 'service.' + service])], filter.service,
     (value) => choose('service', value), t('service'), 'chips'));
-  container.append(titleBlock('traffic', controls),
-    panel(filter.mode === 'live' ? 'liveFeed' : 'trafficRecords', div('', query, rows, footer),
-      { glyph: 'traffic', accessory: filter.mode === 'live' ? streamBadge() : null }), quota);
+  query.prepend(controls);
+  container.append(panel('trafficRecords', div('', query, rows, footer),
+    { glyph: 'traffic', accessory: filter.mode === 'live' ? streamBadge() : null }), quota);
 
   function drawRows() {
     rows.replaceChildren(accessList(dataRows, {
@@ -1004,6 +1143,7 @@ function diagnose(ip) {
     } finally { control.disabled = false; }
   };
   const fullHistory = button(t('all30'), () => {
+    state.trafficMode = 'history';
     state.traffic = { mode: '30d', ip, service: '', access: '' };
     dialog.close();
     go('traffic');

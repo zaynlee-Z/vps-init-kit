@@ -419,6 +419,11 @@ class PolicyTests(unittest.TestCase):
             if f.name == "admin-shield-guard.conf":
                 allow = "$admin_shield_allowed"
                 self.assertIn('if ($ssl_server_name != "ops-kit.__SRV_DOMAIN__") { return 421; }', s)
+                self.assertTrue(edge_cli.shield_lifecycle.live_sse_location(s))
+                location = s.split("location = /api/live-inbound {", 1)[1].split("}", 1)[0]
+                for option in ("proxy_buffering off;", "proxy_cache off;", "proxy_read_timeout 3600s;",
+                               "proxy_ignore_client_abort off;"):
+                    self.assertIn(option, location)
             else:
                 allow = "$admin_rescue_allowed"
                 self.assertNotIn("$ssl_server_name", s)
