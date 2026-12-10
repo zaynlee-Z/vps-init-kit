@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS subnet_daily (
 CREATE TABLE IF NOT EXISTS event_state (
     name TEXT PRIMARY KEY, value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fail2ban_bans (
+    packed BLOB NOT NULL, ts INTEGER NOT NULL, hits INTEGER NOT NULL,
+    PRIMARY KEY(packed, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS fail2ban_bans_time ON fail2ban_bans(ts);
 """
 for table in ("hourly", "daily"):
     SCHEMA += f"""
@@ -245,6 +250,7 @@ class Store:
         recent = []
         pulses = {}
         subnets = Counter()
+        bans = Counter()
         rollups = {"hourly": Counter(), "daily": Counter()}
         denied = {"hourly": Counter(), "daily": Counter()}
         for event in events:
@@ -253,6 +259,8 @@ class Store:
             dims = tuple(getattr(event, k) for k in DIMENSIONS)
             if event.blocked and event.status != 451 and addr.version == 4 and event.ts >= now - 90 * DAY:
                 subnets[(event.ts // DAY * DAY, addr.packed[:3], mitigation(event.reason))] += 1
+            if event.ts >= now - 90 * DAY and event.service == "fail2ban" and event.reason == "ban" and event.blocked:
+                bans[(addr.packed, event.ts)] += 1
             for table, span, days in (("hourly", 3600, 30), ("daily", DAY, 90)):
                 if event.ts >= now - days * DAY:
                     key = (event.ts // span * span, *dims)
@@ -279,6 +287,7 @@ class Store:
             raise sqlite3.OperationalError("Shield storage hard limit reached")
         with self.db:
             self._initialize_subnets(now)
+            self._initialize_fail2ban_bans(now)
             self.db.executemany(
                 """INSERT INTO events
                    (pulse,first_seen,last_seen,ip,packed,source,service,site_role,method,status,
@@ -298,6 +307,10 @@ class Store:
             self.db.executemany(
                 "INSERT INTO subnet_daily VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET hits=hits+excluded.hits",
                 [(*key, count) for key, count in subnets.items()],
+            )
+            self.db.executemany(
+                "INSERT INTO fail2ban_bans VALUES (?,?,?) ON CONFLICT DO UPDATE SET hits=hits+excluded.hits",
+                [(*key, count) for key, count in bans.items()],
             )
             self.db.executemany(
                 """INSERT INTO cursors VALUES (?,?,?,?,?,?)
@@ -335,11 +348,37 @@ class Store:
     def usage(self):
         return database_usage(self.path)
 
+    def _initialize_fail2ban_bans(self, now):
+        if self.db.execute("INSERT OR IGNORE INTO event_state VALUES ('fail2ban_bans_since',?)", (now,)).rowcount:
+            self.db.execute(
+                """INSERT INTO fail2ban_bans
+                   SELECT packed,last_seen,sum(hits) FROM events
+                   WHERE service='fail2ban' AND reason='ban' AND blocked=1 AND last_seen>=?
+                   GROUP BY packed,last_seen""",
+                (now - 90 * DAY,),
+            )
+
+    @serialized
+    def fail2ban_priors(self, target):
+        net = network(target)
+        if net.num_addresses != 1:
+            raise ValueError("expected one IP address")
+        now = int(self.clock())
+        with self.db:
+            self._initialize_fail2ban_bans(now)
+        return self.db.execute(
+            "SELECT coalesce(sum(hits),0) FROM fail2ban_bans WHERE packed=? AND ts BETWEEN ? AND ?",
+            (net.network_address.packed, now - 90 * DAY, now),
+        ).fetchone()[0]
+
     @serialized
     def maintain(self, *, batch=1000, batches=16):
         now = int(self.clock())
         if batch < 1 or batches < 1:
             raise ValueError("invalid cleanup batch")
+        with self.db:
+            self._initialize_fail2ban_bans(now)
+            self.db.execute("DELETE FROM fail2ban_bans WHERE ts<?", (now - 90 * DAY,))
         for _ in range(batches):
             with self.db:
                 removed = self.db.execute(

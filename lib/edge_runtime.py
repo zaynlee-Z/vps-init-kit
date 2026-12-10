@@ -25,6 +25,7 @@ from edge_access_log import (
     LEGACY_FORMAT, NPM_LOG_DIR, SERVICE_FORMAT, SERVICE_SLUG, access_log_time, discover_npm_logs,
     log_rotations, parse_access_log,
 )
+from safe_paths import absolute_parts, directory
 from ssh_whitelist import host_networks, peer_address, ssh_peers
 from srv_admin_bind import check_binding
 from edge_policy import (
@@ -152,8 +153,11 @@ NPM_PROTOCOL_LOG = re.compile(
 )
 F2B_BAN_LOG = re.compile(
     r"^(?P<time>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?)\s+"
-    r".*?\bNOTICE\s+\[[^\]]+\]\s+(?:Restore\s+)?Ban\s+(?P<ip>[\da-fA-F:.]+)\s*$"
+    r"fail2ban\.actions\s+\[\d+\]:\s+NOTICE\s+\[(?P<jail>[^\]]+)\]\s+"
+    r"(?P<restored>Restore\s+)?Ban\s+(?P<ip>[\da-fA-F:.]+)\s*$"
 )
+REPEAT_BAN_HOURS = 7 * 24
+REPEAT_BAN_NOTE = "auto:repeat-ban("
 
 
 def in_networks(addr, nets):
@@ -383,7 +387,6 @@ class Edge:
             (self.ops, 0o700),
             (self.base, 0o755),
             (self.ng, 0o755),
-            (self.databases, 0o755),
             (self.state, 0o700),
             (self.nftdir, 0o700),
             (self.ng / BOOT, 0o755),
@@ -391,6 +394,9 @@ class Edge:
             path.mkdir(mode=mode, parents=True, exist_ok=True)
             if path != self.ops:
                 path.chmod(mode)
+        with directory(absolute_parts(str(self.databases)), create=True) as fd:
+            require(os.fstat(fd).st_uid == os.geteuid(), "unexpected GeoIP directory owner")
+            os.fchmod(fd, 0o755)
         for name in ("source-whitelist.conf", "source-blacklist.conf", "geo-deny-countries.conf"):
             p = self.ops / name
             require(not p.is_symlink(), f"{name}: expected a private regular file")
@@ -1265,8 +1271,7 @@ http {
                 raise ValueError("cannot verify source whitelist for automatic blacklist") from None
             return []
 
-    def shield_block_check(self, caller, *, require_access_logs=False):
-        """Collect authoritative protections once for a Shield publication."""
+    def shield_protected_sources(self, caller):
         c = self.conf()
         networks = [*PROTECTED, *self.protected(c), ip.ip_network(c["bridge_gateway"]), ip.ip_network(caller)]
         records = whitelist((self.ops / "source-whitelist.conf").read_text())
@@ -1279,6 +1284,11 @@ http {
         allowed, _, _ = memberships(records, {}, time.time(), c["bridge_gateway"], lookup=strict_lookup)
         networks.extend(map(ip.ip_network, allowed))
         networks.extend(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=True)))
+        return networks
+
+    def shield_block_check(self, caller, *, require_access_logs=False):
+        """Collect authoritative protections once for a Shield publication."""
+        networks = self.shield_protected_sources(caller)
         intel = self._collect_security_intel(hours=24, require_access_logs=require_access_logs)
         networks.extend(intel["hard_safe_nets"])
         verified = False
@@ -1359,7 +1369,7 @@ http {
         cooldown = self.state / "auto-unbanned.json"
         cooldown_previous = cooldown.read_bytes() if name == "source-blacklist.conf" and cooldown.exists() else None
         try:
-            action()
+            return action()
         except (RuntimeError, OSError, ValueError):
             if not path.exists() or path.read_bytes() != previous:
                 atomic(path, previous)
@@ -1478,14 +1488,19 @@ http {
         target = blacklist(source)[0]["source"]
         target_net = ip.ip_network(target)
         removed = {target}
-        if op == "del" and not any(r["source"] == target for r in records):
-            now = time.time()
-            removed = {
-                r["source"] for r in records
-                if target_net.num_addresses == 1
-                and (r["expiry"] is None or r["expiry"] > now)
-                and target_net.network_address in ip.ip_network(r["source"])
-            }
+        if op == "del":
+            exact = any(r["source"] == target for r in records)
+            if not exact:
+                removed.clear()
+            if target_net.num_addresses == 1:
+                now = time.time()
+                for line in raw.splitlines():
+                    body, _, comment = line.partition("#")
+                    if body.strip() and (not exact or comment.strip().startswith("auto-")):
+                        rec = blacklist(body)[0]
+                        if ((rec["expiry"] is None or rec["expiry"] > now)
+                                and target_net.network_address in ip.ip_network(rec["source"])):
+                            removed.add(rec["source"])
             require(removed, f"{target}: not in blacklist")
         kept = []
         for line in raw.splitlines():
@@ -1541,8 +1556,11 @@ http {
             require(not (self.state / "rollback.json").exists(), "edge rolling back")
             blocks = self.sync_blacklist()
             print(f"blacklist synced ({len(blocks)} active entries)")
+            if (op == "del" and target_net.num_addresses == 1
+                    and any(r["source"] == target and r["expiry"] is None for r in records)):
+                self._unban_locked(str(target_net.network_address), strict=True, clear_blacklist=False)
 
-    def _collect_security_intel(self, *, hours=24, require_access_logs=False):
+    def _collect_security_intel(self, *, hours=24, require_access_logs=False, repeat_window=False):
         require(hours > 0, "hours must be positive")
         if require_access_logs:
             try:
@@ -1563,6 +1581,8 @@ http {
         now = time.time()
         hard_safe.update(self._active_auto_unbanned(now))
         cutoff = now - hours * 3600
+        safety_hours = max(hours, 24)
+        repeat_cutoff = now - REPEAT_BAN_HOURS * 3600
         since = f"{hours} hours ago"
         existing_bl = []
         with contextlib.suppress(ValueError, OSError):
@@ -1572,6 +1592,7 @@ http {
             ]
 
         active_safe = set()
+        repeat_safe = set()
         by_ip = defaultdict(Counter)
 
         def record(value, tag):
@@ -1579,10 +1600,13 @@ http {
             if addr is not None:
                 by_ip[addr][tag] += 1
 
-        def mark_safe(value):
+        def mark_safe(value, *, recent=True):
             addr = peer_address(value)
             if addr is not None and not addr.is_loopback:
-                active_safe.add(addr)
+                if recent:
+                    active_safe.add(addr)
+                if repeat_window:
+                    repeat_safe.add(addr)
 
         def journal(*args, required=False, window=since):
             try:
@@ -1635,12 +1659,18 @@ http {
 
         ssh_logs = ("-t", "sshd", "-t", "sshd-session")
         events = journal(*ssh_logs, required=require_access_logs)
-        recent_ssh = events if hours >= 24 else journal(*ssh_logs, required=require_access_logs, window="24 hours ago")
+        recent_ssh = events if hours == safety_hours else journal(
+            *ssh_logs, required=require_access_logs, window=f"{safety_hours} hours ago")
         for line in recent_ssh:
             if line.lstrip().startswith("Accepted "):
                 match = re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I)
                 if match:
                     mark_safe(match[1])
+        if repeat_window and safety_hours < REPEAT_BAN_HOURS:
+            for line in journal(*ssh_logs, required=True, window=f"{REPEAT_BAN_HOURS} hours ago"):
+                if line.lstrip().startswith("Accepted "):
+                    if match := re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I):
+                        mark_safe(match[1], recent=False)
         for line in events:
             if line.lstrip().startswith("Accepted "):
                 continue
@@ -1662,18 +1692,20 @@ http {
                     mark_safe(match[1])
 
         access_window_complete = True
-        access_cutoff = min(cutoff, now - 24 * 3600)
+        access_cutoff = now - safety_hours * 3600
         log_dir = self.root / NPM_LOG_DIR
         npm_logs, gaps = discover_npm_logs(log_dir)
         primary = log_dir / "access.log"
         npm_logs.setdefault(primary, "npm")
         if gaps.get("unreadable_npm_directory") or gaps.get("uncovered_npm_access_files"):
             access_window_complete = False
+        repeat_window_complete = access_window_complete
+        earliest_access = min(access_cutoff, repeat_cutoff) if repeat_window else access_cutoff
         for path, source in npm_logs.items():
             if source == "npm-error":
                 continue
             for line in log_lines(path, required=require_access_logs, optional=path != primary,
-                                  earliest=access_cutoff):
+                                  earliest=earliest_access):
                 line = line.rstrip()
                 if not line:
                     continue
@@ -1685,19 +1717,24 @@ http {
                 with contextlib.suppress(ValueError, OverflowError):
                     if when is not None:
                         logged = when.timestamp()
-                if logged is not None and logged < access_cutoff:
+                if logged is not None and logged < earliest_access:
                     continue
+                recent = logged is None or logged >= access_cutoff
                 peer = peer_address(access.ip) if access else None
                 if peer is None:
                     # The record could describe a successful request from any subnet.
-                    access_window_complete = False
+                    if recent:
+                        access_window_complete = False
+                    repeat_window_complete = False
                     continue
                 status = access.status
                 if status is None:
-                    hard_safe.add(ip.ip_network(peer))
+                    mark_safe(str(peer), recent=False)
+                    if recent:
+                        hard_safe.add(ip.ip_network(peer))
                     continue
                 if 200 <= status < 400:
-                    mark_safe(str(peer))
+                    mark_safe(str(peer), recent=recent)
                     continue
                 if not access.redacted_format or logged is None or logged < cutoff:
                     continue
@@ -1725,12 +1762,23 @@ http {
                             if logged.timestamp() >= cutoff:
                                 record(match["ip"], "tls")
 
-        for line in log_lines("var/log/fail2ban.log", follow_symlinks=True):
+        recent_bans = Counter()
+        seen_bans = set()
+        for line in log_lines("var/log/fail2ban.log", follow_symlinks=True,
+                              earliest=min(cutoff, repeat_cutoff) if repeat_window else cutoff):
             match = F2B_BAN_LOG.search(line)
             if match:
                 with contextlib.suppress(ValueError):
-                    if datetime.fromisoformat(match["time"]).timestamp() >= cutoff:
+                    logged = datetime.fromisoformat(match["time"]).timestamp()
+                    if logged >= cutoff:
                         record(match["ip"], "f2b")
+                    # The recidive jail derives its bans from the same records.
+                    if (repeat_window and repeat_cutoff <= logged <= now and not match["restored"]
+                            and match["jail"] != "vpskit-recidive" and (addr := peer_address(match["ip"]))):
+                        key = (addr, logged)
+                        if key not in seen_bans:
+                            seen_bans.add(key)
+                            recent_bans[addr] += 1
 
         return dict(
             hard_safe_nets=hard_safe,
@@ -1739,6 +1787,9 @@ http {
             existing_bl=existing_bl,
             existing_bl_nets=[ip.ip_network(net) for net in existing_bl],
             events=by_ip,
+            recent_bans=recent_bans,
+            repeat_safe_ips=repeat_safe,
+            repeat_window_complete=repeat_window_complete,
         )
 
     def _subnet_suggestions(self, intel, min_ips):
@@ -1903,12 +1954,16 @@ http {
         return result
 
     def bl_auto(self, *, hours=24, min_ips=4, days=30, max_add=20, dry_run=False, include_ips=True,
-                source=None, candidate_check=None):
-        require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0, "invalid auto-blacklist parameters")
+                repeat_bans=3, source=None, candidate_check=None):
+        require(hours > 0 and min_ips > 0 and days >= 0 and max_add > 0 and repeat_bans >= 0,
+                "invalid auto-blacklist parameters")
         require(dry_run or not (self.state / "rollback.json").exists(), "edge rolling back")
-        intel = self._collect_security_intel(hours=hours, require_access_logs=True)
+        promote = include_ips and source is None and repeat_bans > 0
+        intel = self._collect_security_intel(hours=hours, require_access_logs=True, repeat_window=promote)
         if not intel["access_window_complete"]:
             print("WARN 访问日志回溯窗口中存在无法识别来源的记录，本轮跳过新增自动拉黑。")
+        elif promote and not intel["repeat_window_complete"]:
+            print("WARN 7 天访问日志回溯窗口中存在无法识别来源的记录，本轮跳过累犯永久拉黑。")
         ranked = self._subnet_suggestions(intel, min_ips)
         if source is not None:
             ranked = [row for row in ranked if row["cidr"] == source]
@@ -1921,6 +1976,9 @@ http {
         pruned = 0
         existing_sources = set()
         active_nets = []
+        replaceable = defaultdict(list)
+        reserved = set()
+        manual_nets = []
         for line in raw.splitlines():
             body, _, comment = line.partition("#")
             body_s = body.strip()
@@ -1937,7 +1995,14 @@ http {
                 continue
             existing_sources.add(rec["source"])
             if rec["expiry"] is None or rec["expiry"] > now:
-                active_nets.append(ip.ip_network(rec["source"]))
+                net = ip.ip_network(rec["source"])
+                active_nets.append(net)
+                if not comment.strip().startswith(("auto-", REPEAT_BAN_NOTE)):
+                    manual_nets.append(net)
+            if rec["expiry"] is not None and comment.strip().startswith("auto-ip-"):
+                replaceable[rec["source"]].append(line)
+            else:
+                reserved.add(rec["source"])
             kept.append(line)
 
         exp_part = ""
@@ -1962,7 +2027,28 @@ http {
                 break
 
         subnet_count = len(added)
+        promoted = 0
+        replaced = set()
+        if promote and intel["repeat_window_complete"]:
+            excluded = [*intel["hard_safe_nets"], *manual_nets]
+            for addr, count in sorted(intel["recent_bans"].items(), key=lambda item: (-item[1], item[0].version, item[0])):
+                if count < repeat_bans or promoted == max_add:
+                    break
+                target = ip.ip_network(addr)
+                if (str(target) in reserved or addr in intel["repeat_safe_ips"]
+                        or not is_global_unicast(addr) or in_networks(addr, excluded)
+                        or (candidate_check is not None and not candidate_check(target))):
+                    continue
+                entry = f"{addr} # {REPEAT_BAN_NOTE}{count})"
+                replaced.update(replaceable[str(target)])
+                active_nets.append(target)
+                added.append(entry)
+                promoted += 1
+            kept = [line for line in kept if line not in replaced]
+            kept.extend(added[subnet_count:])
         for row in ranked_ips:
+            if len(added) - subnet_count == max_add:
+                break
             addr = ip.ip_address(row["ip"])
             if str(ip.ip_network(addr)) in existing_sources or in_networks(addr, active_nets):
                 continue
@@ -1973,10 +2059,8 @@ http {
             kept.append(entry)
             active_nets.append(ip.ip_network(addr))
             added.append(entry)
-            if len(added) - subnet_count == max_add:
-                break
 
-        summary = f"{subnet_count} 个高危网段、{len(added) - subnet_count} 个单 IP"
+        summary = f"{subnet_count} 个高危网段、{len(added) - subnet_count} 个单 IP（永久 {promoted} 个）"
         if dry_run:
             print(f"[dry-run] 拟自动新增 {summary}，清理过期自动条目 {pruned} 条。")
             for item in added:
@@ -1988,13 +2072,17 @@ http {
             recs = blacklist(new_content)
             if (self.ops / "edge.json").exists():
                 active_blacklist(recs, now, self._protected_for_blacklist(self.conf()))
-            self._write_ops("source-blacklist.conf", new_content)
             if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
-                blocks = self.sync_blacklist()
+                def publish():
+                    self._write_ops("source-blacklist.conf", new_content)
+                    return self.sync_blacklist()
+
+                blocks = self.shield_policy_change("source-blacklist.conf", publish) if path.exists() else publish()
                 print(
                     f"自动黑名单同步完成：新增 {summary}，清理过期自动项 {pruned} 条，当前内核生效 {len(blocks)} 条。"
                 )
             else:
+                self._write_ops("source-blacklist.conf", new_content)
                 print(f"自动黑名单已更新文件：新增 {summary}，清理过期自动项 {pruned} 条。")
             for item in added:
                 print("  +", item)
@@ -2012,12 +2100,12 @@ http {
         removed = 0
         for line in raw.splitlines():
             body, _, comment = line.partition("#")
-            if body.strip() and comment.strip().startswith("auto-"):
+            if body.strip() and comment.strip().startswith(("auto-", REPEAT_BAN_NOTE)):
                 removed += 1
                 continue
             kept.append(line)
         if not removed:
-            print("当前黑名单中没有自动拉黑 (# auto-) 条目。")
+            print("当前黑名单中没有自动拉黑条目。")
             return 0
         self._write_ops("source-blacklist.conf", "\n".join(kept).rstrip() + "\n")
         if (self.state / "enabled").exists() and not (self.state / "rollback.json").exists():
@@ -2156,7 +2244,7 @@ http {
         with contextlib.nullcontext() if publish_locked else lock(self.state / "publish.lock"):
             self._unban_locked(addr, strict=strict)
 
-    def _unban_locked(self, addr, *, strict):
+    def _unban_locked(self, addr, *, strict, clear_blacklist=True):
         # fail2ban synchronously invokes actionunban; take tickets.lock afterwards.
         # Still clear local tickets and kernel sets if fail2ban is stopped.
         try:
@@ -2166,7 +2254,7 @@ http {
                 run("fail2ban-client", "unban", addr)
         except RuntimeError as e:
             print(f"WARN fail2ban-client unban skipped ({e}); clearing kernel sets directly")
-        if addr is not None:
+        if addr is not None and clear_blacklist:
             if self.ops.exists() or self.state.exists():
                 try:
                     self._update_auto_unbanned(sources=(ip.ip_network(addr),))
@@ -2635,6 +2723,7 @@ http {
             build.mkdir(exist_ok=True)
             for name, raw in npm_files.items():
                 atomic(build / name, raw, 0o755 if name.endswith(".sh") else 0o644)
+            atomic(self.base / "npmplus.logrotate", (TPL / "logrotate/npmplus").read_bytes())
             self.publish_sites(c, updated, candidate=(old_site, site))
             db = read_json(self.state / "policy.json", {}).get("mmdb", "").removeprefix("country-")
             if re.fullmatch(r"[a-f0-9]{64}\.mmdb", db) and (self.databases / db).is_file():
@@ -3014,6 +3103,8 @@ http {
         self.audit_isolation()
         self.check_ports(running=True)
         self.check_logs(full_coverage=False)
+        require((self.base / "npmplus.logrotate").read_bytes() == (TPL / "logrotate/npmplus").read_bytes(),
+                "NPMplus logrotate drift; run vpskit --edge-upgrade")
         state = read_json(self.state / "drop-status.json", {})
         print("DROP latest attempt", state.get("attempt", "未同步"))
         for v, info in state.get("active", {}).items():
@@ -3056,6 +3147,10 @@ http {
         recidive = self.etc / "fail2ban/filter.d/vpskit-recidive.conf"
         require(recidive.read_bytes() == (FB / "filter-vpskit-recidive.conf").read_bytes(),
                 "Fail2ban recidive filter drift; run vpskit --edge-upgrade")
+        jails = configparser.ConfigParser(interpolation=None)
+        jails.read(self.etc / "fail2ban/jail.d/99-vpskit-edge.local")
+        require(jails.get("vpskit-recidive", "bantime", fallback=None) == "24h",
+                "Fail2ban recidive duration drift; run vpskit --edge-upgrade")
         tickets = read_json(self.state / "tickets.json", {})
         now = time.time()
         legacy_deadlines = (self._ticket_slots(tickets, key).get("fail2ban", 0) for key in tickets)

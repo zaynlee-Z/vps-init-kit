@@ -25,9 +25,10 @@ from shield_store import Cursor, Event, address
 
 F2B_ACTION = re.compile(
     r"^(?:(?P<time>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?)\s+)?"
-    r"(?:fail2ban\.actions\s*(?:\[\d+\])?:?\s+NOTICE\s+)?"
-    r"\[(?P<jail>[a-z][a-z0-9-]{0,63})\]\s+(?:Restore\s+)?"
-    r"(?P<action>Ban|Unban)\s+(?P<ip>[\da-fA-F:.]+)$"
+    r"(?:fail2ban\.(?:actions|filter)\s*(?:\[\d+\])?:?\s+(?:NOTICE|INFO)\s+)?"
+    r"\[(?P<jail>[a-z][a-z0-9_.-]{0,63})\]\s+"
+    r"(?P<action>Ban|Restore Ban|Unban|Found)\s+(?P<ip>[\da-fA-F:.]+)"
+    r"(?:\s+-\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[,.]\d+)?)?\s*$"
 )
 SSH_ACCEPTED = re.compile(r"^Accepted (?:publickey|password|keyboard-interactive(?:/pam)?) for \S+ from ([\da-fA-F:.]+) port \d+\b")
 SUI_ACCEPTED = re.compile(r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+")
@@ -79,7 +80,9 @@ def parse_event(source, line, ts=None, *, zone=timezone.utc, country_lookup=None
                 return None
             if m["time"]:
                 ts = timestamp(m["time"], zone)
-            event = Event(ts, m["ip"], source, "fail2ban", reason=m["action"].lower(), blocked=m["action"] == "Ban")
+            action = m["action"]
+            event = Event(ts, m["ip"], source, "fail2ban", reason=action.lower().replace(" ", "_"),
+                          blocked=action in ("Ban", "Restore Ban"))
         else:
             if m := SYSLOG.fullmatch(line):
                 expected = {"sshd": ("sshd", "sshd-session"), "ufw": ("kernel",), "s-ui": ("s-ui",)}

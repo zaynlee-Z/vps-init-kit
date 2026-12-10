@@ -16,9 +16,10 @@ import sys
 import time
 from urllib.parse import parse_qs, unquote
 
+from edge_policy import is_global_unicast
 from shield_broker import WRITES, RPCError, fields, integer, peer_uid
 from shield_lifecycle import parse_origin, proxy_settings
-from shield_store import WINDOWS, address, canonical, quota_check
+from shield_store import WINDOWS, address, canonical, network, quota_check
 
 HTTP_SOCKET = Path("/run/vpskit-shield-http/http.sock")
 SESSION_COOKIE = "__Host-shield"
@@ -45,6 +46,7 @@ READ_ROUTES = {
     "priors": "history.priors", "audit": "audit.verify",
     "stacks": "edge.stacks", "compliance": "edge.compliance", "audit-log": "audit.list",
 }
+COUNTRY_FIELDS = {"bans": "ip", "whitelist": "source", "blacklist": "source", "suggestions": "cidr", "history": "target"}
 SPA_ROUTES = {"", "login", "overview", "traffic", "radar", "regions", "audit"}
 AUTH_ROUTES = {
     "auth/status": "auth.status", "auth/login": "auth.login", "auth/2fa": "auth.factor",
@@ -378,7 +380,18 @@ class HTTPServer:
         elif route in READ_ROUTES:
             if method != "GET":
                 reject(405, "method", "expected GET")
-            result = await self.broker.call(READ_ROUTES[route], context=context, **query_parameters(route, query))
+            params = query_parameters(route, query)
+            result = await self.broker.call(READ_ROUTES[route], context=context, **params)
+            if route in COUNTRY_FIELDS:
+                for row in result:
+                    row["country"] = self._country(row.get(COUNTRY_FIELDS[route]))
+            elif route == "diagnose":
+                result["country"] = self._country(result["ip"])
+            elif route == "priors":
+                with suppress(ValueError):
+                    target = network(params["target"])
+                    if target.num_addresses == 1:
+                        result["fail2ban"] = await asyncio.to_thread(self.store.fail2ban_priors, str(target))
             if route in ("status", "compliance") and self.collector:
                 result["collector_errors"] = dict(self.collector.last_errors)
                 result["collector_gaps"] = dict(self.collector.collector_gaps)
@@ -392,9 +405,24 @@ class HTTPServer:
                 reject(405, "method", "expected GET")
             await self.broker.call("auth.session", context=context)
             result = await asyncio.to_thread(getattr(self.store, route), **query_parameters(route, query))
+            if route == "overview":
+                for row in result["top_subnets"]:
+                    row["country"] = self._country(row["cidr"])
         else:
             reject(404, "route", "unknown API route")
         await self._json(writer, 200, result)
+
+    def _country(self, value):
+        if not self.collector or not self.collector.country_lookup or not isinstance(value, str):
+            return ""
+        try:
+            peer = network(value).network_address
+        except ValueError:
+            return ""
+        if not is_global_unicast(peer):
+            return ""
+        code = self.collector.country_lookup(str(peer))
+        return code if isinstance(code, str) and re.fullmatch(r"[A-Z]{2}", code) else ""
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()

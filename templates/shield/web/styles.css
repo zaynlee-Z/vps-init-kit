@@ -133,6 +133,9 @@ main:focus { outline: none; }
 .plain:hover, .text-link:hover, .ip-button:hover { text-decoration: underline; }
 .text-link { white-space: nowrap; font-size: 12px; }
 .ip-button { font-family: var(--mono); font-size: inherit; text-align: left; overflow-wrap: anywhere; }
+.source-country { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
+.country-badge { display: inline-flex; align-items: center; gap: 4px; color: var(--subtle); font-size: 11px; white-space: nowrap; }
+.country-flag { font-size: 14px; line-height: 1; }
 
 .panel { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); overflow: hidden; }
 .screen > .panel + .panel, .radar-content > .panel + .panel, .region-content > .panel + .panel { margin-top: 15px; }
@@ -303,9 +306,14 @@ tbody tr:hover { background: #19243A; }
 @keyframes drawer { from { opacity: .4; transform: translateX(25px); } to { opacity: 1; transform: translateX(0); } }
 .diagnosis .dialog-body { flex: 1 1 auto; overflow-y: auto; }
 .sticky-actions { position: sticky; bottom: 0; flex: none; padding: 12px 17px; background: #101A2B; border-top: 1px solid var(--border); }
+.sticky-actions .dialog-actions { flex-wrap: wrap; }
+.permanent-block-hint { color: var(--subtle); font-size: 12px; margin-bottom: 8px; }
+.permanent-block-hint:empty { display: none; }
 .sheet-grab { display: none; }
 .diagnosis-ip, .diagnosis-priors { display: flex; align-items: center; gap: 9px; padding: 9px 10px; margin-bottom: 9px; border: 1px solid var(--border); border-radius: 8px; background: #0E1727; }
 .diagnosis-ip code { font-size: 16px; color: #96DCFC; }
+.diagnosis-ip { flex-wrap: wrap; overflow-wrap: anywhere; }
+.diagnosis-ip .country-badge { font-size: 13px; }
 .diagnosis-ip .icon, .diagnosis-priors .icon { color: #89B9DB; }
 .diagnosis-priors { margin-top: 9px; }
 .diagnosis-priors .badge { margin-left: auto; }

@@ -1038,7 +1038,7 @@ run_module_srv_stacks() {
     _ensure_docker_net_core || return 1
     _init_or_load_srv_ports || return 1
     _setup_srv_directories_and_permissions || return 1
-    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}"
+    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" || return 1
     _render_stack_files || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
     _setup_warp_maintenance_timer || return 1

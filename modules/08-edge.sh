@@ -157,7 +157,7 @@ edge_show_bans_pretty() {
             scan)     label="scan (401/403探测)" ;;
             proxy)    label="proxy (Reality扫描)" ;;
             portscan) label="portscan (端口扫段)" ;;
-            recidive) label="recidive (惯犯永封)" ;;
+            recidive) label="recidive (多次违规)" ;;
             ssh)      label="ssh (SSH爆破)" ;;
             *)        label="$kind" ;;
         esac
@@ -995,11 +995,11 @@ _edge_menu_bl() {
     local op target days note idx
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 黑名单管理" \
-            "白名单优先于内核黑名单。正常访问保护整个网段，明确入侵仍可触发单 IP 封禁。" \
+            "白名单优先于内核黑名单。正常访问保护来源 IP 及其网段。" \
             "vpskit --bl <list|add|del|suggest|auto|clear-auto|sync>"
         local timer_state="${C_YELLOW}未启用${C_RESET}"
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
-            timer_state="${C_GREEN}已启用（每 10 分钟自动拉黑，封 30 天并清过期）${C_RESET}"
+            timer_state="${C_GREEN}已启用（每 10 分钟检查，默认封 30 天，7 天内累计 3 次封禁可永久拉黑）${C_RESET}"
         fi
         printf '  定时自动拉黑 : %b\n\n' "$timer_state"
         _edge_run_ui --bl list || true
@@ -1033,7 +1033,13 @@ _edge_menu_bl() {
                 ;;
             2|auto|8)
                 local -a auto_args=(--bl auto --hours 24 --min-ips 4 --days 30)
-                [[ "$op" == "8" ]] && auto_args+=(--no-single-ip)
+                if [[ "$op" == "8" ]]; then
+                    auto_args+=(--no-single-ip)
+                else
+                    local repeat_bans
+                    prompt_input "7 天内累计封禁几次后永久拉黑单 IP（0 为本次关闭）" "3" repeat_bans
+                    auto_args+=(--repeat-bans "$repeat_bans")
+                fi
                 _edge_run_ui "${auto_args[@]}" --dry-run || continue
                 echo ""
                 if prompt_confirm_yes "确认执行以上自动拉黑"; then
@@ -1097,7 +1103,7 @@ _edge_menu_bl() {
                 _edge_run_ui --bl del "$target" && log_ok "已从黑名单移除 ${target}。"
                 ;;
             5|clear-auto)
-                log_warn "此操作将清空所有自动拉黑条目（# auto-），保留你手工添加的黑名单条目。"
+                log_warn "此操作将清空所有自动拉黑条目（含永久累犯项），保留你手工添加的黑名单条目。"
                 if prompt_confirm_yes "确认清空全部自动拉黑条目"; then
                     _edge_run_ui --bl clear-auto && log_ok "已清空全部自动拉黑条目并同步内核。"
                 else
@@ -1109,7 +1115,7 @@ _edge_menu_bl() {
                     if prompt_confirm "是否关闭 10 分钟定时自动拉黑？" "n"; then
                         systemctl disable --now vpskit-blacklist-auto.timer && log_ok "已关闭 vpskit-blacklist-auto.timer。"
                     fi
-                elif prompt_confirm_yes "确认开启每 10 分钟自动拉黑单 IP 与高危网段"; then
+                elif prompt_confirm_yes "确认开启自动拉黑（每 10 分钟检查，7 天内累计 3 次封禁可永久拉黑单 IP）"; then
                     install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/ &&
                         install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/ &&
                         systemctl daemon-reload &&

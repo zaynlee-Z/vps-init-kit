@@ -139,8 +139,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期
   --bl suggest [--hours 24] [--min-ips 4] [--json]
                                               建议高危 IPv4 /24 与 IPv6 /64 网段
-  --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--dry-run] [--no-single-ip]
+  --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--repeat-bans 3] [--dry-run] [--no-single-ip]
                                               单 IP 与网段各限 --max-add 条。--no-single-ip 仅拉黑网段
+                                              7 天内累计 3 次封禁可永久拉黑单 IP，--repeat-bans 0 关闭本次升级
                                               核验保护清单和日志，排除正常 Web 访问、SSH 成功登录和在线 SSH 来源
   --geo <list|allow-only|deny|allow|reset>    管理地区放行与封禁策略并校验同步
   --geo set-deny CC [CC...]                  整体替换地区黑名单并运行探针
@@ -154,6 +155,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --edge-upgrade                              预检并升级边缘规则、NPMplus、Shield 和同步定时器，失败后可重跑
                                               同步受管管理端口绑定。维护窗口重建容器后应用
   --shield <start|stop|status|audit>          管理 Shield 本地 Unix socket 控制台与权限审计
+                                              start 归位已有 NPMplus 日志与本地 GeoIP 数据库的读取权限
                                               status / audit 显示 NPMplus 日志采集缺口
   --shield proxy-config [--origin https://ops-kit.<domain>] [--proxy-uid 20010] [--proxy-gid GID]
                                               手工配置受信代理；省略 origin 时读取 /srv 主域名

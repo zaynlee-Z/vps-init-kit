@@ -136,6 +136,26 @@ class StorageTests(Workspace, unittest.TestCase):
         return Event(self.clock() - ago, kwargs.pop("ip", PEER), "npm",
                      kwargs.pop("service", "cpa-api"), "api", **kwargs)
 
+    def test_fail2ban_priors_backfill_pulses_and_survive_access_retention(self):
+        def event(days, reason="ban", blocked=True):
+            return Event(self.clock() - days * DAY, PEER, "fail2ban", "fail2ban", reason=reason, blocked=blocked)
+
+        self.store.ingest([event(8), event(8), event(32), event(2, "unban", False),
+                           event(4, "found", False), event(1, "restore_ban"), event(91)])
+        self.assertEqual(self.store.fail2ban_priors(PEER), 3)
+        with self.store.db:
+            # A pre-upgrade database has the access records and no Fail2ban retention marker.
+            self.store.db.execute("DELETE FROM fail2ban_bans")
+            self.store.db.execute("DELETE FROM event_state WHERE name='fail2ban_bans_since'")
+        self.assertEqual(self.store.fail2ban_priors(f"{PEER}/32"), 2)
+        self.assertEqual(self.store.fail2ban_priors(PEER), 2)
+        self.clock.now += 30 * DAY
+        self.store.maintain()
+        self.assertEqual(self.store.fail2ban_priors(PEER), 2)
+        self.clock.now += 53 * DAY
+        self.store.maintain()
+        self.assertEqual(self.store.fail2ban_priors(PEER), 0)
+
     def test_wal_ten_second_pulse_and_search_pagination(self):
         self.assertEqual(self.store.hard_limit, 10 * GIB)
         self.assertEqual(self.store.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -595,7 +615,7 @@ class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
             ("sshd", f"Failed password for invalid user secret-user from {PEER} port 4100 ssh2", "auth_failed", "ssh"),
             ("ufw", f"[UFW BLOCK] IN=eth0 OUT= SRC={PEER} DST=8.8.8.8 PROTO=TCP DPT=3389", "port_scan", "firewall"),
             ("s-ui", f"REALITY: processed invalid connection from {PEER}:8443", "reality_probe", "s-ui"),
-            ("fail2ban", f"2026-12-06 19:30:00,120 fail2ban.actions [31]: NOTICE [sshd] Restore Ban {PEER}", "ban", "fail2ban"),
+            ("fail2ban", f"2026-12-06 19:30:00,120 fail2ban.actions [31]: NOTICE [sshd] Restore Ban {PEER}", "restore_ban", "fail2ban"),
         )
         for source, message, reason, service in fixtures:
             with self.subTest(source=source, reason=reason):
@@ -606,6 +626,16 @@ class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(parse_event("ufw", f"[UFW BLOCK] IN=eth0 SRC={PEER} PROTO=UDP DPT={port}"))
         self.assertIsNone(parse_event("npm", access_line(self.clock(), service="private.example.com")))
         self.assertIsNone(parse_event("npm", access_line(self.clock()).rstrip() + " request=/secret"))
+
+    def test_fail2ban_notice_and_found_use_distinct_statuses(self):
+        for action, level, reason, blocked in (("Ban", "NOTICE", "ban", True),
+                                               ("Unban", "NOTICE", "unban", False),
+                                               ("Found", "INFO", "found", False)):
+            suffix = " - 2026-12-06 19:30:00" if action == "Found" else ""
+            logger = "filter" if action == "Found" else "actions"
+            event = parse_event("fail2ban", f"2026-12-06 19:30:00,120 fail2ban.{logger} [31]: "
+                                f"{level} [sshd] {action} {PEER}{suffix}")
+            self.assertEqual((event.reason, event.blocked), (reason, blocked))
 
 
 class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
@@ -899,6 +929,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         headers = await self.session()
         operations = {
             "unban.whitelist": {"ip": PEER, "note": "confirmed"},
+            "blacklist.add": {"source": PEER, "note": "shield-diagnose-permanent"},
             "site.add": {"host": "health.example.com", "role": "status"},
             "site.del": {"host": "health.example.com", "role": "status"},
             "blacklist.auto": {"source": "45.141.233.0/24"},
@@ -923,6 +954,8 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200, method)
             self.assertEqual(reply["data"]["result"], "applied")
         self.edge.unban_whitelist.assert_called_once_with(PEER, days=7, note="confirmed", exempt=False)
+        self.edge.bl.assert_called_once_with("add", f"{PEER}/32", days=None, note="shield-diagnose-permanent")
+        self.edge.shield_block_guard.assert_called_once_with(ipaddress.ip_network(PEER), "127.0.0.1")
         self.edge.sites.assert_any_call("add", "health.example.com", "status")
         self.edge.sites.assert_any_call("del", "health.example.com", "status")
         self.edge.geo.assert_called_once_with("set-deny", ["JP"])
@@ -947,6 +980,38 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("POST", "/api/operations/blacklist.clear_auto", {}, headers))[0], 409)
         self.clock.now += 300
         self.assertEqual((await self.request("POST", "/api/operations/blacklist.clear_auto", {}, headers))[0], 401)
+
+    async def test_country_lists_diagnosis_and_merged_priors(self):
+        subnet = "45.141.233.0/24"
+        lookup = Mock(side_effect={PEER: "SG", "45.141.233.0": "JP"}.get)
+        self.http.collector = SimpleNamespace(country_lookup=lookup)
+        self.edge.ops = self.root / "ops"
+        self.edge.ops.mkdir()
+        (self.edge.ops / "source-whitelist.conf").write_text(f"{PEER}\n100.64.0.0/10\nddns.example.org\n")
+        (self.edge.ops / "source-blacklist.conf").write_text(f"{subnet}\n")
+        self.edge.bl_suggest.return_value = [{"cidr": subnet}]
+        self.edge.diagnose.return_value = [{"state": "clear"}] * 5
+        self.edge.shield_protected_sources.return_value = [ipaddress.ip_network(PEER)]
+        self.ledger.record_operation("blacklist.add", f"{PEER}/32", "operator", "applied")
+        self.store.ingest([Event(self.clock(), PEER, "fail2ban", "fail2ban", reason="ban", blocked=True)] * 3)
+        headers = await self.session()
+        for route, expected in {
+            "bans": ["SG"], "whitelist": ["SG", "", ""], "blacklist": ["JP"],
+            "suggestions": ["JP"], "history": ["SG"],
+        }.items():
+            status, _, result = await self.request("GET", f"/api/{route}", headers=headers)
+            self.assertEqual(status, 200, route)
+            self.assertEqual([item["country"] for item in result["data"]], expected)
+        status, _, result = await self.request("GET", f"/api/diagnose?ip={PEER}", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual((result["data"]["country"], result["data"]["block_disabled"]), ("SG", "protected"))
+        self.edge.diagnose.return_value[2] = {"state": "exempt"}
+        status, _, result = await self.request("GET", f"/api/diagnose?ip={PEER}", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"]["block_disabled"], "allowlisted")
+        status, _, result = await self.request("GET", f"/api/priors?target={PEER}", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"], {"blacklist.add": 1, "fail2ban": 3})
 
     async def test_inherited_socket_remains_owned_by_systemd_and_broker_idles(self):
         path = self.root / "inherited.sock"
@@ -979,8 +1044,73 @@ class IntegrationTests(Workspace, unittest.TestCase):
     def setUp(self):
         self.setup_workspace()
 
+    def test_collector_input_permissions_repair_pins_owned_files_and_refuses_links(self):
+        parent = self.root / "srv/logs"
+        npm = parent / "npmplus"
+        npm.mkdir(parents=True, mode=0o700)
+        parent.chmod(0o700)
+        geo = self.root / "srv/data/vpskit-geoip"
+        geo.mkdir(parents=True, mode=0o700)
+        mmdb = geo / ("a" * 64 + ".mmdb")
+        access, fallback = npm / "access.log", npm / "fallback_access.log"
+        foreign, outside = npm / "foreign.log", self.root / "outside"
+        for path in (mmdb, access, fallback, foreign, outside):
+            path.touch(mode=0o600)
+        current = geo / "current.mmdb"
+        current.symlink_to(mmdb.name)
+        (npm / "proxy_access.log").symlink_to(outside)
+        os.link(outside, npm / "hard_access.log")
+        (npm / "pipe.log").mkdir()
+        read_stat = os.fstat
+        stat_path = os.stat
+
+        def identity(info):
+            return info.st_dev, info.st_ino
+
+        owners = {identity(path.lstat()): (uid, 0) for path, uid in
+                  ((parent, 0), (npm, 20010), (access, 20010), (fallback, 20010), (geo, 0), (mmdb, 0))}
+
+        def fstat(fd):
+            info = read_stat(fd)
+            uid, gid = owners.get(identity(info), (info.st_uid, info.st_gid))
+            return SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=info.st_mode, st_nlink=info.st_nlink)
+
+        def lstat(path, *args, **kwargs):
+            info = stat_path(path, *args, **kwargs)
+            if path == "current.mmdb" and kwargs.get("dir_fd") is not None:
+                return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+            return info
+
+        with (patch.object(os, "fstat", side_effect=fstat), patch.object(os, "stat", side_effect=lstat),
+              patch.object(os, "geteuid", return_value=0),
+              patch.object(os, "fchown", side_effect=lambda fd, uid, gid: owners.update({identity(read_stat(fd)): (uid, gid)}))):
+            self.assertIn(str(access), lifecycle.collector_input_permissions(self.root))
+            drift = lifecycle.collector_input_permissions(self.root, repair=True)
+            self.assertEqual(set(drift), {str(npm / name) for name in ("proxy_access.log", "hard_access.log", "pipe.log", "foreign.log")})
+            for path, mode, owner in ((parent, 0o750, (0, lifecycle.grp.getgrnam("adm").gr_gid)),
+                                      (npm, 0o750, (20010, 20010)), (access, 0o640, (20010, 20010)),
+                                      (fallback, 0o640, (20010, 20010)), (geo, 0o755, (0, 0)),
+                                      (mmdb, 0o644, (0, 0))):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                self.assertEqual(owners[identity(path.stat())], owner)
+            self.assertEqual(stat.S_IMODE(foreign.stat().st_mode), 0o600)
+            self.assertTrue(current.is_symlink())
+            current.unlink()
+            current.symlink_to(outside)
+            self.assertIn(str(current), lifecycle.collector_input_permissions(self.root, repair=True))
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o600)
+            moved = parent / "moved"
+            npm.rename(moved)
+            npm.symlink_to(moved, target_is_directory=True)
+            parent.chmod(0o700)
+            moved.chmod(0o700)
+            self.assertIn(str(npm), lifecycle.collector_input_permissions(self.root, repair=True))
+            self.assertEqual((stat.S_IMODE(parent.stat().st_mode), stat.S_IMODE(moved.stat().st_mode)), (0o700, 0o700))
+
     def test_render_release_and_rollback_preserve_data(self):
-        self.assertTrue(install(self.root))
+        with patch.object(lifecycle, "collector_input_permissions", wraps=lifecycle.collector_input_permissions) as repair:
+            self.assertTrue(install(self.root))
+            repair.assert_called_once_with(self.root, repair=True)
         self.assertFalse(install(self.root))
         for unit in UNITS:
             self.assertTrue((self.root / "etc/systemd/system" / unit).is_file())
@@ -1001,6 +1131,101 @@ class IntegrationTests(Workspace, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("broker", result.stdout)
         self.assertIn("audit-log", result.stdout)
+
+    def test_web_dom_renders_permanent_action_country_and_fail2ban_statuses(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is required for the offline DOM smoke test")
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.handlers = {};
+    this.classList = { toggle() {} };
+    this.isConnected = true;
+  }
+  setAttribute(key, value) {
+    this.attrs[key] = String(value);
+    if (key === 'disabled') this.disabled = true;
+    if (key === 'id') this.id = value;
+  }
+  removeAttribute(key) { delete this.attrs[key]; }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  addEventListener(event, handler) { (this.handlers[event] ??= []).push(handler); }
+  fire(event) { return Promise.all((this.handlers[event] || []).map(fn => fn({currentTarget: this}))); }
+  showModal() { this.open = true; }
+  close() { this.open = false; void this.fire('close'); }
+  remove() { this.isConnected = false; }
+  find(test) {
+    return [...(test(this) ? [this] : []), ...this.children.filter(x => x instanceof Element).flatMap(x => x.find(test))];
+  }
+  querySelector(selector) { return this.find(x => x.attrs.class === selector.slice(1))[0]; }
+  set textContent(text) { this.children = [text]; }
+  get textContent() { return this.children.map(x => x instanceof Element ? x.textContent : x).filter(Boolean).join(' '); }
+}
+
+const body = new Element('body');
+const document = {body, documentElement: {}, createElement: tag => new Element(tag),
+  createElementNS: (_, tag) => new Element(tag), querySelector: tag => new Element(tag),
+  querySelectorAll: () => body.find(x => x.tag === 'dialog' && x.open)};
+const peer = '18.143.235.216';
+let blockDisabled = '';
+const writes = [];
+const ctx = vm.createContext({document, Node: Element, window: {addEventListener() {}},
+  setInterval() {}, setTimeout() {}, configureAPI() {},
+  request: async route => ({diagnose: {country: 'SG', block_disabled: blockDisabled, layers: []},
+    search: {items: []}, priors: {ban: 1, fail2ban: 3}})[route],
+  write: async (method, payload) => writes.push(JSON.stringify({method, payload})),
+});
+const i18n = fs.readFileSync('i18n.js', 'utf8').replace(/^export /gm, '');
+const app = fs.readFileSync('app.js', 'utf8').replace(/^import .*;\n/gm, '').replace(/void start\(\);\s*$/, '');
+vm.runInContext(i18n + '\n' + app, ctx);
+const run = code => vm.runInContext(code, ctx);
+const classes = (node, name) => (node.attrs.class || '').split(' ').includes(name);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+(async () => {
+  const feed = run(`accessList(['unban', 'found'].map(reason => ({ip: '${peer}', service: 'fail2ban',
+                           country: 'SG', reason, blocked: false, last_seen: 1780646400})))`);
+  assert.equal(feed.find(x => classes(x, 'country-badge')).length, 4);
+  assert.ok(feed.find(x => x.attrs.title === '新加坡').every(x => x.textContent === '🇸🇬 SG'));
+  assert.equal(feed.find(x => classes(x, 'blue') && x.textContent === '已解封').length, 2);
+  assert.equal(feed.find(x => classes(x, 'amber') && x.textContent === '违规探测').length, 2);
+  assert.ok(!feed.textContent.includes('正常放行'));
+  assert.equal(run(`countryBadge('--')`), null);
+  assert.equal(run(`toggleLanguage(); countryBadge('SG').attrs.title`), 'Singapore');
+  run(`toggleLanguage(); diagnose('${peer}')`);
+  await settle();
+  const drawer = document.querySelectorAll()[0];
+  assert.match(drawer.textContent, /🇸🇬 SG · 新加坡/);
+  assert.match(drawer.textContent, /4 次处置/);
+  const permanent = drawer.find(x => x.tag === 'button' && x.textContent === '永久拉黑')[0];
+  assert.equal(permanent.disabled, false);
+  const clicking = permanent.fire('click');
+  const confirm = document.querySelectorAll().at(-1);
+  await confirm.find(x => x.tag === 'button' && classes(x, 'danger'))[0].fire('click');
+  await clicking;
+  assert.deepEqual(writes.map(JSON.parse), [{method: 'blacklist.add', payload: {source: peer, note: 'shield-diagnose-permanent'}}]);
+  for (const [reason, hint] of [['allowlisted', '有效白名单'], ['protected', '此来源受保护']]) {
+    blockDisabled = reason;
+    run(`diagnose('${peer}')`);
+    await settle();
+    const protectedDrawer = document.querySelectorAll().at(-1);
+    assert.ok(protectedDrawer.find(x => x.tag === 'button' && x.textContent === '永久拉黑')[0].disabled);
+    assert.ok(protectedDrawer.textContent.includes(hint));
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run([node, "-"], input=script, cwd=ROOT / WEB_ROOT, capture_output=True,
+                                text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_install_restores_public_directory_modes_under_restrictive_umask(self):
         runtime = self.root / lifecycle.RUNTIME.relative_to("/")

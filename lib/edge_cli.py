@@ -92,6 +92,8 @@ def main(argv):
         auto_p.add_argument("--min-ips", type=int, default=4, help="distinct sources per IPv4 /24 or IPv6 /64 (default: 4)")
         auto_p.add_argument("--days", type=int, default=30)
         auto_p.add_argument("--max-add", type=int, default=20, help="limit for each of subnets and single IPs (default: 20)")
+        auto_p.add_argument("--repeat-bans", type=int, default=3,
+                            help="7-day ban count for permanent single-IP blocks (default: 3; 0 disables)")
         auto_p.add_argument("--dry-run", action="store_true")
         auto_p.add_argument("--no-single-ip", action="store_true", help="only add subnet candidates")
         sub.add_parser("clear-auto")
@@ -284,6 +286,7 @@ def main(argv):
                     min_ips=args.min_ips,
                     days=args.days,
                     max_add=args.max_add,
+                    repeat_bans=args.repeat_bans,
                     dry_run=args.dry_run,
                     include_ips=not args.no_single_ip,
                 )

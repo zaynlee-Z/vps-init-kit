@@ -833,6 +833,7 @@ class PolicyTests(unittest.TestCase):
         )
         lr_tpl = (p.TPL / "logrotate/npmplus").read_text()
         self.assertIn("nginx -e /dev/null -s reopen", lr_tpl)
+        self.assertIn("\n    create 0640 20010 20010\n", lr_tpl)
         self.assertNotIn("copytruncate", lr_tpl)
         jail_cfg = configparser.ConfigParser()
         jail_cfg.read(REPO / "templates/srv/fail2ban/jail-vpskit-edge.local")
@@ -847,13 +848,12 @@ class PolicyTests(unittest.TestCase):
             lr_dir.mkdir(mode=0o750)
             sample = lr_dir / "access.log"
             sample.write_text("entry\n")
-            sample.chmod(0o640)
+            sample.chmod(0o600)
             lr_conf = self.root / "lr.conf"
-            lr_conf.write_text(
-                lr_tpl.replace("/srv/logs/npmplus", str(lr_dir)).replace(
-                    "/usr/bin/docker", "/bin/false"
-                )
-            )
+            uid, gid = (20010, 20010) if os.geteuid() == 0 else (os.geteuid(), os.getegid())
+            lr_conf.write_text(lr_tpl.replace("/srv/logs/npmplus", str(lr_dir))
+                               .replace("/usr/bin/docker", "/bin/false")
+                               .replace("create 0640 20010 20010", f"create 0640 {uid} {gid}"))
             subprocess.run(
                 [logrotate_bin, "-f", "-s", str(self.root / "lr.state"), str(lr_conf)],
                 check=True,
@@ -861,6 +861,7 @@ class PolicyTests(unittest.TestCase):
             )
             self.assertTrue((lr_dir / "access.log.1").is_file())
             self.assertEqual(sample.stat().st_mode & 0o777, 0o640)
+            self.assertEqual((sample.stat().st_uid, sample.stat().st_gid), (uid, gid))
 
     def test_t13_migration_absolute_expiry_rule_ownership(self):
         raw = "192.0.2.4  2026-11-30 18:30:30 + 43205 = 2026-12-01 06:30:35"
@@ -1325,7 +1326,7 @@ main "$@"
             # [4] 访问控制 -> [4] 升级与同步 -> [1] 黑名单(YES门禁) -> [2] 白名单 -> [3] 地区策略(YES门禁) -> [0] 返回
             "4",
             "4", "1", "0",
-            "1", "2", "", "5", "", "5", "YES", "0",
+            "1", "2", "0", "", "5", "", "5", "YES", "0",
             "2", "0",
             "3", "5", "", "5", "YES", "0",
             "0",
@@ -1352,7 +1353,7 @@ main "$@"
             "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
             "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
             "EDGE --geo list", "EDGE --geo reset", "EDGE --wl list", "EDGE --bl list",
-            "EDGE --bl auto --hours 24 --min-ips 4 --days 30 --dry-run",
+            "EDGE --bl auto --hours 24 --min-ips 4 --days 30 --repeat-bans 0 --dry-run",
             "EDGE --bl clear-auto",
             "EDGE --bl add 45.141.233.18 --note manual-anomaly",
             "EDGE --bl add 69.5.169.0/24 --note manual-anomaly-subnet --days 30",
@@ -1365,7 +1366,7 @@ main "$@"
             "UFW allow 443/tcp", "UFW delete allow 443/tcp", "test-proxy 8080->80/tcp",
         ):
             self.assertIn(line, lines)
-        self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 4 --days 30", lines)
+        self.assertNotIn("EDGE --bl auto --hours 24 --min-ips 4 --days 30 --repeat-bans 0", lines)
         self.assertNotIn("EDGE --bl add 111.222.33.44 --note manual-anomaly", lines)
         self.assertNotIn("EDGE --edge-unban all", lines)
         self.assertIn("无效的容器端口", result.stderr)
@@ -1745,6 +1746,8 @@ main "$@"
 
     def test_upgrade_failure_journal_is_actionable_and_resume_keeps_original_generation(self):
         e = self.edge
+        rotate = e.base / "npmplus.logrotate"
+        rotate.write_text(rotate.read_text().replace("create 0640 20010 20010", "create"))
         (e.state / "enabled").touch()
         p.atomic(e.state / "migration.json", {"phase": "active"})
         before = p.sha((e.nftdir / "edge.nft").read_bytes())
@@ -1768,6 +1771,7 @@ main "$@"
             result = p.read_json(e.state / "upgrade.json")
             self.assertEqual(result["status"], "complete")
             self.assertEqual(result["before"], journal["before"])
+            self.assertEqual(rotate.read_bytes(), (p.TPL / "logrotate/npmplus").read_bytes())
 
     def test_cli_timer_enable_and_active_failures_propagate_for_every_unit(self):
         e = self.edge
@@ -2468,6 +2472,72 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             "45.141.232.0/23 # manual", "45.141.234.0/24 expires=2000-01-01T00:00:00Z # expired",
         ])
 
+    def test_repeat_bans_promote_safely_from_rotations_and_release_immediately(self):
+        edge = self.edge
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        logs = edge.root / "srv/logs/npmplus"
+        logs.mkdir(parents=True)
+        v4, v6 = "45.141.233.18", "2606:4700:55::7"
+        web, redirect, ssh, allowed, grace, online, local, two_bans = (
+            "45.141.230.42", "45.141.231.42", "45.141.232.42", "45.141.234.42",
+            "45.141.235.42", "45.141.236.42", "8.8.8.8", "45.141.237.42",
+        )
+        peers = (v4, v6, web, redirect, ssh, allowed, grace, online, local, "100.64.0.9", "172.22.0.8", "127.0.0.1")
+        (logs / "access.log").touch()
+        stamp = (now - datetime.timedelta(days=4)).isoformat()
+        with gzip.open(logs / "access.log.1.gz", "wt") as old_access:
+            for addr, status in ((web, 200), (redirect, 302), (v4, 429), (v4, 499), (v4, 451)):
+                old_access.write(f"[{stamp}] peer={addr} site=api method=GET reason=none status={status}\n")
+        (edge.ops / "source-whitelist.conf").write_text(allowed + "\n")
+        p.atomic(edge.state / "auto-unbanned.json", {grace + "/32": now.timestamp() + 86400})
+        blacklist = edge.ops / "source-blacklist.conf"
+        blacklist.write_text(f"{v4} expires=2099-01-01T00:00:00Z # auto-ip-24h(1hits,f2b)\n")
+        (edge.state / "enabled").touch()
+
+        def ban(addr, days, action="Ban", jail="sshd"):
+            date = (now - datetime.timedelta(days=days)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            return f"{date},000 fail2ban.actions [1]: NOTICE [{jail}] {action} {addr}\n"
+
+        f2b = edge.root / "var/log/fail2ban.log"
+        f2b.parent.mkdir(parents=True)
+        f2b.write_text("".join(ban(addr, 2) for addr in (*peers, two_bans)))
+        with gzip.open(f2b.with_name("fail2ban.log.1.gz"), "wt") as old_bans:
+            old_bans.writelines(ban(addr, days) for addr in peers for days in (3, 6))
+            old_bans.write(ban(two_bans, 3) * 2 + ban(two_bans, 4, "Restore Ban")
+                           + ban(two_bans, 5, jail="vpskit-recidive") + ban(two_bans, 8))
+
+        def run(*args):
+            if args[0] == "journalctl" and "sshd" in args and "168 hours ago" in args:
+                return f"Accepted publickey for fixture from {ssh} port 1234 ssh2"
+            if "established" in args:
+                return f'0 0 192.0.2.1:22 {online}:1234 users:(("sshd",pid=8,fd=3))'
+            return ""
+
+        with (patch.object(rt, "run", side_effect=run) as commands, patch.object(rt, "nft") as nft,
+              patch.object(edge, "_ensure_manual_block_sets"),
+              patch.object(edge, "protected", return_value=[p.ip.ip_network(local)]),
+              patch.object(edge, "bans", return_value=[dict(kind="ssh", ip=v4, expiry=-1)]),
+              patch.object(time, "time", return_value=now.timestamp()), contextlib.redirect_stdout(io.StringIO())):
+            for options in ({"repeat_bans": 0}, {"repeat_bans": 4}, {"include_ips": False}):
+                self.assertEqual(edge.bl_auto(dry_run=True, **options), [])
+            self.assertEqual(edge.bl_auto(dry_run=True, max_add=1), [f"{v4} # auto:repeat-ban(3)"])
+            self.assertEqual(edge.bl_auto(), [f"{v4} # auto:repeat-ban(3)", f"{v6} # auto:repeat-ban(3)"])
+            rows = p.blacklist(blacklist.read_text())
+            self.assertEqual(rows, [{"source": f"{v4}/32", "expiry": None}, {"source": f"{v6}/128", "expiry": None}])
+            self.assertIn(f"manual_block_v4 {{ {v4}/32 }}", nft.call_args.args[0])
+            self.assertIn(f"manual_block_v6 {{ {v6}/128 }}", nft.call_args.args[0])
+            self.assertEqual(edge.bl_auto(), [])
+            edge.bl("del", v4)
+            commands.assert_any_call("fail2ban-client", "unban", v4)
+            self.assertIn(f"f2b_ssh_v4 {{ {v4} }}", nft.call_args.args[0])
+            edge.unban(v6)
+            self.assertEqual(p.blacklist(blacklist.read_text()), [])
+            self.assertEqual(edge.bl_auto(dry_run=True), [])
+            self.assertEqual(set(p.read_json(edge.state / "auto-unbanned.json")), {grace + "/32", v4 + "/32", v6 + "/128"})
+            blacklist.write_text(f"{v4} # auto:repeat-ban(3)\n{v6} # manual\n")
+            self.assertEqual(edge.bl_clear_auto(), 1)
+            self.assertEqual(blacklist.read_text(), f"{v6} # manual\n")
+
     def test_strict_unban_retries_stale_static_policy_and_reports_sync_errors(self):
         edge = self.edge
         (edge.state / "enabled").touch()
@@ -2612,6 +2682,7 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
                               "ufw-udp-scan": 4, "npmplus-guard": 3, "npmplus-tls-scan": 2,
                               "npmplus-slow-scan": 6, "vpskit-recidive": 2}.items():
             self.assertEqual(jails[jail].getint("maxretry"), retries)
+        self.assertEqual(jails["vpskit-recidive"]["bantime"], "24h")
 
 
 if __name__ == "__main__":

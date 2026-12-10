@@ -525,9 +525,33 @@ function quotaBlock(data) {
 }
 
 function activityStatus(row) {
-  let status = row.status ? String(row.status) : t(row.blocked ? 'blocked' : 'allowed');
+  const fail2ban = row.service === 'fail2ban';
+  const event = fail2ban && row.reason === 'unban' ? 'unbanned'
+    : fail2ban && row.reason === 'found' ? 'violationDetected'
+    : row.blocked ? 'blocked' : fail2ban ? 'fail2banEvent' : 'allowed';
+  let status = row.status ? String(row.status) : t(event);
   if (row.hits > 1) status += ' × ' + number(row.hits);
-  return badge(status, row.status === 451 || row.status === 429 ? 'amber' : row.blocked ? 'red' : 'teal');
+  const tone = event === 'unbanned' ? 'blue'
+    : row.status === 451 || row.status === 429 || event === 'violationDetected' ? 'amber'
+    : row.blocked ? 'red' : fail2ban ? 'muted' : 'teal';
+  return badge(status, tone);
+}
+
+const regionNames = new Map();
+
+function countryBadge(cc, showName = false) {
+  if (typeof cc !== 'string' || !/^[A-Z]{2}$/.test(cc)) return null;
+  const language = locale();
+  if (!regionNames.has(language)) regionNames.set(language, new Intl.DisplayNames([language], { type: 'region' }));
+  const name = regionNames.get(language).of(cc);
+  const flag = String.fromCodePoint(...Array.from(cc, (letter) => 0x1F1E6 + letter.charCodeAt(0) - 65));
+  return element('span', { class: 'country-badge', title: name },
+    element('span', { 'aria-hidden': 'true', class: 'country-flag' }, flag), text('span', cc, 'mono'),
+    showName && text('span', '· ' + name));
+}
+
+function sourceWithCountry(label, country) {
+  return element('span', { class: 'source-country' }, label, countryBadge(country));
 }
 
 function ipButton(ip, classes = 'ip-button') {
@@ -541,7 +565,7 @@ function accessList(rows, { actions = false, inspectIP = true, emptyLabel = 'emp
     button(t('diag'), () => diagnose(row.ip), { kind: 'button small', glyph: 'search' }),
     button(t('allow'), () => trustedDialog({ source: row.ip, changed }), { kind: 'button small' }),
     button(t('deny'), () => blockSource(row.ip, changed), { kind: 'button small soft-danger' }));
-  const source = (row) => inspectIP ? ipButton(row.ip) : code(row.ip);
+  const source = (row) => sourceWithCountry(inspectIP ? ipButton(row.ip) : code(row.ip), row.country);
   const desktop = table(['time', 'source', 'service', 'status', ...(actions ? ['action'] : [])],
     rows.map((row) => [code(clock(row.last_seen)), source(row), serviceName(row.service),
       activityStatus(row), ...(actions ? [rowActions(row)] : [])]), 'desktop-only access-table');
@@ -661,7 +685,7 @@ function overview(container) {
     mitigationCell.querySelector('.stacked-bar').replaceChildren(bar);
     subnets.replaceChildren(data.top_subnets.length
       ? table(['subnet', 'mainCategory', 'hits'], data.top_subnets.map((row) =>
-        [code(row.cidr), badge(t('category.' + row.category), categories[row.category]), code(number(row.hits))]), 'subnet-table')
+        [sourceWithCountry(code(row.cidr), row.country), badge(t('category.' + row.category), categories[row.category]), code(number(row.hits))]), 'subnet-table')
       : empty());
   });
   load(stacks, () => request('stacks'), (data) => {
@@ -835,11 +859,11 @@ function radar(container) {
         button(t('unban'), () => operate('unban', { ip: ban.ip }, refresh), { kind: 'button small accent', glyph: 'unlock' }));
       rows.replaceChildren(
         table(['source', 'pool', 'expiry', 'action'], selected.map((ban) => [
-          ipButton(ban.ip), badge(t('pool.' + ban.kind), 'amber'), ttl(ban), actions(ban),
+          sourceWithCountry(ipButton(ban.ip), ban.country), badge(t('pool.' + ban.kind), 'amber'), ttl(ban), actions(ban),
         ]), 'desktop-only'),
         div('card-stream mobile-only', selected.map((ban) =>
           element('article', { class: 'access-card ban-card' },
-            div('between', ipButton(ban.ip), badge(t('pool.' + ban.kind), 'amber')), ttl(ban), actions(ban)))));
+            div('between', sourceWithCountry(ipButton(ban.ip), ban.country), badge(t('pool.' + ban.kind), 'amber')), ttl(ban), actions(ban)))));
     });
     content.append(panel('dynamic', div('', div('traffic-filters', search, filters), rows), {
       glyph: 'radar', accessory: button('', refresh, { kind: 'icon-button', glyph: 'refresh', title: t('refresh') }),
@@ -869,7 +893,7 @@ function radar(container) {
       load(candidates, () => request('suggestions'), (data) => {
         const items = data.filter((row) => row.cidr.endsWith('/24') && matches(row.cidr));
         candidates.replaceChildren(items.length ? div('record-list', items.map((row) => div('record',
-          div('record-title', code(row.cidr), text('small', t('eligible', { number: number(row.distinct_ips) }))),
+          div('record-title', sourceWithCountry(code(row.cidr), row.country), text('small', t('eligible', { number: number(row.distinct_ips) }))),
           badge(number(row.hits) + ' · ' + t('hits'), 'amber'),
           button(t('deny'), async () => {
             if (await confirmAction(t('blockIP', { source: row.cidr }), t('autoHint'), true)) {
@@ -897,7 +921,7 @@ function radar(container) {
 function policyRows(rows, trusted, refresh) {
   if (!rows.length) return empty('noMatches');
   return div('record-list', rows.map((row) => div('record',
-    div('record-title', code(row.source), text('small', row.expiry ? stamp(row.expiry) : t('permanent'))),
+    div('record-title', sourceWithCountry(code(row.source), row.country), text('small', row.expiry ? stamp(row.expiry) : t('permanent'))),
     trusted && badge(t('scope.' + row.scope), 'teal'),
     row.expiry && row.expiry <= now() && badge(t('expired'), 'muted'),
     button(t('remove'), async () => {
@@ -914,22 +938,42 @@ function historyRows(rows) {
   const result = (row) => badge(t(row.result), row.result === 'applied' ? 'teal' : row.result === 'failed' ? 'red' : 'amber');
   const isAudit = !Object.hasOwn(rows[0], 'target');
   const id = (row) => '#' + row.id;
+  const target = (row) => sourceWithCountry(code(row.target || '—'), row.country);
   const desk = table(['serial', 'time', 'action', isAudit ? 'operation' : 'sourceField', 'status'],
     rows.map((row) => [code(id(row)), code(stamp(row.ts)), action(row),
-      code(isAudit ? row.operation ? '#' + row.operation : '—' : row.target || '—'), result(row)]), 'desktop-only');
+      isAudit ? code(row.operation ? '#' + row.operation : '—') : target(row), result(row)]), 'desktop-only');
   return div('', desk, div('mobile-only card-stream', rows.map((row) => element('article', { class: 'access-card' },
     div('between access-meta', code(id(row) + ' · ' + stamp(row.ts)), result(row)),
-    div('between', text('strong', action(row)), !isAudit && code(row.target || '—'))))));
+    div('between', text('strong', action(row)), !isAudit && target(row))))));
 }
 
 function diagnose(ip) {
   const { dialog, body } = createDialog(t('diagTitle'), t('diagDesc'), 'diagnosis');
-  const heading = div('diagnosis-ip', icon('network'), code(ip));
+  const region = element('span');
+  const heading = div('diagnosis-ip', icon('network'), code(ip), region);
   const layers = div('diagnosis-layers');
   const trail = div('diagnosis-trail');
   const previous = div('diagnosis-priors');
+  const blockHint = element('p', { id: 'permanent-block-hint', class: 'permanent-block-hint', role: 'status' });
+  let blockDisabled = true;
+  const permanent = button(t('permanentBlock'), async () => {
+    permanent.disabled = true;
+    try {
+      if (await confirmAction(t('blockIP', { source: ip }), t('permanentBlockHint'), true)) {
+        await operate('blacklist.add', { source: ip, note: 'shield-diagnose-permanent' }, updated);
+      }
+    } finally { permanent.disabled = blockDisabled; }
+  }, { kind: 'button danger', glyph: 'block', disabled: true });
+  permanent.setAttribute('aria-describedby', blockHint.id);
+  const updated = () => { show(); refreshFeed?.(); };
   const show = () => {
+    blockDisabled = permanent.disabled = true;
+    blockHint.textContent = t('blockDisabled.unavailable');
     load(layers, () => request('diagnose', { query: { ip } }), (data) => {
+      const label = countryBadge(data.country, true);
+      region.replaceChildren(...(label ? [label] : []));
+      blockDisabled = permanent.disabled = data.block_disabled !== '';
+      blockHint.textContent = blockDisabled ? t('blockDisabled.' + (data.block_disabled || 'unavailable')) : '';
       const states = { blocked: 'red', unavailable: 'muted', expired: 'amber', observation: 'blue',
         exempt: 'teal', clear: 'teal', allowed: 'teal', observed: 'blue' };
       layers.replaceChildren(...Array.from({ length: 5 }, (_, index) => {
@@ -948,8 +992,7 @@ function diagnose(ip) {
     load(trail, () => request('search', { query: { ip, start: now() - 30 * 86400, limit: 20 } }),
       (data) => trail.replaceChildren(accessList(data.items, { inspectIP: false })));
     load(previous, () => request('priors', { query: { target: ip } }), (data) => {
-      const total = Object.entries(data).filter(([key]) => key === 'ban' || key === 'blacklist.add' || key === 'blacklist.auto')
-        .reduce((sum, [, count]) => sum + count, 0);
+      const total = ['ban', 'blacklist.add', 'blacklist.auto', 'fail2ban'].reduce((sum, key) => sum + (data[key] || 0), 0);
       previous.replaceChildren(icon('audit'), text('strong', t('priors')), badge(t('priorsCount', { number: number(total) }), 'blue'));
     });
   };
@@ -957,7 +1000,7 @@ function diagnose(ip) {
     const control = event.currentTarget;
     control.disabled = true;
     try {
-      await operate(method, data, () => { show(); refreshFeed?.(); });
+      await operate(method, data, updated);
     } finally { control.disabled = false; }
   };
   const fullHistory = button(t('all30'), () => {
@@ -967,9 +1010,10 @@ function diagnose(ip) {
   }, { kind: 'plain', glyph: 'arrow' });
   body.append(heading, layers, previous,
     panel('trail', trail, { glyph: 'traffic', className: 'inset-panel', accessory: fullHistory }));
-  dialog.append(div('dialog-actions sticky-actions',
+  dialog.append(div('sticky-actions', blockHint, div('dialog-actions',
     button(t('unbanOnly'), action('unban', { ip }), { glyph: 'unlock' }),
-    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7 }), { kind: 'button primary', glyph: 'shield' })));
+    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7 }), { kind: 'button primary', glyph: 'shield' }),
+    permanent)));
   dialog.showModal();
   show();
 }

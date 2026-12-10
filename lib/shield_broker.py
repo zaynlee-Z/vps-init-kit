@@ -17,7 +17,7 @@ import sys
 from threading import RLock
 import time
 
-from edge_policy import DNS_NAME, ISO, PUBLIC_ROLES, blacklist, countries, read_json, role_sites, site_host, whitelist
+from edge_policy import DNS_NAME, ISO, PUBLIC_ROLES, blacklist, countries, is_global_unicast, read_json, role_sites, site_host, whitelist
 import edge_runtime
 from edge_runtime import BAN_KINDS, lock
 import shield_lifecycle as lifecycle
@@ -193,7 +193,7 @@ def compliance(edge, *, enrolled, verify):
         lifecycle.audit_proxy_group(edge_runtime.run if edge.root == Path("/") else None, unit_dir, gid)
         lifecycle.audit_managed_file(edge.root / lifecycle.NPM_TIMEZONE_ENV.relative_to("/"),
                                      lifecycle.npm_timezone_config(edge.root))
-        return True
+        return not lifecycle.collector_input_permissions(edge.root)
 
     def sockets():
         user = lifecycle.service_user()
@@ -412,10 +412,22 @@ class Broker:
                                for name, _, country, deny in policy.get("probes", [])] if active else [],
                     "summary": output.getvalue()[:12000]}
         fields(params, ("ip",))
-        ip = str(address(string(params["ip"], 64)))
+        addr = address(string(params["ip"], 64))
+        ip = str(addr)
         with redirect_stdout(io.StringIO()) as output:
             layers = edge.diagnose(ip)
-        return {"ip": ip, "layers": layers, "summary": output.getvalue()[:12000]}
+        if layers[2].get("state") == "exempt":
+            block_disabled = "allowlisted"
+        elif not (edge.state / "enabled").is_file() or (edge.state / "rollback.json").exists():
+            block_disabled = "unavailable"
+        else:
+            try:
+                allowed = is_global_unicast(addr) and not edge_runtime.in_networks(
+                    addr, edge.shield_protected_sources(context(ctx)[0]))
+                block_disabled = "" if allowed else "protected"
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                block_disabled = "unavailable"
+        return {"ip": ip, "layers": layers, "block_disabled": block_disabled, "summary": output.getvalue()[:12000]}
 
     def _write(self, method, params, ctx):
         edge = self.edge
@@ -476,7 +488,7 @@ class Broker:
         if method.startswith(("blacklist.", "whitelist.")):
             allow = method.startswith("whitelist.")
             operation = method.split(".")[1]
-            optional = ("days", "exempt", "note") if allow and operation == "add" else ("days",) if operation == "add" else ()
+            optional = (("days", "exempt", "note") if allow else ("days", "note")) if operation == "add" else ()
             fields(params, ("source",), optional)
             source = string(params["source"], 253)
             net = None
@@ -488,11 +500,11 @@ class Broker:
                     raise
                 source = source.lower()
             days = integer(params["days"], 1, 90) if "days" in params else None
+            note = string(params.get("note", ""), 200)
+            if any(not ch.isprintable() for ch in note):
+                raise ValueError("invalid note")
             if allow:
                 exempt = boolean(params.get("exempt", False))
-                note = string(params.get("note", ""), 200)
-                if any(not ch.isprintable() for ch in note):
-                    raise ValueError("invalid note")
                 return source, lambda: edge.shield_policy_change(
                     "source-whitelist.conf", lambda: edge.wl(operation, source, exempt=exempt, days=days, note=note)
                 )
@@ -500,7 +512,7 @@ class Broker:
             def block():
                 if operation == "add":
                     edge.shield_block_guard(net, context(ctx)[0])
-                edge.shield_policy_change("source-blacklist.conf", lambda: edge.bl(operation, source, days=days or 30))
+                edge.shield_policy_change("source-blacklist.conf", lambda: edge.bl(operation, source, days=days, note=note))
 
             return source, block
         if method.startswith("geo."):

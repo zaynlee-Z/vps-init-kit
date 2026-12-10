@@ -134,4 +134,5 @@ action = vpskit-edge[kind=recidive, name=vpskit-recidive]
 logpath = /var/log/fail2ban.log
 maxretry = 2
 findtime = 7d
-bantime = -1
+# Permanent promotion is handled by Edge after checking recent successful access.
+bantime = 24h

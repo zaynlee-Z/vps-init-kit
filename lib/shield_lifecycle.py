@@ -1,7 +1,9 @@
 """Install and inspect the opt-in Shield services from the edge lifecycle."""
 
 from contextlib import contextmanager, suppress
+import errno
 import fcntl
+import grp
 import hashlib
 import ipaddress
 import json
@@ -16,6 +18,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from edge_policy import BASE, DNS_NAME, TPL, atomic, parse_ports_env, read_json, require
+from safe_paths import absolute_parts, apply_metadata, directory, regular
 
 UNITS = ("vpskit-shield-broker.socket", "vpskit-shield-broker.service", "vpskit-shield.service")
 ENABLED_UNITS = (UNITS[0], UNITS[2])
@@ -34,7 +37,7 @@ NPMPLUS_SOCKET_VOLUME = "      - /run/vpskit-shield-http:/run/vpskit-shield-http
 PROXY_KEYS = ("SHIELD_ORIGIN", "SHIELD_PROXY_UID", "SHIELD_PROXY_GID", "SHIELD_PROXY_MANAGED")
 WEB_ROOT = Path("templates/shield/web")
 PYTHON_FILES = (
-    "edge_access_log.py", "edge_policy.py", "edge_runtime.py",
+    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
     "srv_admin_bind.py", "ssh_whitelist.py",
@@ -286,8 +289,80 @@ def preflight_release(root, domain, run):
         return raw, files
 
 
+def collector_input_permissions(root, *, repair=False):
+    """Inspect or repair existing collector inputs using pinned descriptors."""
+    drift = []
+
+    def metadata(fd, uid, gid, mode, path):
+        info = os.fstat(fd)
+        if info.st_uid != uid:
+            drift.append(str(path))
+        elif info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode:
+            if repair:
+                apply_metadata(fd, mode, uid, gid)
+            else:
+                drift.append(str(path))
+
+    def file_metadata(parent, name, uid, gid, mode, path):
+        try:
+            fd = regular(name, parent)
+        except FileNotFoundError:
+            return
+        except ValueError:
+            drift.append(str(path))
+            return
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            drift.append(str(path))
+            return
+        try:
+            metadata(fd, uid, gid, mode, path)
+        finally:
+            os.close(fd)
+
+    logs = root / "srv/logs"
+    npm = logs / "npmplus"
+    try:
+        with directory(absolute_parts(str(logs))) as parent, directory((npm.name,), parent=parent) as fd:
+            if os.fstat(fd).st_uid == NPMPLUS_UID:
+                metadata(parent, 0, grp.getgrnam("adm").gr_gid, 0o750, logs)
+                metadata(fd, NPMPLUS_UID, NPMPLUS_UID, 0o750, npm)
+                for name in os.listdir(fd):
+                    if name.endswith(".log"):
+                        file_metadata(fd, name, NPMPLUS_UID, NPMPLUS_UID, 0o640, npm / name)
+            else:
+                drift.append(str(npm))
+    except FileNotFoundError:
+        pass
+    except NotADirectoryError:
+        drift.append(str(npm))
+
+    geo = root / "srv/data/vpskit-geoip"
+    try:
+        with directory(absolute_parts(str(geo))) as fd:
+            metadata(fd, 0, 0, 0o755, geo)
+            if os.fstat(fd).st_uid == 0:
+                current = geo / "current.mmdb"
+                name = current.name
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    # Edge publishes a relative link to an immutable, versioned database.
+                    name = os.readlink(name, dir_fd=fd)
+                    if info.st_uid != 0 or not re.fullmatch(r"[a-f0-9]{64}\.mmdb", name):
+                        drift.append(str(current))
+                        return drift
+                file_metadata(fd, name, 0, 0, 0o644, current)
+    except FileNotFoundError:
+        pass
+    except NotADirectoryError:
+        drift.append(str(geo))
+    return drift
+
+
 def install(root=Path("/"), *, files=None):
     root = Path(root)
+    collector_input_permissions(root, repair=True)
     if files is None:
         files = {path.relative_to(BASE): path.read_bytes() for path in release_files()}
     unit_dir = root / "etc/systemd/system"
@@ -473,6 +548,7 @@ def audit(run, *, chain=False):
             ledger.close()
     if not installed:
         return result
+    result["collector_permission_drift"] = collector_input_permissions(Path("/"))
     audit_units(unit_dir)
     _, _, configured_gid = proxy_settings(env=env)
     audit_proxy_group(run, unit_dir, configured_gid)

@@ -6,7 +6,7 @@
     notifempty
     compress
     delaycompress
-    create
+    create 0640 20010 20010
     sharedscripts
     postrotate
         if /usr/bin/docker inspect -f '{{.State.Running}}' npmplus 2>/dev/null | grep -qx true; then
