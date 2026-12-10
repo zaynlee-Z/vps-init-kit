@@ -239,8 +239,10 @@ def compliance(edge, *, enrolled, verify):
         return (
             re.search(r'(?m)^\s*if\s*\(\s*\$vpskit_peer\s*~\s*"' + re.escape(tailscale) + r'"\s*\)' + allowed,
                       rules)
-            and re.search(r"(?m)^\s*location\s+/\s*\{[^}]*?\bproxy_pass\s+http://unix:/run/vpskit-shield-http/http\.sock:;",
-                          contents[deny.end():])
+            and re.search(
+                r"(?m)^\s*location\s+(?:~\s+\^/|/)\s*\{[^}]*?\bproxy_pass\s+http://unix:/run/vpskit-shield-http/http\.sock:?;",
+                contents[deny.end():],
+            )
         )
 
     check("kernel", lambda: edge.root == Path("/") and edge_runtime.table_exists())

@@ -1145,14 +1145,15 @@ class IntegrationTests(Workspace, unittest.TestCase):
         self.assertNotIn("$http_x_forwarded_for", guard)
         self.assertNotIn("$remote_addr", guard)
         locations = dict(re.findall(r"^location ([^\n]+) \{\n(.*?)\n\}", guard, re.M | re.S))
-        self.assertEqual(list(locations), ["/", "= /api/events", "= /api/stream"])
+        self.assertEqual(list(locations), ["~ ^/", "= /api/events", "= /api/stream"])
+        self.assertNotIn("location / {", guard)
         for scope, block in locations.items():
-            for directive in ("proxy_pass http://unix:/run/vpskit-shield-http/http.sock:;",
+            for directive in ("proxy_pass http://unix:/run/vpskit-shield-http/http.sock;",
                               "proxy_http_version 1.1;", "proxy_set_header Host $http_host;",
                               "proxy_set_header X-Real-IP $vpskit_peer;", "proxy_set_header X-Forwarded-Proto https;",
                               'proxy_set_header Connection "";'):
                 self.assertIn(directive, block)
-            if scope != "/":
+            if scope != "~ ^/":
                 for directive in ("proxy_buffering off;", "proxy_cache off;", "proxy_read_timeout 3600s;",
                                   "chunked_transfer_encoding on;"):
                     self.assertIn(directive, block)
@@ -1193,7 +1194,7 @@ class IntegrationTests(Workspace, unittest.TestCase):
             good.replace('$vpskit_peer ~', '$http_x_forwarded_for ~'),
             good.replace('    return 444;', '    # return 444;'),
             good.replace('    proxy_pass ', '    # proxy_pass '),
-            good.replace('/run/vpskit-shield-http/http.sock:', '/run/other.sock:'),
+            good.replace('/run/vpskit-shield-http/http.sock;', '/run/other.sock;'),
         ):
             with self.subTest(broken=broken):
                 guard.write_text(broken)
