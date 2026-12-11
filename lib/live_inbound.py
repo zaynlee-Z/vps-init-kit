@@ -114,6 +114,7 @@ class FormattedEvent:
     peer: str
     summary: str
     is_deny: bool
+    service: str = ""
 
 
 def source_whitelist(root):
@@ -226,7 +227,7 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
             else:
                 sev, is_deny = "ok", False
             summary = f"site={access.site} service={access.service} method={access.method} reason={reason}{note}"
-            return FormattedEvent("npm", sev, f"{status:<4d}", access.ip, summary, is_deny)
+            return FormattedEvent("npm", sev, f"{status:<4d}", access.ip, summary, is_deny, service=access.service)
         if raw_line[:4].isdigit():
             if "handshake rejected while SSL handshaking" in raw_line or "WRONG_VERSION_NUMBER" in raw_line:
                 return FormattedEvent("npm", "warn", "TLS ", extract_ip(raw_line), "TLS 握手失败", True)

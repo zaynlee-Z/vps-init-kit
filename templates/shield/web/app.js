@@ -520,6 +520,11 @@ function serviceName(slug) {
   return t('service.' + slug) === 'service.' + slug ? slug || t('unknown') : t('service.' + slug);
 }
 
+function serviceBadge(service, viaNpm) {
+  return element('span', { class: 'service-label' }, text('strong', serviceName(service)),
+    viaNpm && element('span', { class: 'via-npm', title: t('viaNpmTitle') }, t('viaNpm')));
+}
+
 function stackState(stack) {
   if (!stack.installed) return ['missing', 'muted'];
   if (stack.running === true) return ['running', 'teal'];
@@ -601,14 +606,15 @@ function accessList(rows, { actions = false, inspectIP = true, emptyLabel = 'emp
     button(t('allow'), () => trustedDialog({ source: row.ip, changed }), { kind: 'button small' }),
     button(t('deny'), () => blockSource(row.ip, changed), { kind: 'button small soft-danger' }));
   const source = (row) => sourceWithCountry(inspectIP ? ipButton(row.ip) : code(row.ip), row.country, row.ip, row.whitelisted);
+  const service = (row) => serviceBadge(row.service, ['npm', 'npm-fallback', 'npm-error'].includes(row.source));
   const desktop = table(['time', 'source', 'service', 'status', ...(actions ? ['action'] : [])],
-    rows.map((row) => [code(clock(row.last_seen)), source(row), serviceName(row.service),
+    rows.map((row) => [code(clock(row.last_seen)), source(row), service(row),
       activityStatus(row), ...(actions ? [rowActions(row)] : [])]), 'desktop-only access-table');
   const mobile = div('mobile-only card-stream', rows.map((row) => {
     const ban = activeBans?.get(row.ip);
     return element('article', { class: 'access-card' },
       div('between access-meta', code(clock(row.last_seen)), activityStatus(row)),
-      div('access-path', source(row), icon('arrow'), text('strong', serviceName(row.service))),
+      div('access-path', source(row), icon('arrow'), service(row)),
       ban && div('between event-ban', badge(t('pool.' + ban.kind), 'amber'), ttl(ban),
         button(t('unban'), () => operate('unban', { ip: row.ip }, () => unbanned(row.ip)),
           { kind: 'button small accent', glyph: 'unlock' })),
@@ -754,8 +760,10 @@ function inboundName(source) {
 
 function inboundRow(row) {
   const tone = { ok: 'teal', info: 'blue', warn: 'amber', deny: 'red' }[row.severity] || 'muted';
+  const service = row.source === 'npm' && (row.service || row.summary.match(/(?:^|\s)service=(\S+)/)?.[1]);
   return element('article', { class: 'inbound-row' },
-    div('inbound-time', code(clock(row.ts))), div('inbound-source', inboundName(row.source)),
+    div('inbound-time', code(clock(row.ts))),
+    div('inbound-source', service ? serviceBadge(service, true) : inboundName(row.source)),
     div('inbound-status', badge(row.badge.trim(), tone)),
     div('inbound-peer', sourceWithCountry(row.peer ? ipButton(row.peer) : code('—'), row.country, row.peer, row.whitelisted)),
     text('p', row.summary, 'inbound-summary'),
@@ -771,7 +779,7 @@ function inboundSummaryTemplate(summary) {
 }
 
 function foldInbound(previous, row, enabled) {
-  const key = JSON.stringify([row.source, row.peer, row.severity, row.badge.trim(), row.is_deny,
+  const key = JSON.stringify([row.source, row.service || '', row.peer, row.severity, row.badge.trim(), row.is_deny,
     row.whitelisted, inboundSummaryTemplate(row.summary)]);
   const same = enabled && previous?.key === key && row.ts >= previous.ts && row.ts - previous.firstTs <= 10;
   return { ...row, key, firstTs: same ? previous.firstTs : row.ts, count: same ? previous.count + 1 : 1 };
@@ -783,7 +791,8 @@ function normalLocalInbound(row) {
   const statuses = [row.badge.trim(), ...Array.from(codes, (match) => match[1])];
   if (statuses.some((status) => /^\d{3}$/.test(status) && !['200', '204', '304'].includes(status))) return false;
   if (/\b(?:warn(?:ing)?|alert|error|err|crit(?:ical)?|emerg|fatal|den(?:y|ied)|reject(?:ed)?|block(?:ed)?|drop(?:ped)?|fail(?:ed|ure)?|ban(?:ned)?|refused|unauthorized|forbidden)\b|告警|警告|异常|拒绝|拦截|封禁|失败/i.test(row.badge + ' ' + row.summary)) return false;
-  return Boolean(peerChannel(row.peer) || /\b(?:svc|service)=vpskit-shield\b/.test(row.summary));
+  return Boolean(peerChannel(row.peer) || row.service === 'vpskit-shield'
+    || /\b(?:svc|service)=vpskit-shield\b/.test(row.summary));
 }
 
 function validInboundIP(value) {
@@ -800,7 +809,7 @@ function inboundTraffic(container) {
   const filter = state.inbound;
   const online = element('p', { class: 'inbound-online', role: 'status' });
   const rows = div('inbound-list');
-  const headings = ['time', 'inboundSource', 'status', 'inboundPeer', 'inboundSummary', 'frequency'];
+  const headings = ['time', 'inboundService', 'status', 'inboundPeer', 'inboundSummary', 'frequency'];
   const header = div('inbound-row inbound-header',
     headings.map((key, i) => text('span', t(key), 'inbound-' + ['time', 'source', 'status', 'peer', 'summary', 'count'][i])));
   const waiting = div('inbound-wait', empty('inboundEmpty'));

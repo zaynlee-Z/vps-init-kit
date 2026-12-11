@@ -649,6 +649,8 @@ class Broker:
                     if ((not ip or ip == peer) and (not deny_only or event.is_deny)
                             and (not whitelist_only or whitelisted)):
                         data = {**asdict(event), "peer": peer, "ts": int(time.time())}
+                        if not event.service:
+                            data.pop("service")
                         if whitelist_only:
                             data["whitelisted"] = True
                         await send("inbound", data)

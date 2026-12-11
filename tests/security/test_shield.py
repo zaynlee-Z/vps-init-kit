@@ -461,6 +461,21 @@ def access_line(ts, *, service="cpa-api", code=200):
     return f"[{when}] peer={PEER} site=api{field} method=GET reason=none status={code}\n"
 
 
+class LiveInboundTests(unittest.TestCase):
+    def test_npm_service_is_structured_without_changing_the_summary(self):
+        for service in ("komari", "vaultwarden", "vpskit-shield", "cpa-api", "fallback", None):
+            with self.subTest(service=service):
+                event = live_inbound.format_event("npm", access_line(Clock().now, service=service))
+                expected = service or "unknown"
+                self.assertEqual(event.service, expected)
+                self.assertEqual(event.summary, f"site=api service={expected} method=GET reason=none")
+        for message, badge in (("[error] upstream timed out", "ERR "),
+                               ("[info] handshake rejected while SSL handshaking", "TLS ")):
+            with self.subTest(badge=badge):
+                event = live_inbound.format_event("npm", f"2026/06/05 12:00:00 {message}, client: {PEER}")
+                self.assertEqual((event.badge, event.service), (badge, ""))
+
+
 class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.setup_workspace()
@@ -823,6 +838,37 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
                         await receive()
                     self.assertEqual(error.exception.code, "invalid")
             discover.assert_not_called()
+
+    async def test_live_inbound_sse_includes_service_for_npm_access(self):
+        headers = await self.session()
+
+        @asynccontextmanager
+        async def follow(sources, *, root):
+            queue = asyncio.Queue()
+            for line in (access_line(self.clock(), service="komari"),
+                         f"2026/06/05 12:00:00 [error] upstream timed out, client: {PEER}"):
+                queue.put_nowait(("npm", live_inbound.format_event("npm", line)))
+            yield list(sources), queue
+
+        with patch.object(live_inbound, "follow_sources", follow):
+            status, _, reader, writer = await self.request(
+                "GET", "/api/live-inbound?sources=npm", headers=headers, stream=True)
+            try:
+                self.assertEqual(status, 200)
+                for prefix in (b"retry: ", b"event: sources\n"):
+                    self.assertTrue((await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)).startswith(prefix))
+                for badge, service in (("200", "komari"), ("ERR", None)):
+                    frame = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+                    self.assertTrue(frame.startswith(b"event: inbound\ndata: "), frame)
+                    data = json.loads(frame.split(b"data: ", 1)[1])
+                    self.assertEqual((data["source"], data["badge"].strip(), data["peer"]), ("npm", badge, PEER))
+                    if service:
+                        self.assertEqual(data["service"], service)
+                    else:
+                        self.assertNotIn("service", data)
+            finally:
+                writer.close()
+                await writer.wait_closed()
 
     async def test_live_inbound_sse_filters_redacts_and_reaps_children(self):
         self.http.origin = "https://ops-kit.example.org"
@@ -1480,6 +1526,15 @@ const document = Object.assign(new Element('document'), {body, documentElement: 
   querySelector: tag => nodes[tag], querySelectorAll: () => body.find(x => x.tag === 'dialog' && x.open)});
 const location = {origin: 'https://shield.example.test', protocol: 'https:', pathname: '/traffic'};
 const peer = '18.143.235.216';
+const accessEvents = [
+  ['npm', 'komari', 'Komari', true],
+  ['npm-fallback', 'fallback', '默认站点', true],
+  ['npm-error', 'unknown', '未知服务', true],
+  ['fail2ban', 'fail2ban', 'Fail2ban', false],
+  ['ufw', 'firewall', '防火墙', false],
+  ['sshd', 'ssh', 'SSH', false],
+  ['s-ui', 's-ui', 's-ui', false],
+];
 let blockDisabled = '';
 const writes = [];
 let milliseconds = 0;
@@ -1502,7 +1557,7 @@ const ctx = vm.createContext({document, Node: Element, window: new Element('wind
       search: {items: url.searchParams.get('whitelist_only') === 'true' ? [
         {ip: peer, whitelisted: true, service: 'cpa-api', status: 200, last_seen: 1780646400},
         {ip: '1.1.1.1', whitelisted: false, service: 'cpa-api', status: 200, last_seen: 1780646400}
-      ] : []},
+      ] : accessEvents.map(([source, service]) => ({ip: peer, source, service, last_seen: 1780646400}))},
       overview: {db_bytes: 0, quota_bytes: 1024, sui_net_ip: '172.22.0.20'}, priors: {ban: 1, fail2ban: 3},
     }[route];
     return {ok: true, json: async () => ({ok: true, data})};
@@ -1517,6 +1572,26 @@ const classes = (node, name) => (node.attrs.class || '').split(' ').includes(nam
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const control = label => appRoot.find(x => x.tag === 'button' && x.textContent === label)[0];
 const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound').at(-1);
+const assertNpmChip = (label, service, english = false) => {
+  assert.equal(label.find(node => node.tag === 'strong')[0].textContent, service);
+  const chip = label.querySelector('.via-npm');
+  assert.equal(chip.textContent, english ? 'via NPM' : 'NPM 中转');
+  assert.equal(chip.attrs.title, english ? 'Proxied via NPMplus' : '经 NPMplus 反向代理中转');
+  assert.equal(chip.attrs.style, undefined);
+};
+const assertAccessServices = container => {
+  for (const selector of ['.access-table', '.card-stream']) {
+    const labels = container.querySelector(selector).querySelectorAll('.service-label');
+    assert.equal(labels.length, accessEvents.length);
+    accessEvents.forEach(([, , name, viaNpm], i) => {
+      if (viaNpm) assertNpmChip(labels[i], name);
+      else {
+        assert.equal(labels[i].textContent, name);
+        assert.equal(labels[i].querySelector('.via-npm'), undefined);
+      }
+    });
+  }
+};
 
 (async () => {
   run('state.enrolled = true; render()');
@@ -1559,10 +1634,12 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
   assert.equal(row.querySelector('.flag-svg').children[0].attrs.href, '/flags.svg#flag-SG');
   assert.ok(row.textContent.includes(record.summary));
   assert.equal(row.querySelector('.red').textContent, 'DENY');
+  assert.equal(row.querySelector('.via-npm'), undefined);
   await row.querySelector('.ip-button').fire('click');
   await settle();
   const inboundDrawer = document.querySelectorAll()[0];
   assert.equal(inboundDrawer.querySelectorAll('.layer').length, 5);
+  assertAccessServices(inboundDrawer.querySelector('.diagnosis-trail'));
   inboundDrawer.close();
   const head = events()[0];
   assert.equal(control('削峰合并').attrs['aria-pressed'], 'true');
@@ -1581,12 +1658,37 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
   assert.equal(events().length, 2);
   await control('清空屏幕').fire('click');
 
+  const npm = {...record, source: 'npm', service: 'komari', severity: 'ok', is_deny: false,
+    badge: '200', summary: 'site=other service=fallback method=GET reason=none'};
+  inbound().emit('inbound', npm);
+  assertNpmChip(events()[0].querySelector('.inbound-source'), 'Komari');
+  inbound().emit('inbound', {...npm, service: 'vaultwarden', ts: npm.ts + 1});
+  assert.equal(events().length, 2);
+  assertNpmChip(events()[0].querySelector('.inbound-source'), 'Vaultwarden');
+  inbound().emit('inbound', {...npm, service: undefined});
+  assertNpmChip(events()[0].querySelector('.inbound-source'), '默认站点');
+  run('toggleLanguage()');
+  inbound().emit('inbound', {...npm, ts: npm.ts + 2});
+  assertNpmChip(events()[0].querySelector('.inbound-source'), 'Komari', true);
+  run('toggleLanguage()');
+  for (const [source, badge, summary, label] of [
+    ['fw', 'DROP', 'Firewall drop', run("inboundName('fw')")],
+    ['npm', 'TLS', 'TLS 握手失败', 'NPMplus'],
+    ['npm', 'ERR', 'Nginx 错误', 'NPMplus'],
+  ]) {
+    inbound().emit('inbound', {...record, source, badge, summary});
+    assert.equal(events()[0].querySelector('.inbound-source').textContent, label);
+    assert.equal(events()[0].querySelector('.via-npm'), undefined);
+  }
+  await control('清空屏幕').fire('click');
+
   assert.equal(control('隐藏高频正常/本机流').attrs['aria-pressed'], 'true');
   const health = {...record, source: 'npm', country: '', severity: 'ok', is_deny: false,
     badge: '200', summary: 'site=admin service=vpskit-shield method=GET reason=none'};
   for (const local of ['127.0.0.1', '::1', '172.22.0.20', peer]) {
     inbound().emit('inbound', {...health, peer: local});
   }
+  inbound().emit('inbound', {...health, service: 'vpskit-shield', summary: 'site=admin method=GET reason=none'});
   assert.equal(events().length, 0);
   for (const status of ['409', '429', '444', '451', '499', '503']) {
     inbound().emit('inbound', {...health, peer: '172.22.0.20', badge: status});
@@ -1597,7 +1699,7 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
   assert.ok(events().some(event => event.textContent.includes('s-ui 管理员通道')));
   assert.ok(events().some(event => event.textContent.includes('本机回环')));
   await control('隐藏高频正常/本机流').fire('click');
-  assert.equal(events().length, 12);
+  assert.equal(events().length, 13);
   await control('隐藏高频正常/本机流').fire('click');
   assert.equal(events().length, 8);
   await control('清空屏幕').fire('click');
@@ -1644,6 +1746,8 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
   await control('30 天访问记录（入库）').fire('click');
   assert.ok(previous.closed);
   assert.ok(calls.some(url => url.pathname === '/api/search' && url.searchParams.has('start')));
+  await settle();
+  assertAccessServices(appRoot.querySelector('.traffic-results'));
   await control('只看白名单').fire('click');
   await control('隐藏高频正常/本机流').fire('click');
   await settle();
@@ -1653,9 +1757,11 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
   assert.ok(!appRoot.textContent.includes('1.1.1.1'));
   await control('核心入站实时流（不落库）').fire('click');
   previous = inbound();
-  location.pathname = '/audit';
+  location.pathname = '/overview';
   run('render()');
   assert.ok(previous.closed);
+  await settle();
+  assertAccessServices(appRoot.querySelector('.overview-live'));
   const feed = run(`accessList(['unban', 'found'].map(reason => ({ip: '${peer}', service: 'fail2ban',
                            country: 'SG', reason, blocked: false, last_seen: 1780646400})))`);
   assert.equal(feed.find(x => classes(x, 'country-badge')).length, 4);

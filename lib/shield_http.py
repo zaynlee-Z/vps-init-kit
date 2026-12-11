@@ -350,6 +350,8 @@ class HTTPServer:
                         event, data = frame["event"], frame["data"]
                         if event == "inbound":
                             data["country"] = self._country(data["peer"])
+                            if not data.get("service"):
+                                data.pop("service", None)
                         if event == "heartbeat":
                             writer.write(b": heartbeat\n\n")
                         else:
