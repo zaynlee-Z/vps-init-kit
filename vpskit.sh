@@ -111,6 +111,7 @@ CLI_NPM_REBUILD="false"
 CLI_LIVE_SOURCES=""
 CLI_LIVE_IP=""
 CLI_LIVE_DENY_ONLY="false"
+CLI_LIVE_WHITELIST_ONLY="false"
 CLI_LIVE_RAW="false"
 CLI_LIVE_NO_COLOR="false"
 
@@ -131,7 +132,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               --force 强制卸表并保留交接清单与核验结果
   --edge-probe | --edge-check-ports | --edge-check-logs
                                               C2 候选探针、容器端口与脱敏日志覆盖核验
-  --site list | add HOST [--role api|sub|status] | del HOST
+  --site list | add HOST [--role api|sub|status] [--stack STACK_ID] | del HOST
+      --stack 关联已受管的 /srv 栈（例如 04-komari）或 vpskit-shield
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|del> ...                     管理手工白名单并自动校验同步生效
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
@@ -186,7 +188,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               受管边缘启用时，单 IP 解封与 --edge-unban 使用相同的 24 小时冷却期
   --npm-reset-pw                            自动查询 NPMplus 管理员邮箱并无痕重置密码（可选同时关闭 2FA）
   --npm-repair [--rebuild]                  NPMplus 异常自愈：清理残留 Socket 并重启（--rebuild 重建边缘加固镜像并同步策略）
-  --live [sources] [--ip IP] [--deny-only] [--raw]
+  --live [sources] [--ip IP] [--deny-only] [--whitelist-only] [--raw]
                                             实时入站请求监控：从进入时刻起捕获 ssh/npm/sui/f2b/fw/cpa/derp 等新事件
                                             NPMplus 始终仅显示脱敏字段；Shield → 实时访问也可按需查看
   --passwd-root                            交互式修改 root 密码（su - 使用，SSH 公钥认证不变）
@@ -358,6 +360,10 @@ parse_args() {
                 ;;
             --deny-only)
                 CLI_LIVE_DENY_ONLY="true"
+                shift
+                ;;
+            --whitelist-only)
+                CLI_LIVE_WHITELIST_ONLY="true"
                 shift
                 ;;
             --raw)
@@ -560,8 +566,8 @@ parse_args() {
     if [[ "$CLI_NPM_REBUILD" == true && "$ACTION_MODE" != npm-repair ]]; then
         die "--rebuild 仅用于 --npm-repair"
     fi
-    if [[ -n "$CLI_LIVE_SOURCES$CLI_LIVE_IP" || "$CLI_LIVE_DENY_ONLY" == true || "$CLI_LIVE_RAW" == true || "$CLI_LIVE_NO_COLOR" == true ]] && [[ "$ACTION_MODE" != live-inbound ]]; then
-        die "--sources / --ip / --deny-only / --raw / --no-color 仅用于 --live"
+    if [[ -n "$CLI_LIVE_SOURCES$CLI_LIVE_IP" || "$CLI_LIVE_DENY_ONLY" == true || "$CLI_LIVE_WHITELIST_ONLY" == true || "$CLI_LIVE_RAW" == true || "$CLI_LIVE_NO_COLOR" == true ]] && [[ "$ACTION_MODE" != live-inbound ]]; then
+        die "--sources / --ip / --deny-only / --whitelist-only / --raw / --no-color 仅用于 --live"
     fi
 }
 
@@ -986,6 +992,7 @@ main() {
             [[ -n "$CLI_LIVE_SOURCES" ]] && live_args+=(--sources "$CLI_LIVE_SOURCES")
             [[ -n "$CLI_LIVE_IP" ]] && live_args+=(--ip "$CLI_LIVE_IP")
             [[ "$CLI_LIVE_DENY_ONLY" == "true" ]] && live_args+=(--deny-only)
+            [[ "$CLI_LIVE_WHITELIST_ONLY" == "true" ]] && live_args+=(--whitelist-only)
             [[ "$CLI_LIVE_RAW" == "true" ]] && live_args+=(--raw)
             [[ "$CLI_LIVE_NO_COLOR" == "true" ]] && live_args+=(--no-color)
             live_inbound_run "${live_args[@]}"

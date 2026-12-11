@@ -18,13 +18,15 @@ import sys
 from threading import RLock
 import time
 
-from edge_policy import DNS_NAME, ISO, PUBLIC_ROLES, blacklist, countries, is_global_unicast, read_json, role_sites, site_host, whitelist
+from edge_policy import (DNS_NAME, ISO, PUBLIC_ROLES, SRV_STACKS, STACK_SERVICES, blacklist,
+                         countries, is_global_unicast, read_json, whitelist)
 import edge_runtime
 from edge_runtime import BAN_KINDS, lock
 import live_inbound
 import shield_lifecycle as lifecycle
 from shield_auth import AuthError, Locked, TOKEN_RE
-from shield_store import DEFAULT_DB, address, canonical, database_usage, network, quota_check
+from shield_collector import read_collector_status
+from shield_store import DEFAULT_DB, address, canonical, database_usage, network, quota_check, whitelist_matcher
 
 BROKER_SOCKET = Path("/run/vpskit-shield/broker.sock")
 MAX_FRAME = 256 * 1024
@@ -129,14 +131,14 @@ def boolean(value):
 
 
 def live_filters(values):
-    fields(values, (), ("sources", "ip", "deny_only"))
+    fields(values, (), ("sources", "ip", "deny_only", "whitelist_only"))
     sources = values.get("sources", list(live_inbound.CORE_SOURCES))
     if (not isinstance(sources, list) or not 1 <= len(sources) <= len(live_inbound.ALL_KNOWN_SOURCES)
             or any(source not in live_inbound.ALL_KNOWN_SOURCES for source in sources)
             or len(set(sources)) != len(sources)):
         raise ValueError("invalid live sources")
     ip = str(address(string(values["ip"], 64))) if "ip" in values else None
-    return sources, ip, boolean(values.get("deny_only", False))
+    return sources, ip, boolean(values.get("deny_only", False)), boolean(values.get("whitelist_only", False))
 
 
 def context(value, *, session=False, csrf=False):
@@ -161,6 +163,7 @@ READS = {
     "edge.status", "edge.bans", "edge.whitelist", "edge.blacklist", "edge.geo",
     "edge.sites", "edge.diagnose", "edge.suggestions", "history.list", "history.priors", "audit.verify",
     "edge.stacks", "edge.compliance", "audit.list",
+    "edge.whitelist_networks",
 }
 WRITES = {
     "ban", "unban", "blacklist.add", "blacklist.del", "whitelist.add", "whitelist.del",
@@ -168,40 +171,60 @@ WRITES = {
     "unban.whitelist", "site.add", "site.del", "blacklist.auto", "blacklist.clear_auto",
 }
 
-STACKS = (
-    ("00-dockge", "dockge", None, "ops-dg"),
-    ("01-npmplus", "npmplus", 20010, "ops-npm"),
-    ("02-s-ui", "s-ui", None, "ops-sui"),
-    ("03-cpa", "cpa", 20030, "ops-cpa"),
-    ("04-komari", "komari", 20040, "status"),
-    ("05-vaultwarden", "vaultwarden", 20050, "vault"),
-    ("06-filebrowser", "filebrowser", 20060, "pan"),
-    ("07-derper", "derper", None, "derp"),
-    ("08-warp", "warp", None, None),
-    ("09-subboost", "subboost", None, "boost"),
-)
+def running_containers(root):
+    if root != Path("/"):
+        return None
+    with suppress(OSError, subprocess.SubprocessError):
+        result = subprocess.run(
+            ["docker", "--host", "unix:///var/run/docker.sock", "ps", "--format", "{{.Names}}"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=True,
+        )
+        return set(result.stdout.splitlines())
+    return None
+
+
+def shield_running(root):
+    if root == Path("/"):
+        with suppress(OSError, subprocess.SubprocessError):
+            result = subprocess.run(["systemctl", "is-active", lifecycle.UNITS[2]], text=True,
+                                    capture_output=True, timeout=2)
+            return result.stdout.strip() == "active"
+    return None
 
 
 def stack_inventory(edge):
-    domain = read_json(edge.ops / "edge.json", {}).get("domain", "")
+    config = edge.conf() if (edge.ops / "edge.json").is_file() else {}
+    origin = lifecycle.configured_origin(edge.root)
+    registered = {}
+    if config:
+        explicit = config.get("site_stacks", {})
+        for site in sorted(edge.site_inventory(config), key=lambda row: (row["host"] not in explicit, row["host"])):
+            if site["stack"] and site["url"]:
+                registered.setdefault(site["stack"], site["url"])
+    if origin:
+        registered["vpskit-shield"] = origin
     stacks = edge.root / "srv/stacks"
     inventory = [
         {"id": stack, "service": service, "uid": uid,
          "installed": any((stacks / stack / name).is_file() for name in ("compose.yaml", "compose.yml")),
-         "running": None,
-         "url": f"https://{prefix}.{domain}" if prefix and DNS_NAME.fullmatch(domain) else None}
-        for stack, service, uid, prefix in STACKS
+         "running": None, "url": None}
+        for stack, service, uid, _ in SRV_STACKS
     ]
-    if any(row["installed"] for row in inventory) and edge.root == Path("/"):
-        with suppress(OSError, subprocess.SubprocessError):
-            result = subprocess.run(
-                ["docker", "--host", "unix:///var/run/docker.sock", "ps", "--format", "{{.Names}}"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, check=True,
-            )
-            running = set(result.stdout.splitlines())
+    if any(row["installed"] for row in inventory):
+        running = running_containers(edge.root)
+        if running is not None:
             for row in inventory:
                 if row["installed"]:
                     row["running"] = row["service"] in running
+    shield = {"id": "vpskit-shield", "service": "vpskit-shield", "uid": None,
+              "installed": (edge.etc / "systemd/system" / lifecycle.UNITS[2]).is_file(),
+              "running": None, "url": None}
+    if shield["installed"]:
+        shield["running"] = shield_running(edge.root)
+    inventory.append(shield)
+    for row in inventory:
+        if row["installed"] and row["running"]:
+            row["url"] = registered.get(row["id"])
     return inventory
 
 
@@ -396,15 +419,25 @@ class Broker:
         edge = self.edge
         if method == "edge.compliance":
             fields(params)
-            return {"items": compliance(edge, enrolled=self.auth.ssh_status()["enrolled"],
-                                        verify=self.ledger.verify_audit_chain)}
+            result = {"items": compliance(edge, enrolled=self.auth.ssh_status()["enrolled"],
+                                          verify=self.ledger.verify_audit_chain)}
+            path = edge.root / lifecycle.COLLECTOR_STATUS.relative_to("/")
+            if path.exists():
+                try:
+                    result["collector_gaps"] = read_collector_status(path, lifecycle.service_user().pw_uid)
+                except (KeyError, ValueError):
+                    result["collector_gaps"] = {"collector_status_unavailable": 1}
+            return result
         if method == "edge.status":
             fields(params)
             enabled = (edge.state / "enabled").exists()
             policy = read_json(edge.state / "migration.json", {})
             return {"enabled": enabled, "phase": policy.get("phase", "observation"),
                     "rollback_pending": (edge.state / "rollback.json").exists(), "broker": True,
-                    "client_ip": context(ctx)[0], "pools": BAN_KINDS}
+                    "client_ip": context(ctx)[0], "pools": BAN_KINDS, "sui_net_ip": lifecycle.sui_net_ip(edge.root)}
+        if method == "edge.whitelist_networks":
+            fields(params)
+            return edge.source_whitelist_networks()
         if method == "edge.bans":
             fields(params, (), ("ip",))
             target = network(string(params["ip"], 64), strict=False) if "ip" in params else None
@@ -421,10 +454,9 @@ class Broker:
                                    min_ips=integer(params.get("min_ips", 4), 3, 100), quiet=True)[:30]
         if method == "edge.sites":
             fields(params)
-            config = edge.conf()
-            sites = [{"role": role, "host": site_host(host, config["domain"])}
-                     for role in (*PUBLIC_ROLES, "admin") for host in role_sites(config, role)]
-            return {"items": sites, "summary": "".join(f"{row['role']} {row['host']}\n" for row in sites)}
+            sites = list(edge.site_inventory(edge.conf()))
+            return {"items": sites, "stacks": STACK_SERVICES,
+                    "summary": "".join(f"{row['role']} {row['host']}\n" for row in sites)}
         if method == "edge.geo":
             fields(params)
             raw = (edge.ops / "geo-deny-countries.conf").read_text()
@@ -481,12 +513,16 @@ class Broker:
             return str(network(addr)), lambda: edge.unban_whitelist(addr, days=days, note=note, exempt=exempt)
         if method.startswith("site."):
             operation = method.split(".")[1]
-            fields(params, ("host", "role") if operation == "add" else ("host",), ("role",) if operation == "del" else ())
+            fields(params, ("host", "role") if operation == "add" else ("host",),
+                   ("role",) if operation == "del" else ("stack",))
             host = string(params["host"], 253, DNS_NAME).lower()
             role = string(params["role"], 12) if "role" in params else None
-            if role is not None and role not in PUBLIC_ROLES:
+            if role is not None and role not in PUBLIC_ROLES and (operation != "del" or role != "other"):
                 raise ValueError("invalid site role")
-            return host, lambda: edge.sites(operation, host, role)
+            stack = string(params["stack"], 32) if "stack" in params else None
+            if stack is not None and stack not in STACK_SERVICES:
+                raise ValueError("invalid managed stack ID")
+            return host, lambda: edge.sites(operation, host, role, stack=stack)
         if method == "blacklist.clear_auto":
             fields(params)
             return "", lambda: edge.shield_policy_change("source-blacklist.conf", edge.bl_clear_auto)
@@ -565,9 +601,10 @@ class Broker:
         return "", edge.policy if method == "policy.sync" else edge.drop
 
     async def _live(self, writer, request_id, params):
-        fields(params, ("context",), ("sources", "ip", "deny_only"))
+        fields(params, ("context",), ("sources", "ip", "deny_only", "whitelist_only"))
         args = context(params["context"], session=True)
-        selected, ip, deny_only = live_filters({key: value for key, value in params.items() if key != "context"})
+        selected, ip, deny_only, whitelist_only = live_filters(
+            {key: value for key, value in params.items() if key != "context"})
         await asyncio.to_thread(self.auth.session, *args, touch=False)
         if self.live_streams >= MAX_LIVE_STREAMS:
             raise RPCError("stream_limit", "too many live inbound streams")
@@ -578,13 +615,20 @@ class Broker:
                 "jsonrpc": "2.0", "id": request_id, "result": {"event": event, "data": data},
             }), 5)
 
+        def matcher():
+            nets = self.edge.source_whitelist_networks() if whitelist_only else ()
+            return whitelist_matcher(nets)
+
         try:
+            matches = await asyncio.to_thread(matcher)
             async with live_inbound.follow_sources(selected, root=self.edge.root) as (active, pending):
                 await send("sources", active)
                 next_auth = time.monotonic() + LIVE_HEARTBEAT
                 while True:
                     if time.monotonic() >= next_auth:
                         await asyncio.to_thread(self.auth.session, *args, touch=False)
+                        if whitelist_only:
+                            matches = await asyncio.to_thread(matcher)
                         await send("heartbeat", None)
                         next_auth = time.monotonic() + LIVE_HEARTBEAT
                     try:
@@ -596,11 +640,18 @@ class Broker:
                         await send("sources", active)
                         continue
                     try:
-                        peer = str(address(event.peer))
+                        addr = address(event.peer)
+                        peer = str(addr)
+                        whitelisted = matches(addr.packed)
                     except ValueError:
                         peer = ""
-                    if (not ip or ip == peer) and (not deny_only or event.is_deny):
-                        await send("inbound", {**asdict(event), "peer": peer, "ts": int(time.time())})
+                        whitelisted = False
+                    if ((not ip or ip == peer) and (not deny_only or event.is_deny)
+                            and (not whitelist_only or whitelisted)):
+                        data = {**asdict(event), "peer": peer, "ts": int(time.time())}
+                        if whitelist_only:
+                            data["whitelisted"] = True
+                        await send("inbound", data)
         finally:
             self.live_streams -= 1
 

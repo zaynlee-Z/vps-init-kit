@@ -1324,7 +1324,7 @@ main "$@"
         selections = [
             # [5] 域名与端口 -> [1] 域名防护 -> [2] 端口放行 -> [0] 返回
             "5",
-            "1", "1", "pan", "", "1", "feed", "3", "2", "feed", "1", "api2", "2", "0",
+            "1", "1", "pan", "", "06-filebrowser", "1", "feed", "3", "", "2", "feed", "1", "api2", "2", "", "0",
             "2", "2", "443/icmp", "2", "9999", "2", "3478/udp", "3", "3478/udp",
             "1", "443/tcp", "4", "443/tcp", "0",
             "0",
@@ -1355,7 +1355,7 @@ main "$@"
                                 text=True, capture_output=True, check=True, timeout=10)
         lines = result.stdout.splitlines()
         for line in (
-            "EDGE --site add pan --role status", "EDGE --site add feed --role sub",
+            "EDGE --site add pan --role status --stack 06-filebrowser", "EDGE --site add feed --role sub",
             "EDGE --site del feed", "EDGE --edge-upgrade", "EDGE --site add api2 --role api",
             "EDGE --geo list", "EDGE --geo reset", "EDGE --wl list", "EDGE --bl list",
             "EDGE --bl auto --hours 24 --min-ips 4 --days 30 --repeat-bans 0 --dry-run",
@@ -1638,6 +1638,66 @@ main "$@"
         for subs in ([], ["feed"], ["sub", "feed"]):
             self.assertEqual(p.with_site_defaults(dict(old, sub_sites=subs))["sub_sites"], subs)
         self.assertEqual(p.with_site_defaults(dict(old, api_sites=["boost"]))["sub_sites"], ["sub"])
+
+    def test_site_stack_bindings_and_custom_shield_origin_lifecycle(self):
+        e = self.edge
+        base = e.ng / "http-base.conf"
+        cfg = e.conf()
+        self.assertNotIn("site_stacks", cfg)
+        origin = "https://security.example.net:8443"
+        lifecycle = edge_cli.shield_lifecycle
+        lifecycle.write_proxy_config(e.root, origin, 20010)
+        e.render()
+        self.assertIn('"security.example.net" admin;', base.read_text())
+        self.assertIn('"security.example.net" vpskit-shield;', base.read_text())
+        self.assertIn('"ops-kit.example.com" vpskit-shield;', base.read_text())
+        with self.assertRaisesRegex(ValueError, "Shield origin"):
+            e.sites("add", "security.example.net", "status")
+
+        (e.state / "enabled").touch()
+        with patch.object(rt, "npm_nginx") as nginx:
+            e.sites("add", "metrics", "status", stack="04-komari")
+            e.sites("add", "billing", "api", stack="03-cpa")
+            self.assertEqual(e.conf()["site_stacks"], {"metrics.example.com": "04-komari", "billing.example.com": "03-cpa"})
+            self.assertIn('"metrics.example.com" komari;', base.read_text())
+            self.assertIn('"billing.example.com" cpa-api;', base.read_text())
+            e.sites("del", "metrics")
+            self.assertNotIn("metrics.example.com", base.read_text())
+            self.assertNotIn("metrics.example.com", e.conf()["site_stacks"])
+            nginx.assert_any_call("-s", "reload")
+            before = base.read_bytes()
+            nginx.side_effect = RuntimeError("config check failed")
+            with self.assertRaises(RuntimeError):
+                e.sites("add", "billing", "api", stack="05-vaultwarden")
+            self.assertEqual(base.read_bytes(), before)
+            self.assertEqual(e.conf()["site_stacks"], {"billing.example.com": "03-cpa"})
+
+        lifecycle.write_proxy_config(e.root, "https://new-shield.example.net", 20010)
+        with (patch.object(rt, "run", return_value='{"nftables":[]}'),
+              patch.object(rt, "nft"), patch.object(rt, "npm_nginx"),
+              patch.object(e, "_preflight_upgrade") as preflight):
+            e.upgrade_runtime()
+        candidate = preflight.call_args.args[2]
+        self.assertIn('"new-shield.example.net" vpskit-shield;', candidate)
+        self.assertNotIn("security.example.net", base.read_text())
+        self.assertIn('"billing.example.com" cpa-api;', base.read_text())
+
+        proxy = e.root / lifecycle.PROXY_ENV.relative_to("/")
+        proxy.unlink()
+        with (patch.object(rt, "run"), patch.object(rt, "npm_nginx"),
+              patch.object(e, "bans", return_value=[]), patch.object(rt, "table_exists", return_value=False)):
+            e.rollback(finish=True, force=False)
+        self.assertNotIn("new-shield.example.net", base.read_text())
+        self.assertEqual(e.conf()["site_stacks"], {"billing.example.com": "03-cpa"})
+
+        for binding in ([], {"not a domain": "04-komari"}, {"valid.example.net": "unmanaged"}):
+            with self.subTest(binding=binding), self.assertRaisesRegex(ValueError, "site_stacks"):
+                p.config(dict(cfg, site_stacks=binding))
+        self.assertIn('"storage.example.net" filebrowser;',
+                      rt.site_http(p.config(dict(cfg, site_stacks={"storage.example.net": "06-filebrowser"}))))
+        inherited = p.build_edge_config(cfg["domain"], [("eth0", "8.8.8.8")], [22], [],
+                                       inherited=dict(cfg, site_stacks={"storage.example.net": "06-filebrowser"}))
+        self.assertEqual(inherited["site_stacks"], {"storage.example.net": "06-filebrowser"})
 
     def test_docker_udp_firewall_order(self):
         script = (REPO / "modules/05-firewall.sh").read_text()

@@ -951,7 +951,8 @@ _edge_menu_lifecycle() {
 }
 
 edge_menu_sites() {
-    local op host role
+    local op host role stack
+    local -a args
     while true; do
         ui_screen_header "主菜单 > 域名与端口 > 网站域名防护" \
             "管理 NPMplus 站点日志分类与防护角色（普通站点 / API / 订阅）。" \
@@ -977,7 +978,12 @@ edge_menu_sites() {
                     0)        continue ;;
                     *) log_warn "无效的站点类型"; continue ;;
                 esac
-                _edge_run_ui --site add "$host" --role "$role" || continue
+                echo "  00-dockge  01-npmplus  02-s-ui  03-cpa  04-komari  05-vaultwarden"
+                echo "  06-filebrowser  07-derper  08-warp  09-subboost  vpskit-shield"
+                prompt_input "关联栈 ID（可留空）" "" stack
+                args=(--site add "$host" --role "$role")
+                [[ -z "$stack" ]] || args+=(--stack "$stack")
+                _edge_run_ui "${args[@]}" || continue
                 ;;
             2|del)
                 prompt_input "要移除的域名或子域名前缀" "" host

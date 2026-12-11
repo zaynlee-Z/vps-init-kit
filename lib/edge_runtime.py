@@ -20,6 +20,7 @@ import time
 import urllib.request
 import zlib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from urllib.parse import urlsplit
 
 from edge_access_log import (
     LEGACY_FORMAT, NPM_LOG_DIR, SERVICE_FORMAT, SERVICE_SLUG, access_log_time, discover_npm_logs,
@@ -28,6 +29,7 @@ from edge_access_log import (
 from safe_paths import absolute_parts, directory
 from ssh_whitelist import host_networks, peer_address, ssh_peers
 from srv_admin_bind import check_binding
+from shield_lifecycle import configured_origin
 from edge_policy import (
     BASE,
     TPL,
@@ -36,6 +38,8 @@ from edge_policy import (
     DNS_NAME,
     PROTECTED,
     PUBLIC_ROLES,
+    SRV_STACKS,
+    STACK_SERVICES,
     active_blacklist,
     atomic,
     blacklist,
@@ -63,6 +67,7 @@ from edge_policy import (
     with_site_defaults,
     site_host,
     role_sites,
+    stack_service,
 )
 
 TABLE = "inet vpskit_edge"
@@ -338,7 +343,7 @@ def service_map(domain, sites):
     return services
 
 
-def base_http(domain, admins, fallbacks, business=None, *, status_guard=True):
+def base_http(domain, admins, fallbacks, business=None, *, status_guard=True, site_stacks=None, shield_host=None):
     role_map = business or {}
     sites = {}
     for role in PUBLIC_ROLES:
@@ -348,22 +353,36 @@ def base_http(domain, admins, fallbacks, business=None, *, status_guard=True):
     for name in admins:
         sites[site_host(name, domain)] = "admin"
     sites.update({n: "fallback" for n in fallbacks if n != "_"})
+    services = service_map(domain, sites)
+    roles = {host.lower(): role for host, role in sites.items()}
+    for host, stack in (site_stacks or {}).items():
+        role = roles.get(host, "other")
+        if role != "fallback" and (role != "admin" or host != f"ops-kit.{domain.lower()}"):
+            services[host] = stack_service(stack, role)
+    marker = ""
+    if shield_host and shield_host != f"ops-kit.{domain.lower()}":
+        require(DNS_NAME.fullmatch(shield_host), "invalid Shield host")
+        sites = {host: role for host, role in sites.items() if host.lower() != shield_host}
+        sites[shield_host] = "admin"
+        services[shield_host] = "vpskit-shield"
+        marker = f"# VPSKit Shield origin host: {shield_host}\n"
     template = (TPL / "nginx/http-base.conf").read_text()
     require(all(template.count(marker) == 1 for marker in ("__GUARD_SITES__", "__SITES__", "__SERVICES__")),
             "incomplete Nginx HTTP template")
     return (
-        template
+        marker + template
         .replace("__GUARD_SITES__", "fallback|admin|api|sub|status" if status_guard else "fallback|admin|api|sub")
         .replace("__SITES__", "\n    ".join(f'"{k}" {v};' for k, v in sites.items()))
-        .replace("__SERVICES__", "\n    ".join(f'"{k}" {v};' for k, v in service_map(domain, sites).items()))
+        .replace("__SERVICES__", "\n    ".join(f'"{k}" {v};' for k, v in services.items()))
     )
 
 
-def site_http(c):
+def site_http(c, shield_host=None):
     return base_http(
         c["domain"], c["admin_sites"], c["fallback_names"],
         {role: role_sites(c, role) for role in PUBLIC_ROLES},
         status_guard=c.get("site_defaults_version", 1) >= 2,
+        site_stacks=c.get("site_stacks"), shield_host=shield_host,
     )
 
 
@@ -381,6 +400,35 @@ class Edge:
         self.nftdir = self.base / "nft"
         self.etc = root / "etc"
         self.root = root
+
+    def shield_host(self):
+        origin = configured_origin(self.root)
+        return urlsplit(origin).hostname if origin else None
+
+    def site_inventory(self, c):
+        domain = c["domain"]
+        bindings = c.get("site_stacks", {})
+        stacks = {prefix: stack for stack, _, _, prefix in SRV_STACKS if prefix}
+        hosts = {site_host(name, domain).lower(): role for role in (*PUBLIC_ROLES, "admin")
+                 for name in role_sites(c, role)}
+        for host in bindings:
+            hosts.setdefault(host, "other")
+        origin = configured_origin(self.root)
+        shield_host = urlsplit(origin).hostname if origin else None
+        if shield_host:
+            hosts[shield_host] = "admin"
+        for host, role in hosts.items():
+            prefix = host.split(".", 1)[0]
+            stack = ("vpskit-shield" if host in (shield_host, f"ops-kit.{domain.lower()}") else bindings.get(host)
+                     or (stacks.get(prefix) if role == "admin" else None))
+            yield {"host": host, "role": role, "stack": stack,
+                   "service": stack_service(stack, role) if stack else None,
+                   "url": origin if host == shield_host else f"https://{host}" if DNS_NAME.fullmatch(host) else None}
+
+    @staticmethod
+    def configured_site_http(c, previous):
+        marker = re.match(r"# VPSKit Shield origin host: (\S+)\n", previous)
+        return site_http(c, marker[1] if marker else None)
 
     def render(self, supplied=None, domain="example.com"):
         for path, mode in [
@@ -416,21 +464,28 @@ class Edge:
                     installed = self.conf()
                     if c == with_site_defaults(installed):
                         c = installed
-                site = site_http(c)
+                site = site_http(c, self.shield_host())
             else:
                 require(DNS_NAME.fullmatch(domain), "invalid site domain")
-                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm", "ops-kit"], ["_", "localhost"])
+                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm", "ops-kit"], ["_", "localhost"],
+                                 shield_host=self.shield_host())
             rules = firewall(c) if c else None
             if active:
-                require(
-                    c and self.ng.joinpath("http-base.conf").read_text() in (site, legacy_site_http(site)),
-                    "active topology changed; coordinate C2/C3 reconfiguration",
-                )
+                previous = self.ng.joinpath("http-base.conf").read_text()
+                require(c, "active topology changed; coordinate C2/C3 reconfiguration")
+                before = self.configured_site_http(c, previous)
+                require(previous in (before, legacy_site_http(before)),
+                        "active topology changed; coordinate C2/C3 reconfiguration")
                 snapshot = self.firewall_snapshot(c, rules)
                 if snapshot != rules or with_site_defaults(c) != c:
                     print("运行 sudo vpskit --edge-upgrade 更新域名分类与封禁规则。", file=sys.stderr)
                 rules = snapshot
-            atomic(self.ng / "http-base.conf", site, 0o644)
+                if before != site:
+                    self.publish_sites(c, c, candidate=(previous, site))
+                elif previous != site:
+                    atomic(self.ng / "http-base.conf", site, 0o644)
+            else:
+                atomic(self.ng / "http-base.conf", site, 0o644)
             # Before C3 a mounted ordinary guard is inert and requires no MMDB.
             atomic(
                 self.ng / BOOT / "policy.conf", "map $host $vpskit_region_deny { default 0; }\n", 0o644
@@ -466,7 +521,8 @@ class Edge:
         base = self.ng / "http-base.conf"
         previous = base.read_text()
         if candidate is None:
-            before, after = site_http(old), site_http(updated)
+            before = self.configured_site_http(old, previous)
+            after = site_http(updated, self.shield_host())
             require(previous in (before, after, legacy_site_http(before)), "http-base.conf differs from edge.json")
         else:
             before, after = candidate
@@ -491,34 +547,42 @@ class Edge:
                 npm_nginx("-s", "reload")
             raise
 
-    def sites(self, op, name=None, role=None):
+    def sites(self, op, name=None, role=None, *, stack=None):
         c = self.conf()
         domain = c["domain"]
         if op == "list":
-            for r in (*PUBLIC_ROLES, "admin"):
-                for n in role_sites(c, r):
-                    print(r, site_host(n, domain))
+            for row in self.site_inventory(c):
+                print(row["role"], row["host"], *([row["stack"]] if row["stack"] else []))
             return
         require(not (self.state / "rollback.json").exists(), "rollback pending")
         host = site_host(name, domain).lower()
         require(DNS_NAME.fullmatch(host), "请输入 DNS 主机名或子域名前缀")
+        require(host != self.shield_host(), "site is reserved for the configured Shield origin")
         require(host not in {n.lower() for n in c["fallback_names"]}, "reserved fallback name")
         # An existing public assignment can be deleted before reserving ops-kit.
         updated = c if op == "del" and host == f"ops-kit.{domain.lower()}" else with_site_defaults(c)
         roles = {r: role_sites(updated, r) for r in (*PUBLIC_ROLES, "admin")}
         owners = {r for r, names in roles.items() if any(site_host(n, domain).lower() == host for n in names)}
         require("admin" not in owners, "admin sites use the dedicated rescue configuration")
+        bindings = dict(updated.get("site_stacks", {}))
         if op == "add":
             require(role in PUBLIC_ROLES and not owners - {role}, "domain already assigned to a different role")
             if not owners:
                 updated = dict(updated, **{f"{role}_sites": [*roles[role], host]})
+            if stack is not None:
+                require(stack in STACK_SERVICES, "invalid managed stack ID")
+                bindings[host] = stack
         else:
-            require(len(owners) == 1, "domain missing or assigned to multiple roles")
-            owner = owners.pop()
+            require(len(owners) == 1 or (not owners and host in bindings), "domain missing or assigned to multiple roles")
+            owner = owners.pop() if owners else "other"
             require(role is None or role == owner, "site role does not match")
             role = owner
-            remaining = [n for n in roles[role] if site_host(n, domain).lower() != host]
-            updated = dict(updated, **{f"{role}_sites": remaining})
+            if role in PUBLIC_ROLES:
+                remaining = [n for n in roles[role] if site_host(n, domain).lower() != host]
+                updated = dict(updated, **{f"{role}_sites": remaining})
+            bindings.pop(host, None)
+        if bindings or "site_stacks" in updated:
+            updated = dict(updated, site_stacks=bindings)
         self.publish_sites(c, config(with_site_defaults(updated)))
         print(role, host, "已登记" if op == "add" else "已移除")
         if op == "add":
@@ -1270,6 +1334,10 @@ http {
             if strict:
                 raise ValueError("cannot verify source whitelist for automatic blacklist") from None
             return []
+
+    def source_whitelist_networks(self):
+        """Read current source entries and cached DDNS answers without a DNS lookup."""
+        return self._active_whitelist_nets(read_json(self.ops / "edge.json", {}))
 
     def shield_protected_sources(self, caller):
         c = self.conf()
@@ -2642,9 +2710,10 @@ http {
             phase = self.state / "migration.json"
             migration = read_json(phase, {})
             active = migration.get("phase") == "active"
-            site = site_http(updated)
+            site = site_http(updated, self.shield_host())
             old_site = (self.ng / "http-base.conf").read_text()
-            require(old_site in (site_http(c), site, legacy_site_http(site_http(c))),
+            before = self.configured_site_http(c, old_site)
+            require(old_site in (before, site, legacy_site_http(before)),
                     "http-base.conf differs from edge.json")
             # Terse output omits elements, including potentially large DROP lists.
             objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
@@ -2890,6 +2959,23 @@ http {
                 switch_link(link, before)
                 raise
 
+        def detach_shield_origin():
+            base = self.ng / "http-base.conf"
+            if not base.is_file() or self.shield_host():
+                return
+            previous = base.read_text()
+            if not previous.startswith("# VPSKit Shield origin host: "):
+                return
+            c = self.conf()
+            expected = self.configured_site_http(c, previous)
+            require(previous == expected, "http-base.conf differs from edge.json")
+            atomic(base, site_http(c), 0o644)
+            try:
+                while_proxy_running(reload_nginx)
+            except Exception:
+                atomic(base, previous, 0o644)
+                raise
+
         if detach:
             step(detach_region)
         if migration and self.root == Path("/"):
@@ -2937,6 +3023,7 @@ http {
                 )
 
         step(verify)
+        step(detach_shield_origin)
         step(lambda: run("systemctl", "disable", "--now", "vpskit-edge-nft.service"))
         if force:
             run("nft", "destroy", "table", "inet", "vpskit_edge")
@@ -3101,6 +3188,9 @@ http {
     def audit(self):
         c = self.conf()
         self.audit_isolation()
+        site = site_http(c, self.shield_host())
+        require((self.ng / "http-base.conf").read_text() in (site, legacy_site_http(site)),
+                "NPMplus site mapping drift; run vpskit --edge-upgrade")
         self.check_ports(running=True)
         self.check_logs(full_coverage=False)
         require((self.base / "npmplus.logrotate").read_bytes() == (TPL / "logrotate/npmplus").read_bytes(),

@@ -38,6 +38,12 @@ RAW_ACCESS_LOGS = (
 HTTP_METHODS = frozenset(("GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE"))
 LOG_NAME = re.compile(r"(?P<base>[^/]*(?P<type>access|error)\.log)(?:\.[0-9]+(?:\.gz)?)?")
 LOG_PREFIX = re.compile(r"[^/]*(?P<type>access|error)\.log(?:\.|-)")
+MANAGED_NPM_LOG = re.compile(r"(?:fallback_)?(?:access|error)\.log(?:\.[0-9]+(?:\.gz)?)?")
+
+
+def safe_npm_files(names):
+    return sorted({name for name in names if isinstance(name, str) and len(name) <= 255
+                   and MANAGED_NPM_LOG.fullmatch(name)})[:32]
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,5 +1,6 @@
 """Bounded event storage and an authenticated, append-only operation ledger."""
 
+from bisect import bisect_right
 from collections import Counter
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -134,6 +135,27 @@ def network(value, *, strict=True):
     if net.version == 6 and net.subnet_of(ipaddress.ip_network("::ffff:0:0/96")):
         return ipaddress.ip_network((net.network_address.ipv4_mapped, net.prefixlen - 96))
     return net
+
+
+def whitelist_matcher(values):
+    families = {4: [], 6: []}
+    for value in values:
+        net = network(value)
+        families[net.version].append(net)
+    ranges = {
+        version: sorted((net.network_address.packed, net.broadcast_address.packed)
+                        for net in ipaddress.collapse_addresses(nets))
+        for version, nets in families.items()
+    }
+    by_size = {size: (tuple(start for start, _ in ranges[version]), tuple(end for _, end in ranges[version]))
+               for size, version in ((4, 4), (16, 6))}
+
+    def matches(packed):
+        starts, ends = by_size[len(packed)]
+        index = bisect_right(starts, packed) - 1
+        return index >= 0 and packed <= ends[index]
+
+    return matches
 
 
 def private_file(path, *, create=True):
@@ -416,8 +438,16 @@ class Store:
 
     @serialized
     def search(self, *, ip=None, service=None, status=None, blocked=None,
-               start=None, end=None, limit=100, before=None):
+               start=None, end=None, limit=100, before=None, whitelist_nets=None,
+               hide_local=False, sui_net_ip=None):
         where, args = [], []
+        if whitelist_nets is not None:
+            where.append("shield_whitelisted(packed)" if whitelist_nets else "0")
+        if hide_local:
+            where.append("""NOT (blocked=0 AND
+                ((status IN (200,204,304) AND reason='none') OR (status=0 AND reason IN ('none','accepted')))
+                AND (ip IN ('127.0.0.1','::1',?) OR service='vpskit-shield'))""")
+            args.append(sui_net_ip or "")
         if ip is not None:
             net = network(ip, strict=False)
             where.extend(("length(packed)=?", "packed BETWEEN ? AND ?"))
@@ -444,10 +474,19 @@ class Store:
         args.append(n + 1)
         fields = ("id,first_seen,last_seen,ip,source,service,site_role,method,status,"
                   "status_class,reason,country,blocked,hits")
-        rows = self._rows(
-            f"SELECT {fields} FROM events WHERE {' AND '.join(where) or '1'} ORDER BY last_seen DESC,id DESC LIMIT ?",
-            args,
-        )
+        if whitelist_nets:
+            self.db.create_function("shield_whitelisted", 1, whitelist_matcher(whitelist_nets), deterministic=True)
+        try:
+            rows = self._rows(
+                f"SELECT {fields} FROM events WHERE {' AND '.join(where) or '1'} ORDER BY last_seen DESC,id DESC LIMIT ?",
+                args,
+            )
+        finally:
+            if whitelist_nets:
+                self.db.create_function("shield_whitelisted", 1, None)
+        if whitelist_nets:
+            for row in rows:
+                row["whitelisted"] = True
         cursor = [rows[n - 1][key] for key in ("last_seen", "id")] if len(rows) > n else None
         return {"items": rows[:n], "next": cursor}
 

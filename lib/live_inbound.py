@@ -82,10 +82,8 @@ SUI_DENY_RE = re.compile(
     re.IGNORECASE,
 )
 HTTP_ERR_STATUS_RE = (
-    r"(?:\bstatus=(?:401|403|404|429|444|451|5\d\d)\b|"
-    r"\|\s*(?:401|403|404|429|5\d\d)\s*\||"
-    r'"\s+(?:401|403|404|429|444|451|5\d\d)\b|'
-    r"\bHTTP/[0-9.]+\s+(?:401|403|404|429|444|451|5\d\d)\b)"
+    r"(?:\bstatus=[45]\d\d\b|\|\s*[45]\d\d\s*\||"
+    r'"\s+[45]\d\d\b|' r"\bHTTP/[0-9.]+\s+[45]\d\d\b)"
 )
 CPA_KEEP_RE = re.compile(
     rf"(?:\[GIN\]|\b(?:GET|POST|PUT|DELETE|PATCH|OPTIONS)\s+/|\bstatus=[0-9]{{3}}\b|"
@@ -116,6 +114,20 @@ class FormattedEvent:
     peer: str
     summary: str
     is_deny: bool
+
+
+def source_whitelist(root):
+    from edge_runtime import Edge
+    from shield_store import address, whitelist_matcher
+
+    matches = whitelist_matcher(Edge(root).source_whitelist_networks())
+
+    def contains(peer):
+        with suppress(ValueError):
+            return matches(address(peer).packed)
+        return False
+
+    return contains
 
 
 class Colors:
@@ -651,6 +663,7 @@ def run_monitor(
     sources: list[str],
     ip_filter: str = "",
     deny_only: bool = False,
+    whitelist_only: bool = False,
     raw_mode: bool = False,
     use_color: bool = True,
     root: Path = Path("/"),
@@ -663,6 +676,10 @@ def run_monitor(
     filters = []
     if deny_only:
         filters.append("仅拦截/异常")
+    if whitelist_only:
+        filters.append("仅白名单")
+    matches = source_whitelist(root) if whitelist_only else None
+    refresh_at = time.monotonic() + 5
     if ip_filter:
         filters.append(f"IP/关键字={ip_filter}")
     if raw_mode:
@@ -724,6 +741,12 @@ def run_monitor(
                 continue
             if ip_filter and ip_filter not in event.peer and ip_filter not in event.summary:
                 continue
+            if whitelist_only:
+                if time.monotonic() >= refresh_at:
+                    matches = source_whitelist(root)
+                    refresh_at = time.monotonic() + 5
+                if not matches(event.peer):
+                    continue
             counts[event.source] += 1
             print(render_event(event, use_color=use_color), flush=True)
     except KeyboardInterrupt:
@@ -754,6 +777,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ip", default="", help="仅显示匹配指定 IP 或关键字的事件")
     p.add_argument("--deny-only", action="store_true", help="仅显示拒绝/失败/444/451/封禁/异常事件")
+    p.add_argument("--whitelist-only", action="store_true", help="只显示命中当前来源白名单的事件")
     p.add_argument("--raw", action="store_true", help="输出脱敏后的原始日志行，NPMplus 始终仅显示脱敏字段")
     p.add_argument("--no-color", action="store_true", help="禁用 ANSI 终端颜色")
     return p
@@ -766,6 +790,7 @@ def main(argv: list[str] | None = None) -> int:
         sources=parse_source_selection(args.sources),
         ip_filter=args.ip.strip(),
         deny_only=args.deny_only,
+        whitelist_only=args.whitelist_only,
         raw_mode=args.raw,
         use_color=use_color,
     )

@@ -17,6 +17,7 @@ import tempfile
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from edge_access_log import MANAGED_NPM_LOG
 from edge_policy import BASE, DNS_NAME, TPL, atomic, parse_ports_env, read_json, require
 from safe_paths import absolute_parts, apply_metadata, directory, regular
 
@@ -28,6 +29,7 @@ PANEL_DATA = Path("/var/lib/vpskit-shield")
 RUNTIME = Path("/usr/local/lib/vpskit-shield")
 BROKER_SOCKET = Path("/run/vpskit-shield/broker.sock")
 PANEL_SOCKET = Path("/run/vpskit-shield-http/http.sock")
+COLLECTOR_STATUS = PANEL_SOCKET.with_name("collector-status.json")
 PROXY_ENV = Path("/etc/vpskit-shield/proxy.env")
 PROXY_GROUP = Path(f"{UNITS[2]}.d/10-proxy-group.conf")
 NPM_TIMEZONE_ENV = PROXY_ENV.with_name("npmplus-timezone.env")
@@ -82,6 +84,28 @@ def proxy_settings(origin=None, proxy_uids=None, proxy_gid=None, *, env=None):
 def srv_ports(root):
     path = root / "srv/ops/ports.env"
     return parse_ports_env(path.read_text()) if path.is_file() else {}
+
+
+def sui_net_ip(root):
+    with suppress(OSError, ValueError):
+        addr = ipaddress.IPv4Address(srv_ports(root).get("SUI_NET_IP", ""))
+        if addr.is_private and not (addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified):
+            return str(addr)
+    return None
+
+
+def configured_origin(root):
+    path = root / PROXY_ENV.relative_to("/")
+    with suppress(OSError, ValueError):
+        with directory(absolute_parts(str(path.parent))) as parent, os.fdopen(regular(path.name, parent), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != config_owner(root)[0] or info.st_mode & 0o022 or info.st_size > 4096:
+                return None
+            origin = parse_ports_env(stream.read(4097).decode()).get("SHIELD_ORIGIN", "")
+        host = urlsplit(origin).hostname
+        if host and DNS_NAME.fullmatch(host):
+            return f"https://{parse_origin(origin)}"
+    return None
 
 
 def srv_domain(root=Path("/")):
@@ -262,7 +286,7 @@ def preflight_release(root, domain, run):
     required = [TPL / "systemd" / name for name in UNITS]
     required += [TPL / "sysusers" / SYSUSER]
     required += [BASE / WEB_ROOT / name for name in (
-        "index.html", "api.js", "app.js", "charts.js", "i18n.js", "styles.css", "shield.svg", "icons.svg",
+        "index.html", "api.js", "app.js", "charts.js", "i18n.js", "styles.css", "shield.svg", "icons.svg", "flags.svg",
     )]
     required += [BASE / "lib" / name for name in PYTHON_FILES]
     for path in required:
@@ -306,17 +330,17 @@ def collector_input_permissions(root, *, repair=False):
     """Inspect or repair existing collector inputs using pinned descriptors."""
     drift = []
 
-    def metadata(fd, uid, gid, mode, path):
+    def metadata(fd, uid, gid, mode, path, *, accept_root=False):
         info = os.fstat(fd)
-        if info.st_uid != uid:
+        if info.st_uid != uid and not (repair and accept_root and info.st_uid == 0):
             drift.append(str(path))
-        elif info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode:
+        elif info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode:
             if repair:
                 apply_metadata(fd, mode, uid, gid)
             else:
                 drift.append(str(path))
 
-    def file_metadata(parent, name, uid, gid, mode, path):
+    def file_metadata(parent, name, uid, gid, mode, path, *, accept_root=False):
         try:
             fd = regular(name, parent)
         except FileNotFoundError:
@@ -330,7 +354,7 @@ def collector_input_permissions(root, *, repair=False):
             drift.append(str(path))
             return
         try:
-            metadata(fd, uid, gid, mode, path)
+            metadata(fd, uid, gid, mode, path, accept_root=accept_root)
         finally:
             os.close(fd)
 
@@ -342,7 +366,9 @@ def collector_input_permissions(root, *, repair=False):
                 metadata(parent, 0, grp.getgrnam("adm").gr_gid, 0o750, logs)
                 metadata(fd, NPMPLUS_UID, NPMPLUS_UID, 0o750, npm)
                 for name in os.listdir(fd):
-                    if name.endswith(".log"):
+                    if MANAGED_NPM_LOG.fullmatch(name):
+                        file_metadata(fd, name, NPMPLUS_UID, NPMPLUS_UID, 0o640, npm / name, accept_root=True)
+                    elif name.endswith(".log"):
                         file_metadata(fd, name, NPMPLUS_UID, NPMPLUS_UID, 0o640, npm / name)
             else:
                 drift.append(str(npm))

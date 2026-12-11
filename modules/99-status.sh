@@ -615,12 +615,13 @@ live_inbound_menu() {
     while true; do
         ui_screen_header "主菜单 > 实时监控" \
             "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \
-            "vpskit --live [sources] [--deny-only] [--ip <IP>]"
+            "vpskit --live [sources] [--deny-only] [--whitelist-only] [--ip <IP>]"
         printf '  %b[1]%b 核心入站实时流（Web 入口：Shield → 实时访问）\n' "$C_GREEN" "$C_RESET"
         printf '  %b[2]%b 仅看拦截与异常\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[3]%b Web 与全部容器实时流\n' "$C_CYAN" "$C_RESET"
         printf '  %b[4]%b 追踪指定 IP / 关键字\n' "$C_CYAN" "$C_RESET"
         printf '  %b[5]%b 自定义监听来源\n' "$C_CYAN" "$C_RESET"
+        printf '  %b[6]%b 核心入站实时流 · 只看白名单\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回上级\n' "$C_RED" "$C_RESET"
         echo ""
         local v_choice="" custom_src="" target_ip=""
@@ -637,6 +638,7 @@ live_inbound_menu() {
                 prompt_input "输入逗号分隔来源 (支持 ssh,npm,sui,f2b,fw,cpa,derp,all 或容器名)" "ssh,npm,sui" custom_src
                 [[ -n "$custom_src" ]] && live_inbound_run --sources "$custom_src" || true
                 ;;
+            6) live_inbound_run --whitelist-only || true ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${v_choice}" ;;
         esac

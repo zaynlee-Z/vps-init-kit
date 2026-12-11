@@ -126,9 +126,10 @@ export function subscribe({ onAccess, onReset, onStatus }) {
   return openStream('/api/events', { access: onAccess, reset: onReset }, onStatus, onReset);
 }
 
-export function subscribeInbound({ sources, ip, denyOnly, onInbound, onSources, onStatus }) {
+export function subscribeInbound({ sources, ip, denyOnly, whitelistOnly, onInbound, onSources, onStatus }) {
   const query = new URLSearchParams({ sources: sources.join(','), deny_only: String(denyOnly) });
   if (ip) query.set('ip', ip);
+  if (whitelistOnly) query.set('whitelist_only', 'true');
   return openStream('/api/live-inbound?' + query, { inbound: onInbound, sources: onSources }, onStatus);
 }
 

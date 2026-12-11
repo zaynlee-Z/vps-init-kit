@@ -136,8 +136,12 @@ main:focus { outline: none; }
 .text-link { white-space: nowrap; font-size: 12px; }
 .ip-button { font-family: var(--mono); font-size: inherit; text-align: left; overflow-wrap: anywhere; }
 .source-country { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
-.country-badge { display: inline-flex; align-items: center; gap: 4px; color: var(--subtle); font-size: 11px; white-space: nowrap; }
-.country-flag { font-size: 14px; line-height: 1; }
+.country-badge, .peer-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; padding: 2px 6px; border: 1px solid var(--border); border-radius: 999px; background: #19253A; color: var(--subtle); font-size: 11px; line-height: 1.35; }
+.flag-svg { flex: 0 0 18px; width: 18px; height: 12px; border-radius: 2px; }
+.country-name, .peer-chip { overflow-wrap: anywhere; }
+.country-fallback { font-family: var(--mono); }
+.peer-chip { background: #182A3E; color: #AFCAE4; }
+.trusted-peer { background: #14332E; color: #9BD5C6; }
 
 .panel { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); overflow: hidden; }
 .screen > .panel + .panel, .radar-content > .panel + .panel, .region-content > .panel + .panel { margin-top: 15px; }
@@ -204,20 +208,28 @@ tbody tr:hover { background: #19243A; }
 .row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .access-table .row-actions { flex-wrap: nowrap; }
 .traffic-filters { padding: 13px 16px; display: grid; gap: 10px; border-bottom: 1px solid var(--line); }
-.traffic-modes { flex-wrap: wrap; margin-bottom: 14px; gap: 6px; }
+.traffic-modes { flex-wrap: wrap; gap: 6px; }
 .traffic-modes .segment { border: 1px solid var(--border); border-radius: 8px; white-space: normal; }
-.traffic-modes .segment[aria-pressed="true"], .inbound-sources .segment[aria-pressed="true"] { background: #122F2E; border-color: #26574F; color: var(--green-text); }
+.traffic-modes .segment[aria-pressed="true"], .inbound-sources .segment[aria-pressed="true"], .inbound-filters .segment[aria-pressed="true"] { background: #122F2E; border-color: #26574F; color: var(--green-text); }
 .inbound-sources, .inbound-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.inbound-extras[hidden] { display: none; }
 .inbound-sources .segment { border: 1px solid var(--border); border-radius: 20px; }
 .inbound-filters .segment { border-color: var(--border); min-height: 37px; }
 .inbound-online { display: flex; align-items: baseline; gap: 7px; color: var(--subtle); overflow-wrap: anywhere; }
 .inbound-online .dot { flex: 0 0 7px; }
 .inbound-wait[hidden] { display: none; }
-.inbound-row { display: grid; grid-template-columns: minmax(0, 26rem) minmax(0, 1fr); gap: 6px 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); align-items: start; }
+.inbound-row { display: grid; grid-template-columns: 8ch minmax(10ch, 1fr) 6ch minmax(0, 2.4fr) minmax(0, 4fr) 6ch; grid-template-areas: "time source status peer summary count"; gap: 6px 12px; padding: 9px 16px; border-bottom: 1px solid var(--line); align-items: start; font: 12px/1.5 var(--mono); }
 .inbound-row:last-child { border-bottom: 0; }
-.inbound-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; min-width: 0; }
-.inbound-meta .source-country { flex-wrap: wrap; min-width: 0; }
-.inbound-meta .ip-button, .inbound-summary { overflow-wrap: anywhere; min-width: 0; }
+.inbound-row > *, .inbound-peer .ip-button { min-width: 0; overflow-wrap: anywhere; }
+.inbound-header { background: #111B2C; color: var(--muted); }
+.inbound-time { grid-area: time; }
+.inbound-source { grid-area: source; }
+.inbound-status { grid-area: status; }
+.inbound-status .badge { padding: 1px 5px; }
+.inbound-peer { grid-area: peer; }
+.inbound-summary { grid-area: summary; }
+.inbound-count { grid-area: count; text-align: right; }
+.inbound-count code { padding: 1px 4px; border-radius: 5px; color: #AEDCF4; background: #1D334B; }
 .inbound-summary { color: var(--subtle); white-space: pre-wrap; }
 .filter-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .search-box { display: flex; gap: 7px; align-items: center; width: min(100%, 325px); border: 1px solid #2B3B54; background: #0D1626; border-radius: 8px; padding: 3px 4px 3px 9px; color: var(--muted); }
@@ -263,6 +275,9 @@ tbody tr:hover { background: #19243A; }
 .country-option span { color: var(--subtle); }
 .country-option code { color: #8BD9FC; }
 .sites-note { padding: 12px 15px; display: grid; gap: 8px; color: var(--subtle); border-bottom: 1px solid var(--line); }
+.site-host { overflow-wrap: anywhere; }
+.site-host .text-link .icon { flex-shrink: 0; }
+.collector-files { overflow-wrap: anywhere; }
 .probe-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 15px; padding: 15px; }
 .probe-step { position: relative; display: grid; align-content: start; gap: 3px; min-height: 80px; padding: 10px; border: 1px solid var(--border); border-radius: 9px; background: #10192A; }
 .probe-step:not(:last-child)::after { content: "→"; color: #7890AE; position: absolute; right: -15px; top: calc(50% - 10px); width: 14px; text-align: center; }
@@ -394,8 +409,10 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--teal); }
   .segment { min-height: 36px; }
   .chips { scrollbar-width: none; overscroll-behavior-x: contain; }
   .traffic-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .page-controls .traffic-modes { width: 100%; }
   .traffic-modes .segment { min-height: 40px; padding-inline: 5px; }
-  .inbound-row { grid-template-columns: minmax(0, 1fr); padding: 8px 10px; }
+  .inbound-header { display: none; }
+  .inbound-row { grid-template-columns: 8ch minmax(0, 1fr) minmax(0, 1fr) 6ch 6ch; grid-template-areas: "time source source status count" "peer peer summary summary summary"; gap: 5px 8px; padding: 8px 10px; font-size: 11px; }
   .inbound-filters .search-box { width: 100%; }
   .chips .segment { min-height: 37px; }
   .view-tabs { gap: 4px; }

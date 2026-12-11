@@ -102,6 +102,17 @@ def config(data):
             isinstance(data[key], list) and all(re.fullmatch(r"[a-zA-Z0-9_.-]+", s) for s in data[key]),
             key,
         )
+    if "site_stacks" in data:
+        bindings = data["site_stacks"]
+        require(isinstance(bindings, dict), "invalid site_stacks")
+        normalized = {}
+        for host, stack in bindings.items():
+            require(isinstance(host, str) and DNS_NAME.fullmatch(host) and host.lower() not in normalized
+                    and host.lower() not in {name.lower() for name in data["fallback_names"]}
+                    and isinstance(stack, str) and stack in STACK_SERVICES,
+                    "invalid site_stacks binding")
+            normalized[host.lower()] = stack
+        data["site_stacks"] = normalized
     require(
         data["wan"] and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", w) for w in data["wan"]), "invalid WAN"
     )
@@ -624,6 +635,26 @@ def parse_ip_addr_json(route4_raw, route6_raw, addr_raw, want_wans=None):
 
 
 PUBLIC_ROLES = ("api", "sub", "status")
+SRV_STACKS = (
+    ("00-dockge", "dockge", None, "ops-dg"),
+    ("01-npmplus", "npmplus", 20010, "ops-npm"),
+    ("02-s-ui", "s-ui", None, "ops-sui"),
+    ("03-cpa", "cpa", 20030, "ops-cpa"),
+    ("04-komari", "komari", 20040, None),
+    ("05-vaultwarden", "vaultwarden", 20050, None),
+    ("06-filebrowser", "filebrowser", 20060, None),
+    ("07-derper", "derper", None, None),
+    ("08-warp", "warp", None, None),
+    ("09-subboost", "subboost", None, None),
+)
+STACK_SERVICES = {stack: service for stack, service, _, _ in SRV_STACKS}
+STACK_SERVICES["vpskit-shield"] = "vpskit-shield"
+
+
+def stack_service(stack, role):
+    if stack == "03-cpa":
+        return {"api": "cpa-api", "admin": "cpa-admin"}.get(role, "cpa")
+    return STACK_SERVICES[stack]
 
 
 def site_host(name, domain):
@@ -708,4 +739,6 @@ def build_edge_config(
         "deny_probe": list(base.get("deny_probe") or ["8.8.8.8", "US"]),
         "unknown_probe": base.get("unknown_probe") or "192.0.2.1",
     }
+    if "site_stacks" in base:
+        data["site_stacks"] = base["site_stacks"]
     return config(with_site_defaults(data))

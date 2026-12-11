@@ -13,13 +13,19 @@ const services = ['vaultwarden', 'cpa-api', 'filebrowser', 'subboost', 's-ui', '
 const pools = ['guard', 'scan', 'proxy', 'portscan', 'recidive', 'ssh'];
 const coreInbound = ['npm', 'ssh', 'sui', 'f2b', 'fw', 'cpa', 'derp'];
 const extraInbound = ['filebrowser', 'subboost', 'vaultwarden', 'dockge', 'komari', 'cpa-keeper'];
+const flagCodes = new Set(`AD AE AL AM AR AT AU AZ BA BD BE BG BH BR BY CA CH CL CN CO CY CZ DE DK DZ
+  EC EE EG ES ET FI FR GB GE GH GR HK HR HU ID IE IL IN IR IS IT JO JP KE KH KP KR KW KZ LA LB LI
+  LK LT LU LV MA MC MD MK MM MN MO MT MX MY NG NL NO NP NZ OM PA PE PH PK PL PT QA RO RS RU SA SC
+  SE SG SI SK SM TH TN TR TW UA US UY UZ VE VN ZA`.split(/\s+/));
 const maxInboundRows = 300;
 const categories = { '444': 'red', '451': 'amber', '401-403': 'blue', reality: 'violet', 'ssh-portscan': 'teal', other: 'muted' };
 const enrollmentCommand = 'sudo vpskit --shield ssh enroll';
 const state = {
   authenticated: false, enrolled: null, challenge: null, recovery: false, stream: 'connecting',
-  overviewWindow: '24h', trafficMode: 'inbound', traffic: { mode: '30d', ip: '', service: '', access: '' },
-  inbound: { sources: new Set(coreInbound), ip: '', denyOnly: false, paused: false },
+  overviewWindow: '24h', trafficMode: 'inbound', suiNetIP: null,
+  traffic: { mode: '30d', ip: '', service: '', access: '', hideLocal: false, whitelistOnly: false },
+  inbound: { sources: new Set(coreInbound), ip: '', denyOnly: false, paused: false,
+    fold: true, hideLocal: true, whitelistOnly: false, showExtras: false },
   radar: { mode: 'dynamic', pool: 'all', search: '' },
 };
 let main;
@@ -45,15 +51,19 @@ const div = (className, ...children) => element('div', { class: className }, ...
 const text = (tag, value, className) => element(tag, { class: className }, value);
 const code = (value) => text('code', value, 'mono');
 
-function icon(name, extra = '') {
+function svgSymbol(href, classes) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('class', 'icon ' + extra);
+  svg.setAttribute('class', classes);
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
   const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-  use.setAttribute('href', '/icons.svg#' + name);
+  use.setAttribute('href', href);
   svg.append(use);
   return svg;
+}
+
+function icon(name, extra = '') {
+  return svgSymbol('/icons.svg#' + name, 'icon ' + extra);
 }
 
 function button(label, handler, { kind = 'button', glyph, type = 'button', title, disabled } = {}) {
@@ -186,6 +196,17 @@ function segments(options, selected, onChange, label, className = '') {
       control.setAttribute('aria-pressed', key === selected);
       return control;
     }));
+}
+
+function toggle(label, initial, change) {
+  let enabled = initial;
+  const control = button(label, () => {
+    enabled = !enabled;
+    control.setAttribute('aria-pressed', enabled);
+    change(enabled);
+  }, { kind: 'segment' });
+  control.setAttribute('aria-pressed', enabled);
+  return control;
 }
 
 function titleBlock(view, controls) {
@@ -546,16 +567,26 @@ const regionNames = new Map();
 function countryBadge(cc, showName = false) {
   if (typeof cc !== 'string' || !/^[A-Z]{2}$/.test(cc)) return null;
   const language = locale();
-  if (!regionNames.has(language)) regionNames.set(language, new Intl.DisplayNames([language], { type: 'region' }));
-  const name = regionNames.get(language).of(cc);
-  const flag = String.fromCodePoint(...Array.from(cc, (letter) => 0x1F1E6 + letter.charCodeAt(0) - 65));
-  return element('span', { class: 'country-badge', title: name },
-    element('span', { 'aria-hidden': 'true', class: 'country-flag' }, flag), text('span', cc, 'mono'),
-    showName && text('span', '· ' + name));
+  if (Intl.DisplayNames && !regionNames.has(language)) {
+    regionNames.set(language, new Intl.DisplayNames([language], { type: 'region', fallback: 'none' }));
+  }
+  const name = regionNames.get(language)?.of(cc);
+  const flag = flagCodes.has(cc) && svgSymbol('/flags.svg#flag-' + cc, 'flag-svg');
+  return element('span', { class: 'country-badge' + (flag ? '' : ' country-fallback'), title: name },
+    flag, text('span', cc, 'mono'), name && (showName || !flag) && text('span', '· ' + name, 'country-name'));
 }
 
-function sourceWithCountry(label, country) {
-  return element('span', { class: 'source-country' }, label, countryBadge(country));
+function peerChannel(ip) {
+  if (ip === '127.0.0.1' || ip === '::1') return 'loopback';
+  if (ip && ip === state.suiNetIP) return 'suiAdmin';
+  return '';
+}
+
+function sourceWithCountry(label, country, ip, whitelisted) {
+  const channel = peerChannel(ip);
+  return element('span', { class: 'source-country' }, label, countryBadge(country),
+    channel && text('span', t(channel), 'peer-chip'),
+    whitelisted === true && text('span', t('whitelist'), 'peer-chip trusted-peer'));
 }
 
 function ipButton(ip, classes = 'ip-button') {
@@ -569,7 +600,7 @@ function accessList(rows, { actions = false, inspectIP = true, emptyLabel = 'emp
     button(t('diag'), () => diagnose(row.ip), { kind: 'button small', glyph: 'search' }),
     button(t('allow'), () => trustedDialog({ source: row.ip, changed }), { kind: 'button small' }),
     button(t('deny'), () => blockSource(row.ip, changed), { kind: 'button small soft-danger' }));
-  const source = (row) => sourceWithCountry(inspectIP ? ipButton(row.ip) : code(row.ip), row.country);
+  const source = (row) => sourceWithCountry(inspectIP ? ipButton(row.ip) : code(row.ip), row.country, row.ip, row.whitelisted);
   const desktop = table(['time', 'source', 'service', 'status', ...(actions ? ['action'] : [])],
     rows.map((row) => [code(clock(row.last_seen)), source(row), serviceName(row.service),
       activityStatus(row), ...(actions ? [rowActions(row)] : [])]), 'desktop-only access-table');
@@ -627,6 +658,7 @@ function overview(container) {
     accessory: navLink('traffic', 'viewTraffic', 'overview', 'text-link compact-link') }));
   hero.append(status);
   load(status, () => request('status'), (data) => {
+    state.suiNetIP = data.sui_net_ip || null;
     const statusKey = data.rollback_pending ? 'rollback' : !data.enabled ? 'offline'
       : data.phase === 'active' ? 'active' : 'observation';
     const tone = statusKey === 'active' ? 'teal' : 'amber';
@@ -710,7 +742,7 @@ function traffic(container) {
   const controls = segments([['inbound', 'inboundLive'], ['history', 'trafficRecords']], state.trafficMode,
     (mode) => { if (state.trafficMode !== mode) { state.trafficMode = mode; render(); } },
     t('trafficMode'), 'traffic-modes');
-  container.append(titleBlock('traffic'), controls);
+  container.append(titleBlock('traffic', controls));
   if (state.trafficMode === 'inbound') inboundTraffic(container);
   else trafficHistory(container);
 }
@@ -723,9 +755,35 @@ function inboundName(source) {
 function inboundRow(row) {
   const tone = { ok: 'teal', info: 'blue', warn: 'amber', deny: 'red' }[row.severity] || 'muted';
   return element('article', { class: 'inbound-row' },
-    div('inbound-meta', code(clock(row.ts)), badge(inboundName(row.source), 'muted'),
-      badge(row.badge.trim(), tone), sourceWithCountry(row.peer ? ipButton(row.peer) : code('—'), row.country)),
-    text('p', row.summary, 'inbound-summary'));
+    div('inbound-time', code(clock(row.ts))), div('inbound-source', inboundName(row.source)),
+    div('inbound-status', badge(row.badge.trim(), tone)),
+    div('inbound-peer', sourceWithCountry(row.peer ? ipButton(row.peer) : code('—'), row.country, row.peer, row.whitelisted)),
+    text('p', row.summary, 'inbound-summary'),
+    div('inbound-count', row.count > 1 && code('×' + number(row.count))));
+}
+
+function inboundSummaryTemplate(summary) {
+  return summary
+    .replace(/^(\[[A-Z]+\]\s+)?\[?\d{4}[-/]\d{2}[-/]\d{2}(?: - |[ T])\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*/, '$1')
+    .replace(/^\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+/, '')
+    .replace(/\b(port|pid)(?:=|\s+)\d+\b/g, '$1 *')
+    .replace(/\|\s*\d+(?:\.\d+)?\s*(?:ns|[µμu]s|ms|s)\s*\|/g, '| * |');
+}
+
+function foldInbound(previous, row, enabled) {
+  const key = JSON.stringify([row.source, row.peer, row.severity, row.badge.trim(), row.is_deny,
+    row.whitelisted, inboundSummaryTemplate(row.summary)]);
+  const same = enabled && previous?.key === key && row.ts >= previous.ts && row.ts - previous.firstTs <= 10;
+  return { ...row, key, firstTs: same ? previous.firstTs : row.ts, count: same ? previous.count + 1 : 1 };
+}
+
+function normalLocalInbound(row) {
+  if (row.is_deny || !['ok', 'info'].includes(row.severity) || ['f2b', 'fw'].includes(row.source)) return false;
+  const codes = row.summary.matchAll(/(?:\bstatus[=: ]+|\bHTTP\/[\d.]+\s+|\|\s*|"\s+)([1-5]\d\d)\b/gi);
+  const statuses = [row.badge.trim(), ...Array.from(codes, (match) => match[1])];
+  if (statuses.some((status) => /^\d{3}$/.test(status) && !['200', '204', '304'].includes(status))) return false;
+  if (/\b(?:warn(?:ing)?|alert|error|err|crit(?:ical)?|emerg|fatal|den(?:y|ied)|reject(?:ed)?|block(?:ed)?|drop(?:ped)?|fail(?:ed|ure)?|ban(?:ned)?|refused|unauthorized|forbidden)\b|告警|警告|异常|拒绝|拦截|封禁|失败/i.test(row.badge + ' ' + row.summary)) return false;
+  return Boolean(peerChannel(row.peer) || /\b(?:svc|service)=vpskit-shield\b/.test(row.summary));
 }
 
 function validInboundIP(value) {
@@ -742,8 +800,13 @@ function inboundTraffic(container) {
   const filter = state.inbound;
   const online = element('p', { class: 'inbound-online', role: 'status' });
   const rows = div('inbound-list');
+  const headings = ['time', 'inboundSource', 'status', 'inboundPeer', 'inboundSummary', 'frequency'];
+  const header = div('inbound-row inbound-header',
+    headings.map((key, i) => text('span', t(key), 'inbound-' + ['time', 'source', 'status', 'peer', 'summary', 'count'][i])));
   const waiting = div('inbound-wait', empty('inboundEmpty'));
   const error = element('p', { class: 'form-error', role: 'alert' });
+  const recent = [];
+  let previous;
   let closeInbound;
   let liveSources = [];
   let streamStatus = 'connecting';
@@ -773,34 +836,71 @@ function inboundTraffic(container) {
       return;
     }
     closeInbound = subscribeInbound({
-      sources: [...filter.sources], ip: filter.ip, denyOnly: filter.denyOnly,
+      sources: [...filter.sources], ip: filter.ip, denyOnly: filter.denyOnly, whitelistOnly: filter.whitelistOnly,
       onStatus: (value) => { streamStatus = value; if (value !== 'live') hasSources = false; showStatus(); },
       onSources: (sources) => { liveSources = sources; hasSources = true; showStatus(); },
       onInbound: (row) => {
-        waiting.hidden = true;
-        rows.prepend(inboundRow(row));
-        if (rows.childElementCount > maxInboundRows) rows.lastElementChild.remove();
+        if (filter.whitelistOnly && row.whitelisted !== true) return;
+        recent.push(row);
+        if (recent.length > maxInboundRows) recent.shift();
+        showRow(row);
       },
     });
   }
 
-  function clear() {
+  function showRow(row) {
+    if (filter.hideLocal && normalLocalInbound(row)) {
+      previous = undefined;
+      return;
+    }
+    const group = foldInbound(previous, row, filter.fold);
+    if (group.count > 1) {
+      const head = rows.firstElementChild;
+      head.querySelector('.inbound-time').replaceChildren(code(clock(group.ts)));
+      head.querySelector('.inbound-count').replaceChildren(code('×' + number(group.count)));
+      head.querySelector('.inbound-summary').textContent = group.summary;
+    } else rows.prepend(inboundRow(group));
+    if (rows.childElementCount > maxInboundRows) rows.lastElementChild.remove();
+    previous = group;
+    waiting.hidden = true;
+  }
+
+  function redraw() {
     rows.replaceChildren();
+    previous = undefined;
     waiting.hidden = false;
+    recent.forEach(showRow);
+  }
+
+  function clear() {
+    recent.length = 0;
+    redraw();
   }
 
   const change = () => { clear(); connect(); };
-  const sourcePicker = element('div', { class: 'inbound-sources', role: 'group', 'aria-label': t('inboundSources') },
-    [...coreInbound, ...extraInbound].map((source) => {
-      const control = button(inboundName(source), () => {
-        if (filter.sources.has(source)) filter.sources.delete(source);
-        else filter.sources.add(source);
-        control.setAttribute('aria-pressed', filter.sources.has(source));
-        change();
-      }, { kind: 'segment' });
-      control.setAttribute('aria-pressed', filter.sources.has(source));
-      return control;
+  const sourceToggles = (sources) => sources.map((source) =>
+    toggle(inboundName(source), filter.sources.has(source), (enabled) => {
+      if (enabled) filter.sources.add(source);
+      else filter.sources.delete(source);
+      change();
     }));
+  const extraPicker = element('div', { class: 'inbound-sources inbound-extras', id: 'inbound-extras',
+    hidden: !filter.showExtras }, sourceToggles(extraInbound));
+  const extras = button('', () => {
+    filter.showExtras = !filter.showExtras;
+    extraPicker.hidden = !filter.showExtras;
+    showExtras();
+  }, { kind: 'segment' });
+  extras.setAttribute('aria-controls', 'inbound-extras');
+  function showExtras() {
+    const label = (filter.showExtras ? '− ' : '+ ') + t('inboundExtras', { count: extraInbound.length });
+    extras.textContent = label;
+    extras.setAttribute('aria-label', label);
+    extras.setAttribute('aria-expanded', filter.showExtras);
+  }
+  showExtras();
+  const sourcePicker = element('div', { class: 'inbound-sources', role: 'group', 'aria-label': t('inboundSources') },
+    sourceToggles(coreInbound), extras);
   const ip = searchForm(t('inboundIP'), filter.ip, (value) => {
     error.textContent = validInboundIP(value) ? '' : t('inboundIPError');
     if (!error.textContent && filter.ip !== value) {
@@ -808,12 +908,10 @@ function inboundTraffic(container) {
       change();
     }
   });
-  const denied = button(t('blockedOnly'), () => {
-    filter.denyOnly = !filter.denyOnly;
-    denied.setAttribute('aria-pressed', filter.denyOnly);
-    change();
-  }, { kind: 'segment' });
-  denied.setAttribute('aria-pressed', filter.denyOnly);
+  const denied = toggle(t('blockedOnly'), filter.denyOnly, (value) => { filter.denyOnly = value; change(); });
+  const trusted = toggle(t('whitelistOnly'), filter.whitelistOnly, (value) => { filter.whitelistOnly = value; change(); });
+  const quiet = toggle(t('hideLocal'), filter.hideLocal, (value) => { filter.hideLocal = value; redraw(); });
+  const fold = toggle(t('peakFold'), filter.fold, (value) => { filter.fold = value; redraw(); });
   const pause = button('', () => {
     filter.paused = !filter.paused;
     showPause();
@@ -826,8 +924,16 @@ function inboundTraffic(container) {
   }
   showPause();
   container.append(panel('inboundLive', div('', div('traffic-filters',
-    sourcePicker, div('inbound-filters', ip, denied, pause, button(t('inboundClear'), clear)),
-    error, online), waiting, rows), { glyph: 'traffic' }));
+    sourcePicker, extraPicker, div('inbound-filters', ip, denied, trusted, quiet, fold, pause, button(t('inboundClear'), clear)),
+    error, online), header, waiting, rows), { glyph: 'traffic' }));
+  request('status').then((status) => {
+    if (!rows.isConnected) return;
+    const suiNetIP = status.sui_net_ip || null;
+    if (suiNetIP !== state.suiNetIP) {
+      state.suiNetIP = suiNetIP;
+      if (recent.length) redraw();
+    }
+  }).catch(() => {});
   const resumeVisible = () => { if (document.hidden || !closeInbound) connect(); };
   document.addEventListener('visibilitychange', resumeVisible);
   window.addEventListener('pagehide', disconnect);
@@ -858,7 +964,10 @@ function trafficHistory(container) {
   const choose = (key, value) => { filter[key] = value; render(); };
   query.append(div('filter-row', searchForm(t('ipSearch'), filter.ip, (value) => choose('ip', value)),
     segments([['', 'all'], ['false', 'allowed'], ['true', 'blockedOnly']], filter.access,
-      (value) => choose('access', value), t('status'), 'choice')),
+      (value) => choose('access', value), t('status'), 'choice'),
+    div('inbound-filters',
+      toggle(t('whitelistOnly'), filter.whitelistOnly, (value) => choose('whitelistOnly', value)),
+      toggle(t('hideLocal'), filter.hideLocal, (value) => choose('hideLocal', value)))),
   segments([['', 'all'], ...services.map((service) => [service, 'service.' + service])], filter.service,
     (value) => choose('service', value), t('service'), 'chips'));
   query.prepend(controls);
@@ -901,10 +1010,12 @@ function trafficHistory(container) {
       const data = await request('search', { query: {
         start: now() - days * 86400, ip: filter.ip, service: filter.service, blocked: filter.access,
         before: more ? cursor.join(',') : undefined, limit: 35,
+        whitelist_only: filter.whitelistOnly || undefined, hide_local: filter.hideLocal || undefined,
       } });
       if (!rows.isConnected || generation !== queryGeneration) return;
       if (more) paged = true;
-      dataRows = more ? [...dataRows, ...data.items] : data.items;
+      const visible = filter.whitelistOnly ? data.items.filter((row) => row.whitelisted === true) : data.items;
+      dataRows = more ? [...dataRows, ...visible] : visible;
       cursor = data.next;
       drawRows();
       footer.replaceChildren(text('span', t('entries', { number: number(dataRows.length) }), 'muted'),
@@ -924,7 +1035,14 @@ function trafficHistory(container) {
     screenCleanups.push(() => clearInterval(timer));
     updateWhenLive(rows, () => { if (!paged) void fetchRows(); });
   }
-  load(quota, () => request('overview', { query: { window: '24h' } }), (data) => quota.replaceChildren(quotaBlock(data)));
+  load(quota, () => request('overview', { query: { window: '24h' } }), (data) => {
+    quota.replaceChildren(quotaBlock(data));
+    const suiNetIP = data.sui_net_ip || null;
+    if (suiNetIP !== state.suiNetIP) {
+      state.suiNetIP = suiNetIP;
+      if (dataRows.length) drawRows();
+    }
+  });
 }
 
 async function blockSource(source, changed) {
@@ -1089,7 +1207,7 @@ function historyRows(rows) {
 function diagnose(ip) {
   const { dialog, body } = createDialog(t('diagTitle'), t('diagDesc'), 'diagnosis');
   const region = element('span');
-  const heading = div('diagnosis-ip', icon('network'), code(ip), region);
+  const heading = div('diagnosis-ip', icon('network'), sourceWithCountry(code(ip), null, ip), region);
   const layers = div('diagnosis-layers');
   const trail = div('diagnosis-trail');
   const previous = div('diagnosis-priors');
@@ -1231,18 +1349,24 @@ function regions(container) {
       }, { glyph: 'check', kind: 'button primary' });
       geo.replaceChildren(modes, mode === 'custom' ? custom : '', div('panel-actions', submit));
     };
+    let stackOptions = {};
     const refreshSites = () => load(sites, () => request('sites'), (result) => {
+      stackOptions = result.stacks || {};
       sites.replaceChildren(div('sites-note', text('p', t('sitesHint')), command('include /etc/vpskit-edge/ordinary.conf;')),
         result.items.length ? div('record-list', result.items.map((site) => div('record',
-          div('record-title', code(site.host)), badge(t('role.' + site.role), site.role === 'admin' ? 'muted' : 'blue'),
-          site.role !== 'admin' && button(t('remove'), async () => {
-            if (await confirmAction(t('removeSource', { source: site.host }))) {
-              await operate('site.del', { host: site.host, role: site.role }, refreshSites);
-            }
-          }, { kind: 'button small', glyph: 'x' })))) : empty());
+          div('record-title site-host', externalService(site, site.host) || code(site.host),
+            site.service && text('small', serviceName(site.service))),
+          badge(t('role.' + site.role), site.role === 'admin' ? 'muted' : 'blue'),
+          site.role !== 'admin' && div('row-actions',
+            button(t('bindService'), () => siteDialog(refreshSites, stackOptions, site), { kind: 'button small' }),
+            button(t('remove'), async () => {
+              if (await confirmAction(t('removeSource', { source: site.host }))) {
+                await operate('site.del', { host: site.host, role: site.role }, refreshSites);
+              }
+            }, { kind: 'button small', glyph: 'x' }))))) : empty());
     });
     content.replaceChildren(panel('geoPolicy', geo, { glyph: 'regions', accessory: badge(t(currentKey), 'teal') }),
-      panel('sites', sites, { glyph: 'network', accessory: button(t('addSite'), () => siteDialog(refreshSites),
+      panel('sites', sites, { glyph: 'network', accessory: button(t('addSite'), () => siteDialog(refreshSites, stackOptions),
         { kind: 'button primary', glyph: 'plus' }) }),
       panel('probes', probes, { glyph: 'traffic', accessory: badge(t(data.published ? 'applied' : 'unverified'), data.published ? 'teal' : 'amber') }));
     paint();
@@ -1251,15 +1375,22 @@ function regions(container) {
   show();
 }
 
-function siteDialog(refresh) {
-  const { dialog, body } = createDialog(t('addSite'));
-  const host = input({ required: true, maxlength: 253, spellcheck: 'false', placeholder: 'status.example.com' });
-  const role = labelSelect(['status', 'api', 'sub'].map((key) => [key, t('role.' + key)]), 'status');
+function siteDialog(refresh, stacks, site) {
+  const { dialog, body } = createDialog(t(site ? 'bindService' : 'addSite'));
+  const host = input({ required: true, maxlength: 253, spellcheck: 'false', placeholder: 'status.example.com',
+    value: site?.host, readonly: Boolean(site) });
+  const knownRole = site && site.role !== 'other';
+  const role = labelSelect(['status', 'api', 'sub'].map((key) => [key, t('role.' + key)]), knownRole ? site.role : 'status');
+  role.disabled = Boolean(knownRole);
+  const stack = labelSelect([['', t('noBinding')], ...Object.entries(stacks).map(([id, service]) =>
+    [id, (service === 'cpa' ? t('cpaBinding') : serviceName(service)) + ' (' + id + ')'])], site?.stack || '');
+  stack.required = Boolean(site);
   const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
   const error = element('p', { class: 'form-error', role: 'alert' });
-  const form = element('form', { class: 'form' }, labelField(t('hosts'), host), labelField(t('role'), role), error, submit);
+  const form = element('form', { class: 'form' }, labelField(t('hosts'), host), labelField(t('role'), role),
+    labelField(t(site ? 'bindService' : 'optionalBinding'), stack), error, submit);
   submitForm(form, submit, error, async () => {
-    await write('site.add', { host: host.value.trim(), role: role.value });
+    await write('site.add', { host: host.value.trim(), role: role.value, ...(stack.value ? { stack: stack.value } : {}) });
     dialog.close();
     refresh();
     notify(t('saved'));
@@ -1286,11 +1417,14 @@ function audit(container) {
       }));
     });
     load(checks, () => request('compliance'), (data) => {
-      const gaps = Object.entries(data.collector_gaps || {});
+      const { unreadable_npm_files: unreadable = [], ...counts } = data.collector_gaps || {};
+      const gaps = Object.entries(counts);
       const collection = data.collector_gaps && div('check-unit',
         div('between', text('strong', t('logCoverage')),
           badge(t(gaps.length ? 'warn' : 'pass'), gaps.length ? 'amber' : 'teal')),
-        gaps.map(([key, count]) => div('', text('small', t('collector.' + key, { count: number(count) })))));
+        gaps.map(([key, count]) => div('', text('small', t('collector.' + key, { count: number(count) }),
+          'collector-gap'), key === 'unreadable_npm_streams' && unreadable.length > 0 &&
+          text('small', t('collectorFiles', { files: unreadable.join(t('fileSeparator')) }), 'collector-files'))));
       checks.replaceChildren(...data.items.map((item) => div('check-unit',
         div('between', div('inline', icon(item.state === 'pass' ? 'check' : 'info', item.state === 'pass' ? 'teal' : 'amber'),
           text('strong', t('check.' + item.id))), badge(t(item.state), item.state === 'pass' ? 'teal' : 'amber')),

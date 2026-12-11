@@ -85,22 +85,22 @@ def number(text, low=0, high=2 ** 53 - 1):
 
 def query_parameters(route, raw):
     values = query_values(raw)
+    if route in ("live-inbound", "search"):
+        for key in (("deny_only", "whitelist_only") if route == "live-inbound" else
+                    ("blocked", "whitelist_only", "hide_local")):
+            if key in values:
+                if values[key] not in ("true", "false"):
+                    raise ValueError("invalid Boolean")
+                values[key] = values[key] == "true"
     if route == "live-inbound":
         if "sources" in values:
             values["sources"] = values["sources"].split(",")
-        if "deny_only" in values:
-            if values["deny_only"] not in ("true", "false"):
-                raise ValueError("invalid Boolean")
-            values["deny_only"] = values["deny_only"] == "true"
         live_filters(values)
     elif route == "search":
-        fields(values, (), ("ip", "service", "status", "blocked", "start", "end", "limit", "before"))
+        fields(values, (), ("ip", "service", "status", "blocked", "start", "end", "limit", "before",
+                            "whitelist_only", "hide_local"))
         if "status" in values and values["status"] not in ("1xx", "2xx", "3xx", "4xx", "5xx", "other"):
             values["status"] = number(values["status"], 0, 599)
-        if "blocked" in values:
-            if values["blocked"] not in ("true", "false"):
-                raise ValueError("invalid Boolean")
-            values["blocked"] = values["blocked"] == "true"
         if "before" in values:
             parts = values["before"].split(",")
             if len(parts) != 2:
@@ -448,9 +448,20 @@ class HTTPServer:
         elif route in ("overview", "analytics", "search", "top"):
             if method != "GET":
                 reject(405, "method", "expected GET")
-            await self.broker.call("auth.session", context=context)
-            result = await asyncio.to_thread(getattr(self.store, route), **query_parameters(route, query))
+            params = query_parameters(route, query)
+            trusted = params.pop("whitelist_only", False)
+            status = None
+            if route == "overview" or params.get("hide_local"):
+                status = await self.broker.call("edge.status", context=context)
+            if trusted:
+                params["whitelist_nets"] = await self.broker.call("edge.whitelist_networks", context=context)
+            elif status is None:
+                await self.broker.call("auth.session", context=context)
+            if params.get("hide_local"):
+                params["sui_net_ip"] = status["sui_net_ip"]
+            result = await asyncio.to_thread(getattr(self.store, route), **params)
             if route == "overview":
+                result["sui_net_ip"] = status["sui_net_ip"]
                 for row in result["top_subnets"]:
                     row["country"] = self._country(row["cidr"])
         else:

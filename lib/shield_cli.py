@@ -5,7 +5,6 @@ import asyncio
 from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import timezone
 import getpass
-import json
 import os
 from pathlib import Path
 import secrets
@@ -22,16 +21,15 @@ from edge_policy import atomic, require
 from edge_runtime import Edge, lock, run
 from shield_auth import Auth, new_seed, otpauth_uri, totp_counter
 from shield_broker import Broker, BrokerClient, activation_socket, compliance, stack_inventory
-from shield_collector import Broadcast, COLLECTOR_GAP_KEYS, Collector, FileSource, JournalSource
+from shield_collector import Broadcast, Collector, FileSource, JournalSource, read_collector_status
 from shield_geo import CountryLookup
 from shield_http import HTTPServer
-from shield_lifecycle import (BROKER_SOCKET, PANEL_SOCKET, ROOT_DATA, ENABLED_UNITS, NPMPLUS_UID, PROXY_ENV,
+from shield_lifecycle import (BROKER_SOCKET, COLLECTOR_STATUS, PANEL_SOCKET, ROOT_DATA, ENABLED_UNITS, NPMPLUS_UID, PROXY_ENV,
                               RUNTIME, UNITS, WEB_ROOT, audit, check_mode, install, npm_timezone_name, panel_origin, proxy_settings,
                               refresh, restart_configured_proxy, service_user, srv_domain, stop, write_proxy_config)
 from shield_qr import terminal_qr
 from shield_store import DEFAULT_DB, Store, canonical, private_file
 
-COLLECTOR_STATUS = PANEL_SOCKET.with_name("collector-status.json")
 
 
 @contextmanager
@@ -184,18 +182,7 @@ def http_sources(source_dir, host_zone):
 
 def collector_status(path=COLLECTOR_STATUS):
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-                    and info.st_size <= 1024 and info.st_uid == service_user().pw_uid):
-                raise ValueError("invalid Shield collector status file")
-            gaps = json.loads(stream.read(1025))
-        if not isinstance(gaps, dict) or any(
-            key not in COLLECTOR_GAP_KEYS or type(count) is not int or not 0 < count < 2**63
-            for key, count in gaps.items()
-        ):
-            raise ValueError("invalid Shield collector gaps")
-        return gaps
+        return read_collector_status(path, service_user().pw_uid)
     except (OSError, ValueError, KeyError):
         return {"collector_status_unavailable": 1}
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from edge_policy import PUBLIC_ROLES, require
+from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require
 from edge_runtime import Edge, lock, run
 import shield_lifecycle
 from srv_admin_bind import stage as stage_admin_bindings
@@ -56,6 +56,7 @@ def main(argv):
         add = sub.add_parser("add")
         add.add_argument("host")
         add.add_argument("--role", choices=PUBLIC_ROLES, default="status")
+        add.add_argument("--stack", choices=STACK_SERVICES, help="bind the hostname to a managed service stack")
         sub.add_parser("del").add_argument("host")
     elif action == "wl":
         sub = parser.add_subparsers(dest="op", required=True)
@@ -266,7 +267,8 @@ def main(argv):
         elif action == "edge-anomalies":
             edge.anomalies(hours=args.hours, top=args.top, as_json=args.json)
         elif action == "site":
-            edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None))
+            edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None),
+                       stack=getattr(args, "stack", None))
         elif action == "wl":
             edge.wl(
                 args.op,

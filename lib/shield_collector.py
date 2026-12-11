@@ -16,7 +16,7 @@ import stat
 import time
 import zlib
 
-from edge_access_log import log_rotations, parse_access_log
+from edge_access_log import log_rotations, parse_access_log, safe_npm_files
 from edge_runtime import (
     NPM_PROTOCOL_LOG, SSH_INTRUSION_LOG, SSH_PEER_LOG, SSH_PROBE_LOG, SUI_PEER_LOG,
     UFW_SCAN_LOG,
@@ -42,6 +42,33 @@ COLLECTOR_GAP_KEYS = frozenset((
     "missing_npm_access_log", "unreadable_npm_directory", "uncovered_npm_access_files",
     "uncovered_npm_error_files", "unreadable_npm_streams", "unparsed_npm_lines",
 ))
+
+
+def validated_collector_gaps(gaps):
+    if not isinstance(gaps, dict):
+        raise ValueError("invalid Shield collector gaps")
+    gaps = dict(gaps)
+    names = gaps.pop("unreadable_npm_files", None)
+    if any(key not in COLLECTOR_GAP_KEYS or type(count) is not int or not 0 < count < 2**63
+           for key, count in gaps.items()):
+        raise ValueError("invalid Shield collector gaps")
+    if names is not None:
+        if not isinstance(names, list) or "unreadable_npm_streams" not in gaps:
+            raise ValueError("invalid Shield collector log files")
+        gaps["unreadable_npm_files"] = safe_npm_files(names)
+    return gaps
+
+
+def read_collector_status(path, uid):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_size <= 16384 and info.st_uid == uid):
+                raise ValueError("invalid Shield collector status file")
+            return validated_collector_gaps(json.loads(stream.read(16385)))
+    except (OSError, ValueError, KeyError):
+        return {"collector_status_unavailable": 1}
 
 
 def timestamp(value, zone):
@@ -174,6 +201,7 @@ class FileSource:
         self.zone = zone
         self.key = f"{source}:{self.path}"
         self.finished = {}
+        self.errors = {}
 
     def _paths(self):
         paths = log_rotations(self.path) + [self.path]
@@ -184,11 +212,13 @@ class FileSource:
     def read(self, store, limit):
         records, cursors = [], []
         seen = 0
-        read_error = None
-        for path in self._paths():
+        paths = self._paths()
+        self.errors = {path: self.errors[path] for path in paths if path in self.errors}
+        for path in paths:
             if seen >= limit:
                 break
             seen_before = seen
+            self.errors.pop(path, None)
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as raw:
@@ -250,9 +280,9 @@ class FileSource:
                             self.finished[path] = (snapshot, original)
             except (OSError, EOFError, zlib.error) as error:
                 if not isinstance(error, OSError) or error.errno not in (errno.ENOENT, errno.EISDIR, errno.ELOOP):
-                    read_error = type(error).__name__
+                    self.errors[path] = type(error).__name__
                     seen = seen_before
-        return records, cursors, read_error
+        return records, cursors, {path.name: error for path, error in self.errors.items()}
 
 
 class JournalSource:
@@ -311,7 +341,7 @@ class Collector:
         self.refresh_sources, self.publish_gaps = refresh_sources, publish_gaps
         self.last_errors = {}
         self.collector_gaps = {}
-        self.npm_errors = set()
+        self.npm_errors = {}
         self.next_source = 0
 
     async def poll(self):
@@ -320,7 +350,8 @@ class Collector:
             sources, gaps = await asyncio.to_thread(self.refresh_sources)
             previous = {source.key: source for source in self.sources}
             self.sources = [previous.get(source.key, source) for source in sources]
-            self.npm_errors.intersection_update(source.key for source in self.sources)
+            self.npm_errors = {source.key: self.npm_errors[source.key]
+                               for source in self.sources if source.key in self.npm_errors}
         events, cursors = [], []
         unparsed = 0
         for n in range(len(self.sources)):
@@ -330,12 +361,14 @@ class Collector:
             npm_file = npm_access or source.source == "npm-error"
             limit = max(1, self.batch - len(events))
             read_error = None
+            files = {}
             try:
                 if isinstance(source, JournalSource):
                     rows, positions = await source.read(self.store, limit)
                     zone = self.zone
                 else:
-                    lines, positions, read_error = await asyncio.to_thread(source.read, self.store, limit)
+                    lines, positions, files = await asyncio.to_thread(source.read, self.store, limit)
+                    read_error = next(iter(files.values()), None)
                     rows = [(line, None) for line in lines]
                     zone = source.zone or self.zone
             except (OSError, EOFError, ValueError, TimeoutError, KeyError) as error:
@@ -344,9 +377,9 @@ class Collector:
                 zone = self.zone
             if npm_file:
                 if read_error:
-                    self.npm_errors.add(source.key)
+                    self.npm_errors[source.key] = safe_npm_files(files)
                 else:
-                    self.npm_errors.discard(source.key)
+                    self.npm_errors.pop(source.key, None)
             elif read_error:
                 self.last_errors[source.source] = read_error
             else:
@@ -366,6 +399,7 @@ class Collector:
             self.broadcast.publish(committed)
         if self.npm_errors:
             gaps["unreadable_npm_streams"] = len(self.npm_errors)
+            gaps["unreadable_npm_files"] = safe_npm_files(name for files in self.npm_errors.values() for name in files)
         unparsed_total = await asyncio.to_thread(self.store.unparsed_npm_lines)
         if unparsed_total:
             gaps["unparsed_npm_lines"] = unparsed_total
