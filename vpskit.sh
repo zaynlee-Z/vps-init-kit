@@ -135,7 +135,11 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --site list | add HOST [--role api|sub|status] [--stack STACK_ID] | del HOST
       --stack 关联已受管的 /srv 栈（例如 04-komari）或 vpskit-shield
                                               登记 NPMplus 域名日志分类与封禁策略
-  --wl <list|add|del> ...                     管理手工白名单并自动校验同步生效
+  --wl <list|add|edit|del> ...                管理手工白名单并自动校验同步生效
+  --wl add SOURCE [--days N|--permanent] [--exempt] [--note TEXT]
+  --wl edit OLD_SOURCE [--source NEW_SOURCE] [--days N|--permanent] [--exempt] [--note TEXT]
+                                              保留原行位置。来源可为 IP、CIDR 或 DDNS
+                                              add / edit 默认永久有效；--exempt 同时豁免公网 Web 的 DROP 情报
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
                                               管理内核来源黑名单。del <IP> 可移除覆盖该地址的条目
                                               删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期
@@ -163,6 +167,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
                                               手工配置受信代理；省略 origin 时读取 /srv 主域名
                                               GID 默认同 UID，自定义 GID 自动加入服务附加组
   --shield <stacks|compliance|audit-log>      查看服务栈、结构化合规体检与最近 50 条脱敏流水
+  --shield clear-unparsed | --panel clear-unparsed
+                                              清零 NPMplus 累计未解析日志计数，刷新采集状态并记录本地审计
   --shield rollback --yes                    停用并移除 Shield 服务，保留数据与审计链
   --shield ssh <enroll|status|reset-password|reset-2fa|revoke-sessions|unlock [IP]>
                                               在 root SSH 终端注册、轮换或恢复 Shield 凭据

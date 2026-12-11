@@ -1,7 +1,7 @@
 """Unix peer-authenticated broker for a fixed set of VPSKit edge operations."""
 
 import asyncio
-from contextlib import asynccontextmanager, redirect_stdout, suppress
+from contextlib import asynccontextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import asdict
 import io
 from ipaddress import IPv4Address
@@ -21,7 +21,7 @@ import time
 from edge_policy import (DNS_NAME, ISO, PUBLIC_ROLES, SRV_STACKS, STACK_SERVICES, blacklist,
                          countries, is_global_unicast, read_json, whitelist)
 import edge_runtime
-from edge_runtime import BAN_KINDS, lock
+from edge_runtime import BAN_KINDS, lock, whitelist_source
 import live_inbound
 import shield_lifecycle as lifecycle
 from shield_auth import AuthError, Locked, TOKEN_RE
@@ -166,9 +166,10 @@ READS = {
     "edge.whitelist_networks",
 }
 WRITES = {
-    "ban", "unban", "blacklist.add", "blacklist.del", "whitelist.add", "whitelist.del",
+    "ban", "unban", "blacklist.add", "blacklist.del", "whitelist.add", "whitelist.edit", "whitelist.del",
     "geo.deny", "geo.allow", "geo.allow-only", "geo.reset", "geo.set-deny", "policy.sync", "drop.sync",
     "unban.whitelist", "site.add", "site.del", "blacklist.auto", "blacklist.clear_auto",
+    "collector.clear_unparsed",
 }
 
 def running_containers(root):
@@ -192,6 +193,13 @@ def shield_running(root):
     return None
 
 
+def stack_installed(edge, stack):
+    if stack == "vpskit-shield":
+        return (edge.etc / "systemd/system" / lifecycle.UNITS[2]).is_file()
+    folder = edge.root / "srv/stacks" / stack
+    return any((folder / name).is_file() for name in ("compose.yaml", "compose.yml"))
+
+
 def stack_inventory(edge):
     config = edge.conf() if (edge.ops / "edge.json").is_file() else {}
     origin = lifecycle.configured_origin(edge.root)
@@ -199,14 +207,13 @@ def stack_inventory(edge):
     if config:
         explicit = config.get("site_stacks", {})
         for site in sorted(edge.site_inventory(config), key=lambda row: (row["host"] not in explicit, row["host"])):
-            if site["stack"] and site["url"]:
+            if site["stack"] and site["url"] and site.get("exists_in_npm") is not False:
                 registered.setdefault(site["stack"], site["url"])
     if origin:
         registered["vpskit-shield"] = origin
-    stacks = edge.root / "srv/stacks"
     inventory = [
         {"id": stack, "service": service, "uid": uid,
-         "installed": any((stacks / stack / name).is_file() for name in ("compose.yaml", "compose.yml")),
+         "installed": stack_installed(edge, stack),
          "running": None, "url": None}
         for stack, service, uid, _ in SRV_STACKS
     ]
@@ -217,7 +224,7 @@ def stack_inventory(edge):
                 if row["installed"]:
                     row["running"] = row["service"] in running
     shield = {"id": "vpskit-shield", "service": "vpskit-shield", "uid": None,
-              "installed": (edge.etc / "systemd/system" / lifecycle.UNITS[2]).is_file(),
+              "installed": stack_installed(edge, "vpskit-shield"),
               "running": None, "url": None}
     if shield["installed"]:
         shield["running"] = shield_running(edge.root)
@@ -365,16 +372,18 @@ class Broker:
                 return self._read(method, request, ctx)
         if method in WRITES:
             target, action = self._write(method, request, ctx)
-            # Authorize again after taking the same host lock used by the CLI and timers.
-            with self.sync, lock(self.edge.state / "publish.lock"):
+            collector_reset = method == "collector.clear_unparsed"
+            # Edge mutations share the CLI and timer publication lock.
+            with self.sync, (nullcontext() if collector_reset else lock(self.edge.state / "publish.lock")):
                 args = context(ctx, session=True, csrf=True)
                 self.auth.session(*args[:3], csrf=args[3], touch=False)
                 grant = ctx.get("step", "")
                 if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
                     raise AuthError("step-up required")
                 actor = self.auth.require_step(*args, grant)
-                if method != "unban" and (not (self.edge.state / "enabled").is_file() or
-                                          (self.edge.state / "rollback.json").exists()):
+                if method != "unban" and not collector_reset and (
+                    not (self.edge.state / "enabled").is_file() or (self.edge.state / "rollback.json").exists()
+                ):
                     raise RPCError("inactive", "edge protection is inactive or rolling back")
                 try:
                     operation = self.ledger.record_operation(method, target, actor, "pending", details=request)
@@ -383,7 +392,7 @@ class Broker:
                 output = io.StringIO()
                 try:
                     with redirect_stdout(output):
-                        action()
+                        response = action()
                     result = "applied"
                     details = None
                 except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
@@ -395,6 +404,8 @@ class Broker:
                     raise RPCError("audit", "audit write failed") from None
                 if result == "failed":
                     raise RPCError("operation_failed", "edge operation failed")
+                if collector_reset:
+                    return response
                 return {"operation": operation, "result": result}
         raise RPCError("method", "unknown broker method")
 
@@ -444,7 +455,7 @@ class Broker:
             return [row for row in edge.bans() if target is None or address(row["ip"]) in target][:300]
         if method == "edge.whitelist":
             fields(params)
-            return whitelist((edge.ops / "source-whitelist.conf").read_text())[:300]
+            return whitelist(edge.whitelist_text())[:300]
         if method == "edge.blacklist":
             fields(params)
             return blacklist((edge.ops / "source-blacklist.conf").read_text())[:300]
@@ -454,8 +465,13 @@ class Broker:
                                    min_ips=integer(params.get("min_ips", 4), 3, 100), quiet=True)[:30]
         if method == "edge.sites":
             fields(params)
-            sites = list(edge.site_inventory(edge.conf()))
-            return {"items": sites, "stacks": STACK_SERVICES,
+            config = edge.conf()
+            sites = [row for row in edge.site_inventory(config) if row["exists_in_npm"] is not False]
+            bound = set(config.get("site_stacks", {}).values())
+            bound.update(row["stack"] for row in sites if row["exists_in_npm"] is True)
+            stacks = {stack: service for stack, service in STACK_SERVICES.items()
+                      if stack in bound or stack_installed(edge, stack)}
+            return {"items": sites, "stacks": stacks,
                     "summary": "".join(f"{row['role']} {row['host']}\n" for row in sites)}
         if method == "edge.geo":
             fields(params)
@@ -498,6 +514,10 @@ class Broker:
 
     def _write(self, method, params, ctx):
         edge = self.edge
+        if method == "collector.clear_unparsed":
+            fields(params)
+            # The HTTP service owns the event database and applies the authorized reset.
+            return "", lambda: {"cleared": True}
         if method == "unban":
             fields(params, ("ip",))
             addr = str(address(string(params["ip"], 64)))
@@ -556,30 +576,32 @@ class Broker:
                 edge.ticket("ban", kind, addr, duration, source="shield")
 
             return str(target), ban
-        if method.startswith(("blacklist.", "whitelist.")):
-            allow = method.startswith("whitelist.")
+        if method.startswith("whitelist."):
             operation = method.split(".")[1]
-            optional = (("days", "exempt", "note") if allow else ("days", "note")) if operation == "add" else ()
+            required = ("old_source", "source") if operation == "edit" else ("source",)
+            fields(params, required, () if operation == "del" else ("days", "exempt", "note"))
+            source = whitelist_source(string(params["source"], 253))
+            old_source = whitelist_source(string(params["old_source"], 253)) if operation == "edit" else None
+            days = integer(params["days"], 1, 365) if "days" in params else None
+            note = string(params.get("note", ""), 200)
+            if not all(ch.isprintable() for ch in note):
+                raise ValueError("invalid note")
+            exempt = boolean(params.get("exempt", False))
+            return old_source or source, lambda: edge.shield_policy_change(
+                "source-whitelist.conf", lambda: edge.wl(
+                    operation, source, exempt=exempt, days=days, note=note, old_source=old_source,
+                )
+            )
+        if method.startswith("blacklist."):
+            operation = method.split(".")[1]
+            optional = ("days", "note") if operation == "add" else ()
             fields(params, ("source",), optional)
-            source = string(params["source"], 253)
-            net = None
-            try:
-                net = network(source)
-                source = str(net)
-            except ValueError:
-                if not allow or not DNS_NAME.fullmatch(source):
-                    raise
-                source = source.lower()
+            net = network(string(params["source"], 253))
+            source = str(net)
             days = integer(params["days"], 1, 90) if "days" in params else None
             note = string(params.get("note", ""), 200)
             if any(not ch.isprintable() for ch in note):
                 raise ValueError("invalid note")
-            if allow:
-                exempt = boolean(params.get("exempt", False))
-                return source, lambda: edge.shield_policy_change(
-                    "source-whitelist.conf", lambda: edge.wl(operation, source, exempt=exempt, days=days, note=note)
-                )
-
             def block():
                 if operation == "add":
                     edge.shield_block_guard(net, context(ctx)[0])

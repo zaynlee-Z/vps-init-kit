@@ -71,6 +71,13 @@ def read_collector_status(path, uid):
         return {"collector_status_unavailable": 1}
 
 
+def gaps_with_unparsed_count(gaps, count):
+    result = {key: value for key, value in gaps.items() if key != "unparsed_npm_lines"}
+    if count:
+        result["unparsed_npm_lines"] = count
+    return result
+
+
 def timestamp(value, zone):
     dt = datetime.fromisoformat(value.replace(",", "."))
     return int((dt if dt.tzinfo else dt.replace(tzinfo=zone)).timestamp())
@@ -88,8 +95,11 @@ def parse_event(source, line, ts=None, *, zone=timezone.utc, country_lookup=None
                 return None
             status = access.status
             reason = {451: "geo", 429: "rate_limit", 499: "client_cancel"}.get(status, access.reason)
-            if reason == "none" and status == 400 and access.site == "fallback" and access.method == "OTHER":
-                reason = "malformed"
+            if reason == "none":
+                if status == 0:
+                    reason = "client_close"
+                elif status == 400 and access.site == "fallback" and access.method == "OTHER":
+                    reason = "malformed"
             denied = status == 451 or (status == 444 and reason == "guard") or (
                 status in (401, 403) and reason == "auth"
             )
@@ -175,14 +185,19 @@ class Broadcast:
 
     def publish(self, records):
         for event in records:
-            message = asdict(event) | {"status_class": event.status_class}
-            for queue in self.subscribers:
-                if queue.full():
-                    while not queue.empty():
-                        queue.get_nowait()
-                    queue.put_nowait(None)  # The client must requery the stored history.
-                else:
-                    queue.put_nowait(message)
+            self._publish(asdict(event) | {"status_class": event.status_class})
+
+    def publish_coverage(self, gaps):
+        self._publish({"collector_gaps": gaps})
+
+    def _publish(self, message):
+        for queue in self.subscribers:
+            if queue.full():
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(None)  # The client must requery the current data.
+            else:
+                queue.put_nowait(message)
 
 
 def fingerprint(stream, offset):
@@ -341,8 +356,41 @@ class Collector:
         self.refresh_sources, self.publish_gaps = refresh_sources, publish_gaps
         self.last_errors = {}
         self.collector_gaps = {}
+        self.published_gaps = None
+        self.gaps_lock = asyncio.Lock()
         self.npm_errors = {}
         self.next_source = 0
+
+    async def _publish_status(self, *, force=False):
+        if not self.publish_gaps or (not force and self.published_gaps == self.collector_gaps):
+            return
+
+        def publish(count):
+            gaps = gaps_with_unparsed_count(self.collector_gaps, count)
+            self.publish_gaps(gaps)
+            return gaps
+
+        try:
+            self.collector_gaps = await asyncio.to_thread(self.store.publish_collector_status, publish)
+        except (OSError, sqlite3.Error) as error:
+            self.published_gaps = None
+            self.last_errors["collector_status"] = type(error).__name__
+            if force:
+                raise
+        else:
+            self.published_gaps = self.collector_gaps
+            self.last_errors.pop("collector_status", None)
+
+    async def clear_unparsed(self):
+        async with self.gaps_lock:
+            previous = self.collector_gaps
+            await asyncio.to_thread(self.store.clear_unparsed_npm_lines)
+            self.collector_gaps = gaps_with_unparsed_count(previous, 0)
+            try:
+                await self._publish_status(force=True)
+            finally:
+                if previous != self.collector_gaps:
+                    self.broadcast.publish_coverage(self.collector_gaps)
 
     async def poll(self):
         gaps = {}
@@ -400,16 +448,17 @@ class Collector:
         if self.npm_errors:
             gaps["unreadable_npm_streams"] = len(self.npm_errors)
             gaps["unreadable_npm_files"] = safe_npm_files(name for files in self.npm_errors.values() for name in files)
-        unparsed_total = await asyncio.to_thread(self.store.unparsed_npm_lines)
-        if unparsed_total:
-            gaps["unparsed_npm_lines"] = unparsed_total
-        self.collector_gaps = gaps
+        async with self.gaps_lock:
+            previous = self.collector_gaps
+            self.collector_gaps = gaps_with_unparsed_count(gaps, await asyncio.to_thread(self.store.unparsed_npm_lines))
+            await self._publish_status()
+            if previous != self.collector_gaps:
+                self.broadcast.publish_coverage(self.collector_gaps)
         self.last_errors.pop("database", None)
         return len(events)
 
     async def run(self):
         last_cleanup = time.monotonic()
-        published = None
         while True:
             deadline = time.monotonic() + self.interval
             count = 0
@@ -420,11 +469,4 @@ class Collector:
                     last_cleanup = time.monotonic()
             except (sqlite3.Error, OSError) as error:
                 self.last_errors["database"] = type(error).__name__
-            if self.publish_gaps and published != self.collector_gaps:
-                try:
-                    await asyncio.to_thread(self.publish_gaps, self.collector_gaps)
-                    published = self.collector_gaps
-                    self.last_errors.pop("collector_status", None)
-                except OSError as error:
-                    self.last_errors["collector_status"] = type(error).__name__
             await asyncio.sleep(0 if count >= self.batch else max(0, deadline - time.monotonic()))

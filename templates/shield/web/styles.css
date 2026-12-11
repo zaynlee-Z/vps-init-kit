@@ -258,6 +258,7 @@ tbody tr:hover { background: #19243A; }
 .record:last-child { border-bottom: none; }
 .record-title { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .record-title small { color: var(--muted); }
+.record-note { overflow-wrap: anywhere; }
 
 .geo-body { padding: 15px; }
 .mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }

@@ -61,13 +61,20 @@ def main(argv):
     elif action == "wl":
         sub = parser.add_subparsers(dest="op", required=True)
         sub.add_parser("list")
-        add_p = sub.add_parser("add")
-        add_p.add_argument("source")
-        add_p.add_argument("--exempt", action="store_true")
-        add_p.add_argument("--days", type=int)
-        add_p.add_argument("--expires")
-        add_p.add_argument("--note", default="")
-        add_p.add_argument("--no-sync", action="store_true")
+        for operation in ("add", "edit"):
+            command = sub.add_parser(operation)
+            if operation == "edit":
+                command.add_argument("old_source")
+                command.add_argument("--source", help="replacement IP, CIDR or DDNS name")
+            else:
+                command.add_argument("source")
+                command.add_argument("--no-sync", action="store_true")
+            command.add_argument("--exempt", action="store_true", help="also exempt public Web from DROP")
+            duration = command.add_mutually_exclusive_group()
+            duration.add_argument("--days", type=int, help="entry lifetime in days")
+            duration.add_argument("--expires", help="explicit UTC expiry")
+            duration.add_argument("--permanent", action="store_true", help="no expiry (default)")
+            command.add_argument("--note", default="", help="optional entry note")
         del_p = sub.add_parser("del")
         del_p.add_argument("source")
         del_p.add_argument("--no-sync", action="store_true")
@@ -270,15 +277,15 @@ def main(argv):
             edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None),
                        stack=getattr(args, "stack", None))
         elif action == "wl":
-            edge.wl(
-                args.op,
-                getattr(args, "source", None),
-                getattr(args, "exempt", False),
-                getattr(args, "days", None),
-                getattr(args, "expires", None),
-                getattr(args, "note", ""),
-                not getattr(args, "no_sync", False),
-            )
+            if args.op == "edit":
+                edge.shield_policy_change("source-whitelist.conf", lambda: edge.wl(
+                    "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
+                    expires=args.expires, note=args.note, old_source=args.old_source,
+                ))
+            else:
+                edge.wl(args.op, getattr(args, "source", None), exempt=getattr(args, "exempt", False),
+                        days=getattr(args, "days", None), expires=getattr(args, "expires", None),
+                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False))
         elif action == "bl":
             if args.op == "suggest":
                 edge.bl_suggest(hours=args.hours, min_ips=args.min_ips, as_json=args.json)

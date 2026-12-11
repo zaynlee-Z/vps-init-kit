@@ -262,6 +262,7 @@ def countries(raw):
 
 def whitelist(raw):
     result = []
+    raw_lines = raw.split("\n")
     for n, line in lines(raw):
         source, *fields = line.split()
         opts = {}
@@ -299,7 +300,9 @@ def whitelist(raw):
                 f"invalid network line {n}",
             )
             source = str(net)
-        result.append(dict(source=source, scope=scope, expiry=expiry))
+        comment = raw_lines[n - 1].partition("#")[2].replace("\t", " ")
+        note = "".join(char for char in comment if char.isprintable()).strip()
+        result.append(dict(source=source, scope=scope, expiry=expiry, note=note))
     return result
 
 

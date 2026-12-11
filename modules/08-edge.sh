@@ -308,19 +308,20 @@ _edge_menu_geo() {
     done
 }
 
-# 子面板 [2]: 白名单管理（独立，进入即展示列表并支持增删与同步）
+# 子面板 [2]: 白名单管理
 _edge_menu_wl() {
     local w_choice="" target=""
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 白名单管理" \
             "手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。" \
-            "vpskit --wl <list|add|del>  |  vpskit --sync-whitelist"
+            "vpskit --wl <list|add|edit|del>  |  vpskit --sync-whitelist"
         _edge_run_ui --wl list || true
         echo ""
         echo "  [1] 添加白名单"
         echo "  [2] 删除白名单"
-        echo "  [3] 立即同步生效"
+        echo "  [3] 修改白名单条目"
         echo "  [4] 一键解封并加白（7 天）"
+        echo "  [5] 立即同步生效"
         echo "  [0] 返回上级"
         echo ""
         w_choice=""
@@ -328,7 +329,8 @@ _edge_menu_wl() {
         case "$w_choice" in
             1|add) _edge_menu_wl_add || true ;;
             2|del) _edge_menu_wl_del || true ;;
-            3|sync)
+            3|edit) _edge_menu_wl_edit || true ;;
+            5|sync)
                 _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已同步生效。"
                 ;;
             4)
@@ -380,36 +382,87 @@ _edge_menu_wl_add() {
     _edge_run_ui "${args[@]}" && log_ok "白名单条目已保存并完成校验切换！"
 }
 
-# 子面板 [4]: 删除手工白名单（支持按序号或按原始来源删除）
-_edge_menu_wl_del() {
-    log_step "删除手工来源白名单"
+# 支持按序号或来源选择手工白名单。
+_edge_menu_wl_select() {
+    local verb="$1"
     local list_out=""
     list_out="$(edge_cli --wl list 2>/dev/null || true)"
     if [[ -z "$list_out" || "$list_out" == "(empty whitelist)" ]]; then
-        log_info "当前手工白名单为空，无需删除。"
-        return 0
+        log_info "当前手工白名单为空。"
+        return 1
     fi
 
-    local sources=() line src idx=0
+    local entries=() line src idx=0
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        src="${line%% *}"
-        sources+=("$src")
+        entries+=("$line")
         idx=$((idx + 1))
         printf '  %b[%d]%b %s\n' "$C_YELLOW" "$idx" "$C_RESET" "$line"
     done <<< "$list_out"
     echo ""
 
     local target=""
-    prompt_input "请输入要删除的【序号 1-${idx}】或【完整 IP/CIDR/DDNS】(留空取消)" "" target
-    [[ -z "$target" ]] && return 0
-
-    if [[ "$target" =~ ^[0-9]+$ ]] && (( target >= 1 && target <= idx )); then
-        target="${sources[$((target - 1))]}"
+    prompt_input "请输入要${verb}的序号或来源（留空取消）" "" target
+    [[ -z "$target" ]] && return 1
+    if [[ "$target" =~ ^[1-9][0-9]{0,8}$ ]] && (( target <= idx )); then
+        wl_selection="${entries[$((target - 1))]}"
+        return 0
     fi
+    for line in "${entries[@]}"; do
+        src="${line%% *}"
+        if [[ "$target" == "$src" || "$src" == "$target/32" || "$src" == "$target/128" ]]; then
+            wl_selection="$line"
+            return 0
+        fi
+    done
+    if [[ "$verb" == "删除" ]]; then
+        wl_selection="$target"
+        return 0
+    fi
+    log_warn "未找到白名单条目：$target"
+    return 1
+}
 
+_edge_menu_wl_del() {
+    local wl_selection="" target=""
+    _edge_menu_wl_select "删除" || return 0
+    target="${wl_selection%% *}"
     if prompt_confirm "确认从白名单移除 ${target} 吗？" "y"; then
         _edge_run_ui --wl del "$target" && log_ok "已移除白名单条目: ${target}"
+    fi
+}
+
+_edge_menu_wl_edit() {
+    local wl_selection="" old="" scope="" expiry="" comment=""
+    _edge_menu_wl_select "修改" || return 0
+    read -r old scope expiry comment <<< "$wl_selection"
+    local src="" scope_choice="" duration="" note="" default_scope="1"
+    [[ "$scope" == "scope=source-exempt" ]] && default_scope="2"
+    prompt_input "新的 IP / CIDR / DDNS" "$old" src
+    prompt_input "豁免范围（1 仅地区 451，2 同时豁免 Web DROP）" "$default_scope" scope_choice
+    prompt_input "有效期（keep 保持当前，permanent 永久，或输入 1–365 天）" "keep" duration
+    prompt_input "备注（回车保留，输入 - 清空）" "${comment#\# }" note
+
+    local args=(--wl edit "$old" --source "$src")
+    case "$scope_choice" in
+        1) ;;
+        2) args+=(--exempt) ;;
+        *) log_warn "无效豁免范围。"; return 1 ;;
+    esac
+    case "$duration" in
+        keep) [[ "$expiry" == "expires=-" ]] || args+=(--expires "${expiry#expires=}") ;;
+        permanent) args+=(--permanent) ;;
+        *)
+            if [[ ! "$duration" =~ ^[1-9][0-9]{0,2}$ ]] || (( duration > 365 )); then
+                log_warn "有效天数必须为 1–365。"
+                return 1
+            fi
+            args+=(--days "$duration")
+            ;;
+    esac
+    [[ "$note" == "-" ]] || args+=(--note "$note")
+    if prompt_confirm "保存并同步白名单条目 ${old} 的修改？" "n"; then
+        _edge_run_ui "${args[@]}" && log_ok "白名单条目已更新并同步。"
     fi
 }
 
@@ -1147,6 +1200,7 @@ _edge_menu_shield() {
         printf '%s\n' '  [1] 服务状态与审计' '  [2] SSH 凭据注册或沿用' '  [3] 启动服务' \
             '  [4] 停用服务' '  [5] SSH 凭据急救' '  [6] 回滚并移除服务' \
             '  [7] /srv 服务栈' '  [8] 安全合规体检' '  [9] 最近 50 条脱敏审计流水' \
+            '  [c] 清零 NPMplus 累计未解析日志计数' \
             '  [p] 配置 NPMplus 双救援域名代理 (proxy-config)' '  [0] 返回上级'
         prompt_input "请选择操作" "0" choice
         case "$choice" in
@@ -1172,6 +1226,11 @@ _edge_menu_shield() {
             7) shield_cli stacks || true ;;
             8) shield_cli compliance || true ;;
             9) shield_cli audit-log || true ;;
+            c|C)
+                if prompt_confirm "清零 NPMplus 累计未解析日志计数？" "n"; then
+                    shield_cli clear-unparsed || true
+                fi
+                ;;
             p|P)
                 prompt_input "HTTPS 代理 Origin（留空使用 /srv 主域名）" "" proxy_origin
                 prompt_input "NPMplus 代理 UID" "20010" proxy_uid

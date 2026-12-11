@@ -6,6 +6,7 @@ import contextlib
 from datetime import datetime, timezone
 import fcntl
 import gzip
+from io import BytesIO
 from itertools import chain
 import json
 import os
@@ -26,7 +27,7 @@ from edge_access_log import (
     LEGACY_FORMAT, NPM_LOG_DIR, SERVICE_FORMAT, SERVICE_SLUG, access_log_time, discover_npm_logs,
     log_rotations, parse_access_log,
 )
-from safe_paths import absolute_parts, directory
+from safe_paths import absolute_parts, directory, regular, replace_file
 from ssh_whitelist import host_networks, peer_address, ssh_peers
 from srv_admin_bind import check_binding
 from shield_lifecycle import configured_origin
@@ -49,6 +50,7 @@ from edge_policy import (
     firewall,
     ip,
     is_global_unicast,
+    lines,
     manual_block_drop_rules,
     memberships,
     parse_bans,
@@ -390,6 +392,42 @@ def legacy_site_http(site):
     return re.sub(r"(?ms)^map \$server_name \$vpskit_service \{.*?^}\n", "", site)
 
 
+def npmplus_configured_hosts(root):
+    """Read generated NPMplus hosts when a proxy host inventory is available."""
+    base = root / "srv/data/npmplus/nginx"
+    hosts = set()
+    proxy_available = False
+    limit = 256 * 1024
+    for kind in ("proxy_host", "redirection_host"):
+        try:
+            with directory(absolute_parts(str(base / kind))) as parent:
+                for name in os.listdir(parent):
+                    if not name.endswith(".conf"):
+                        continue
+                    try:
+                        with os.fdopen(regular(name, parent), "rb") as stream:
+                            if os.fstat(stream.fileno()).st_size > limit:
+                                continue
+                            contents = stream.read(limit + 1)
+                        if len(contents) > limit:
+                            continue
+                        contents = contents.decode()
+                    except (OSError, ValueError):
+                        continue
+                    proxy_available |= kind == "proxy_host"
+                    directives = "\n".join(line.partition("#")[0] for line in contents.splitlines())
+                    for names in re.findall(r"(?m)(?:^|(?<=[{;]))[ \t]*server_name\s+([^;{}]+);", directives):
+                        hosts.update(name.lower() for name in names.split() if DNS_NAME.fullmatch(name))
+        except OSError:
+            continue
+    return hosts if proxy_available else None
+
+
+def whitelist_source(source):
+    require(isinstance(source, str) and source and not re.search(r"[\s#]", source), "invalid whitelist source")
+    return whitelist(source)[0]["source"]
+
+
 class Edge:
     def __init__(self, root):
         self.ops = root / "srv/ops"
@@ -415,14 +453,19 @@ class Edge:
             hosts.setdefault(host, "other")
         origin = configured_origin(self.root)
         shield_host = urlsplit(origin).hostname if origin else None
+        default_shield = f"ops-kit.{domain.lower()}"
+        npm_hosts = npmplus_configured_hosts(self.root)
         if shield_host:
             hosts[shield_host] = "admin"
+            if shield_host != default_shield and default_shield not in (npm_hosts or ()):
+                hosts.pop(default_shield, None)
         for host, role in hosts.items():
             prefix = host.split(".", 1)[0]
-            stack = ("vpskit-shield" if host in (shield_host, f"ops-kit.{domain.lower()}") else bindings.get(host)
+            stack = ("vpskit-shield" if host in (shield_host, default_shield) else bindings.get(host)
                      or (stacks.get(prefix) if role == "admin" else None))
             yield {"host": host, "role": role, "stack": stack,
                    "service": stack_service(stack, role) if stack else None,
+                   "exists_in_npm": None if npm_hosts is None else host in npm_hosts,
                    "url": origin if host == shield_host else f"https://{host}" if DNS_NAME.fullmatch(host) else None}
 
     @staticmethod
@@ -1058,7 +1101,7 @@ http {
         now = time.time()
         invalid = None
         try:
-            records = whitelist((self.ops / "source-whitelist.conf").read_text())
+            records = whitelist(self.whitelist_text())
         except (ValueError, OSError) as e:
             if not prev:
                 raise
@@ -1179,9 +1222,20 @@ http {
             require(not (self.state / "rollback.json").exists(), "edge rolling back")
             self.policy()
 
-    def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True):
-        path = self.ops / "source-whitelist.conf"
-        raw = path.read_text() if path.exists() else (TPL / "source-whitelist.conf").read_text()
+    def whitelist_text(self):
+        with directory(absolute_parts(str(self.ops))) as parent:
+            with os.fdopen(regular("source-whitelist.conf", parent), "rt") as stream:
+                return stream.read()
+
+    def _write_whitelist(self, content):
+        with directory(absolute_parts(str(self.ops))) as parent:
+            replace_file(parent, "source-whitelist.conf", BytesIO(content.encode()), 0o600, (-1, -1))
+
+    def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True, old_source=None):
+        try:
+            raw = self.whitelist_text()
+        except FileNotFoundError:
+            raw = (TPL / "source-whitelist.conf").read_text()
         records = whitelist(raw)
         if op == "list":
             if not records:
@@ -1193,20 +1247,26 @@ http {
                     if r["expiry"] is not None
                     else "-"
                 )
-                print(f"{r['source']} scope={r['scope']} expires={exp}")
+                comment = f" # {r['note']}" if r["note"] else ""
+                print(f"{r['source']} scope={r['scope']} expires={exp}{comment}")
             return
-        require(source, "source required")
-        target = whitelist(source)[0]["source"]
-        kept = []
-        for line in raw.splitlines():
-            body = line.partition("#")[0].strip()
-            if body and whitelist(body)[0]["source"] == target:
-                continue
-            kept.append(line)
-        if op == "add":
+        require(op in ("add", "edit", "del"), "unknown whitelist operation")
+        target = whitelist_source(source)
+        previous = whitelist_source(old_source) if op == "edit" else target
+        entries = raw.split("\n")
+        matches = [number - 1 for (number, _), record in zip(lines(raw), records)
+                   if record["source"] == previous]
+        if op in ("edit", "del"):
+            require(matches, f"{previous}: not in whitelist")
+        if op == "edit":
+            require(len(matches) == 1, f"{previous}: ambiguous whitelist entry")
+            require(target == previous or all(r["source"] != target for r in records),
+                    f"{target}: already in whitelist")
+        if op in ("add", "edit"):
             parts = [target]
             if exempt:
                 parts.append("scope=source-exempt")
+            require(days is None or expires is None, "choose days or expires")
             if days is not None:
                 require(days > 0, "days must be > 0")
                 exp_str = datetime.fromtimestamp(time.time() + days * 86400, tz=timezone.utc).strftime(
@@ -1221,19 +1281,23 @@ http {
                     parts.append("# " + clean_note)
             entry = " ".join(parts)
             whitelist(entry)
-            kept.append(entry)
-            print("whitelist added:", entry)
-        elif op == "del":
-            require(any(r["source"] == target for r in records), f"{target}: not in whitelist")
-            print("whitelist removed:", target)
+        if op == "edit":
+            entries[matches[0]] = entry
+            content = "\n".join(entries)
         else:
-            raise ValueError("unknown whitelist operation")
-        self._write_ops("source-whitelist.conf", "\n".join(kept).rstrip() + "\n")
+            if not entries[-1]:
+                entries.pop()
+            for index in reversed(matches):
+                del entries[index]
+            if op == "add":
+                entries.append(entry)
+            content = "\n".join(entries).rstrip() + "\n"
+        self._write_whitelist(content)
         active = read_json(self.state / "migration.json", {}).get("phase") == "active"
         if sync and active:
             require(not (self.state / "rollback.json").exists(), "edge rolling back")
             self.policy()
-            if op == "add" and "/" in target:
+            if op in ("add", "edit") and "/" in target:
                 net = ip.ip_network(target)
                 geo = read_json(self.state / "policy.json", {}).get("geo", [])
                 if net.num_addresses == 1 and target in geo:
@@ -1250,6 +1314,8 @@ http {
                             print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
         else:
             self._sync_if_enabled(sync)
+        print({"add": "whitelist added:", "edit": "whitelist updated:", "del": "whitelist removed:"}[op],
+              target if op == "del" else entry)
 
     def geo(self, op, targets=(), sync=True):
         path = self.ops / "geo-deny-countries.conf"
@@ -1433,14 +1499,19 @@ http {
     def shield_policy_change(self, name, action):
         """Restore intended inputs if a validated Edge publication fails."""
         path = self.ops / name
-        previous = path.read_bytes()
+        is_whitelist = name == "source-whitelist.conf"
+        previous = self.whitelist_text() if is_whitelist else path.read_bytes()
         cooldown = self.state / "auto-unbanned.json"
         cooldown_previous = cooldown.read_bytes() if name == "source-blacklist.conf" and cooldown.exists() else None
         try:
             return action()
         except (RuntimeError, OSError, ValueError):
-            if not path.exists() or path.read_bytes() != previous:
-                atomic(path, previous)
+            current = self.whitelist_text() if is_whitelist else path.read_bytes() if path.exists() else None
+            if current != previous:
+                if is_whitelist:
+                    self._write_whitelist(previous)
+                else:
+                    atomic(path, previous)
                 if name == "source-blacklist.conf":
                     if cooldown_previous is None:
                         cooldown.unlink(missing_ok=True)

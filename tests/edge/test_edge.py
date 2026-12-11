@@ -27,6 +27,8 @@ sys.path.insert(0, str(REPO / "lib"))
 import edge_runtime as rt
 import edge_policy as p
 import edge_cli
+from edge_access_log import parse_access_log
+from shield_collector import parse_event
 import srv_restore
 
 CFG = p.TPL / "edge.example.json"
@@ -260,6 +262,94 @@ class PolicyTests(unittest.TestCase):
         self.edge = rt.Edge(self.root)
         self.edge.render(CFG)
         self.c = self.edge.conf()
+
+    def test_redacted_zero_status_is_not_a_block(self):
+        when = "2026-12-06T19:30:00Z"
+        line = f"[{when}] peer=203.0.113.8 site=fallback method=OTHER reason=none status=000"
+        self.assertEqual(parse_access_log(line).status, 0)
+        self.assertIsNone(parse_access_log(line.replace("status=000", "status=099")).status)
+        raw = f'[06/Dec/2026:19:30:00 +0000] sample.example 203.0.113.8 0.1 "GET / HTTP/1.1" 000'
+        self.assertIsNone(parse_access_log(raw).status)
+        event = parse_event("npm-fallback", line)
+        self.assertEqual((event.status, event.reason, event.blocked), (0, "client_close", False))
+
+    def test_whitelist_edit_replaces_in_place_and_honors_cli_expiry_options(self):
+        path = self.edge.ops / "source-whitelist.conf"
+        original = ("# Custom header\n  First.example.net # front\n\n"
+                    "203.0.113.8 scope=source-exempt expires=2027-01-01T00:00:00Z # trusted # ingress\n"
+                    "# Keep this comment\n2001:db8::1\n\n")
+        path.write_text(original)
+        self.assertEqual([row["note"] for row in p.whitelist(original)], ["front", "trusted # ingress", ""])
+        self.assertEqual(p.whitelist("home.example.net # 同\u0085一\u202e行\t备注")[0]["note"], "同一行 备注")
+        with self.assertRaises(ValueError):
+            p.whitelist("home.example.net # bad\x1b")
+        fd = path.open("rt")
+        self.addCleanup(fd.close)
+        (self.edge.state / "enabled").touch()
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              patch.object(self.edge, "policy") as publish,
+              patch.object(edge_cli, "Edge", return_value=self.edge),
+              patch.object(edge_cli, "os") as cli_os):
+            cli_os.geteuid.return_value = 0
+            edge_cli.main(["--wl", "edit", "203.0.113.8", "--source", "Home.Example.Net",
+                           "--permanent", "--note", "new note"])
+            expected = original.replace(original.splitlines()[3], "home.example.net # new note")
+            self.assertEqual(path.read_text(), expected)
+            self.assertEqual(fd.read(), original)
+            edited = p.whitelist(path.read_text())[1]
+            self.assertEqual(edited, {"source": "home.example.net", "scope": "geo", "expiry": None,
+                                      "note": "new note"})
+            edge_cli.main(["--wl", "edit", "home.example.net", "--days", "15", "--exempt", "--note", "temporary"])
+            edited = p.whitelist(path.read_text())[1]
+            self.assertEqual((edited["source"], edited["scope"], edited["note"]),
+                             ("home.example.net", "source-exempt", "temporary"))
+            self.assertAlmostEqual(edited["expiry"], time.time() + 15 * 86400, delta=2)
+            self.edge.wl("list")
+            self.assertIn("# temporary", output.getvalue())
+            now = path.read_text()
+            for old, source in (("home.example.net", "FIRST.example.net"),
+                                ("home.example.net", "2001:0db8::1/128"),
+                                ("missing.example.net", "another.example.net"),
+                                ("home.example.net", "1.2.3.4/24")):
+                with self.assertRaises(ValueError):
+                    self.edge.wl("edit", source, old_source=old)
+                self.assertEqual(path.read_text(), now)
+        self.assertEqual(publish.call_count, 2)
+        outside = self.root / "outside.conf"
+        outside.write_text(original)
+        path.unlink()
+        path.symlink_to(outside)
+        with self.assertRaises(OSError):
+            self.edge.wl("edit", "home.example.net", old_source="203.0.113.8")
+        self.assertEqual(outside.read_text(), original)
+
+    def test_npmplus_configured_hosts_reads_only_bounded_regular_configs(self):
+        base = self.root / "srv/data/npmplus/nginx"
+        proxy = base / "proxy_host"
+        redirects = base / "redirection_host"
+        redirects.mkdir(parents=True)
+        (redirects / "1.conf").write_text("server { server_name redirect.example.net; }\n")
+        self.assertIsNone(rt.npmplus_configured_hosts(self.root))
+        proxy.mkdir()
+        outside = self.root / "outside.conf"
+        outside.write_text("server_name linked.example.net;\n")
+        (proxy / "1.conf").symlink_to(outside)
+        os.mkfifo(proxy / "2.conf")
+        (proxy / "3.conf").write_text("server_name large.example.net;\n" + " " * (256 * 1024))
+        self.assertIsNone(rt.npmplus_configured_hosts(self.root))
+        (proxy / "4.conf").write_text("server {\n # server_name comment.example.net;\n"
+                                     "  server_name FIRST.Example.Net second.example.net\n"
+                                     "    sub.example.com *.ignored.example.net _ $host; # safe\n}\n")
+        self.assertEqual(rt.npmplus_configured_hosts(self.root),
+                         {"first.example.net", "second.example.net", "sub.example.com", "redirect.example.net"})
+        self.assertEqual(self.edge.conf()["domain"], "example.com")
+        sites = {site["host"]: site["exists_in_npm"] for site in self.edge.site_inventory(self.c)}
+        self.assertEqual(sites["api.example.com"], False)
+        self.assertEqual(sites["sub.example.com"], True)
+        self.assertNotIn("redirect.example.net", sites)
+        proxy.rename(base / "real_proxy")
+        proxy.symlink_to(base / "real_proxy", target_is_directory=True)
+        self.assertIsNone(rt.npmplus_configured_hosts(self.root))
 
     def test_t01_cpa_current_workspace(self):
         s = (SNIPS / "cpa-v1-guard.conf").read_text()
@@ -753,6 +843,14 @@ class PolicyTests(unittest.TestCase):
                     unban = ("fail2ban-client", "set", jail, "unbanip", addr)
                     self.assertIn(unban, calls)
                     self.assertLess(calls.index(("fail2ban-client", "reload")), calls.index(unban))
+            run.reset_mock()
+            e.wl("edit", "203.0.113.2", old_source="203.0.113.1", note="edited")
+            ignore_config = (e.etc / rt.WHITELIST_DEFAULTS).read_text()
+            self.assertIn("203.0.113.2", ignore_config)
+            self.assertNotIn("203.0.113.1", ignore_config)
+            calls = [c.args for c in run.call_args_list]
+            self.assertLess(calls.index(("fail2ban-client", "reload")),
+                            calls.index(("fail2ban-client", "set", "sshd", "unbanip", "203.0.113.2")))
             for source, options in (
                 ("203.0.113.0/24", {}),
                 ("203.0.113.9", {"expires": "2000-01-01T00:00:00Z"}),
@@ -1264,7 +1362,9 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(eff["deny_probe"][1], cc)
         help_out = subprocess.check_output(["bash", str(REPO / "vpskit.sh"), "--help"], text=True)
         for token in (
-            "--wl <list|add|del>",
+            "--wl <list|add|edit|del>",
+            "--wl edit OLD_SOURCE [--source NEW_SOURCE]",
+            "--shield clear-unparsed | --panel clear-unparsed",
             "--geo <list|allow-only|deny|allow|reset>",
             "--diagnose [self|<IP>]",
             "| edge |",
@@ -1280,6 +1380,42 @@ class PolicyTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(ttl_out, "11h25m (41157s)|永久|45s")
+
+    def test_toolbox_whitelist_edit_and_shield_clear_have_explicit_confirmation(self):
+        script = r"""
+source lib/common.sh
+source modules/08-edge.sh
+require_root() { :; }
+ui_screen_header() { :; }
+edge_cli() {
+    if [[ "$*" == "--wl list" ]]; then
+        echo "203.0.113.8/32 scope=source-exempt expires=2027-01-01T00:00:00Z # previous note"
+        return
+    fi
+    echo "EDGE $*"
+}
+shield_cli() { echo "SHIELD $*"; }
+prompt_input() {
+    local answer
+    IFS= read -r answer || exit 91
+    printf -v "$3" '%s' "${answer:-$2}"
+}
+prompt_confirm() {
+    local confirmation
+    IFS= read -r confirmation || exit 91
+    [[ "${confirmation:-$2}" == y ]]
+}
+_edge_menu_wl
+_edge_menu_shield
+"""
+        for confirmation in ("", "y"):
+            inputs = ("3", "1", "", "", "permanent", "", confirmation, "0", "c", confirmation, "", "0")
+            result = subprocess.run(["bash", "-c", script], cwd=REPO, text=True, check=True,
+                                    input="\n".join(inputs) + "\n", capture_output=True, timeout=5)
+            self.assertIn("[3] 修改白名单条目", result.stdout)
+            self.assertEqual("EDGE --wl edit 203.0.113.8/32 --source 203.0.113.8/32 --exempt"
+                             " --permanent --note previous note" in result.stdout, confirmation == "y")
+            self.assertEqual("SHIELD clear-unparsed" in result.stdout, confirmation == "y")
 
     def test_toolbox_domain_and_port_navigation(self):
         for name in ("config", "lib", "modules"):

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote
 
 from edge_policy import is_global_unicast
 from shield_broker import MAX_LIVE_STREAMS, WRITES, RPCError, fields, integer, live_filters, peer_uid, until_disconnect
+from shield_collector import gaps_with_unparsed_count
 from shield_lifecycle import parse_origin, proxy_settings
 from shield_store import WINDOWS, address, canonical, network, quota_check
 
@@ -319,6 +320,8 @@ class HTTPServer:
                         if data in done:
                             message = data.result()
                             event = "reset" if message is None else "access"
+                            if message is not None and "collector_gaps" in message:
+                                event, message = "collector-gaps", message["collector_gaps"]
                             writer.write(f"event: {event}\ndata: {canonical(message)}\n\n".encode())
                         else:
                             writer.write(b": heartbeat\n\n")
@@ -424,6 +427,14 @@ class HTTPServer:
             if "context" in body:
                 raise ValueError("reserved request field")
             result = await self.broker.call(route.split("/", 1)[1], context=context, **body)
+            if route == "operations/collector.clear_unparsed" and result.get("cleared") is True:
+                if self.collector:
+                    try:
+                        await self.collector.clear_unparsed()
+                    except OSError:
+                        reject(503, "storage", "collector status unavailable")
+                else:
+                    await asyncio.to_thread(self.store.clear_unparsed_npm_lines)
         elif route in READ_ROUTES:
             if method != "GET":
                 reject(405, "method", "expected GET")
@@ -441,7 +452,8 @@ class HTTPServer:
                         result["fail2ban"] = await asyncio.to_thread(self.store.fail2ban_priors, str(target))
             if route in ("status", "compliance") and self.collector:
                 result["collector_errors"] = dict(self.collector.last_errors)
-                result["collector_gaps"] = dict(self.collector.collector_gaps)
+                count = await asyncio.to_thread(self.store.unparsed_npm_lines)
+                result["collector_gaps"] = gaps_with_unparsed_count(self.collector.collector_gaps, count)
             if route == "compliance":
                 result["items"] = [item for item in result["items"] if item["id"] != "storage"]
                 result["items"].append(quota_check(

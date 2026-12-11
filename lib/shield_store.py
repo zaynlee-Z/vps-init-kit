@@ -267,6 +267,19 @@ class Store:
         return row[0] if row else 0
 
     @serialized
+    def clear_unparsed_npm_lines(self):
+        with self.db:
+            self.db.execute("""INSERT INTO event_state VALUES ('unparsed_npm_lines',0)
+                               ON CONFLICT(name) DO UPDATE SET value=0""")
+
+    @serialized
+    def publish_collector_status(self, publish):
+        # Order status publications across the daemon and local CLI with counter writes.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return publish(self.unparsed_npm_lines())
+
+    @serialized
     def ingest(self, events, cursors=(), *, unparsed_npm_lines=0):
         now = int(self.clock())
         recent = []

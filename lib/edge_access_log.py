@@ -82,6 +82,8 @@ def parse_access_log(line):
     when = access_log_time(fields["time"])
     code = fields["status"]
     status = int(code) if code and re.fullmatch(r"[1-5][0-9]{2}", code) else None
+    if redacted and code == "000":
+        status = 0
     method = fields["method"] if fields["method"] in HTTP_METHODS else "OTHER"
     if redacted:
         site = fields["site"]

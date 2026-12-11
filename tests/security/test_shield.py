@@ -30,11 +30,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import edge_cli
+import edge_policy
 import edge_runtime as edge_runtime
 import live_inbound
 import shield_cli
 import shield_lifecycle as lifecycle
-from edge_access_log import LEGACY_FORMAT, SERVICE_FORMAT, NPM_ACCESS_LOG
+from edge_access_log import LEGACY_FORMAT, SERVICE_FORMAT, NPM_ACCESS_LOG, parse_access_log
 from shield_auth import Auth, AuthError, Locked, new_seed, otpauth_uri, totp, totp_counter
 from shield_broker import MAX_LIVE_STREAMS, Broker, BrokerClient, RPCError, compliance, stack_inventory
 from shield_collector import Broadcast, Collector, FileSource, JournalSource, parse_event
@@ -458,7 +459,7 @@ class AuthTests(Workspace, unittest.TestCase):
 def access_line(ts, *, service="cpa-api", code=200):
     when = datetime.fromtimestamp(ts, timezone.utc).isoformat()
     field = f" service={service}" if service is not None else ""
-    return f"[{when}] peer={PEER} site=api{field} method=GET reason=none status={code}\n"
+    return f"[{when}] peer={PEER} site=api{field} method=GET reason=none status={code:03d}\n"
 
 
 class LiveInboundTests(unittest.TestCase):
@@ -487,6 +488,23 @@ class CollectorTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.path = self.root / "access.log"
         self.broadcast = Broadcast()
         self.collector = Collector(self.store, [FileSource("npm", self.path)], self.broadcast)
+
+    async def test_client_close_is_ingested_without_a_coverage_gap(self):
+        line = access_line(self.clock(), code=0)
+        self.assertEqual(parse_access_log(line).status, 0)
+        for source in ("npm", "npm-fallback"):
+            event = parse_event(source, line)
+            self.assertEqual((event.status, event.reason, event.blocked), (0, "client_close", False))
+        event = parse_event("npm", line.replace("reason=none", "reason=guard"))
+        self.assertEqual((event.status, event.reason, event.blocked), (0, "guard", False))
+        self.path.write_text(line)
+        self.assertEqual(await self.collector.poll(), 1)
+        self.assertEqual(self.store.unparsed_npm_lines(), 0)
+        self.assertNotIn("unparsed_npm_lines", self.collector.collector_gaps)
+        stored, = self.store.search()["items"]
+        self.assertEqual((stored["status"], stored["reason"], stored["blocked"]), (0, "client_close", 0))
+        live = live_inbound.format_event("npm", line)
+        self.assertEqual((live.badge.strip(), live.is_deny), ("000", False))
 
     async def test_rotation_restart_copytruncate_and_sse_event_order(self):
         record = access_line(self.clock())
@@ -1198,6 +1216,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checks["two_factor"]["state"], "pass")
         self.assertEqual(checks["audit_chain"]["state"], "pass")
         self.assertEqual(checks["storage"]["quota_bytes"], 10 * GIB)
+        self.store.ingest([], unparsed_npm_lines=2)
         self.http.collector = SimpleNamespace(last_errors={}, collector_gaps={"unparsed_npm_lines": 2})
         for route in ("compliance", "status"):
             status, _, reply = await self.request("GET", f"/api/{route}", headers=headers)
@@ -1212,7 +1231,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("GET", "/api/geo", headers=headers))[2]["data"]["mode"], "global")
         self.assertEqual((await self.request("GET", "/api/sites", headers=headers))[2]["data"]["items"][0],
                          {"role": "api", "host": "api.example.com", "stack": None,
-                          "service": None, "url": "https://api.example.com"})
+                          "service": None, "url": "https://api.example.com", "exists_in_npm": None})
 
     async def test_stage_two_overview_ranges_and_mitigation_families(self):
         now = self.clock()
@@ -1295,6 +1314,115 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.clock.now += 300
         self.assertEqual((await self.request("POST", "/api/operations/blacklist.clear_auto", {}, headers))[0], 401)
 
+    async def test_clear_unparsed_requires_step_up_and_audit_then_updates_collector(self):
+        status_path = self.root / lifecycle.COLLECTOR_STATUS.name
+        log = self.root / "access.log"
+        log.write_text("old unparseable line\n")
+        self.http.collector = collector = Collector(
+            self.store, [], self.broadcast,
+            refresh_sources=lambda: ([FileSource("npm", log)], {"uncovered_npm_error_files": 2}),
+            publish_gaps=lambda gaps: edge_policy.atomic(status_path, gaps),
+        )
+        await collector.poll()
+        before = {"unparsed_npm_lines": 1, "uncovered_npm_error_files": 2}
+        self.assertEqual(collector.collector_gaps, before)
+        self.assertEqual(json.loads(status_path.read_text()), before)
+        path = "/api/operations/collector.clear_unparsed"
+        headers = await self.session(recovery=True)
+        self.assertEqual((await self.request("POST", path, {}, headers))[0], 401)
+        self.assertEqual(self.ledger.audit_list(), [])
+        self.clock.now += 30
+        _, _, reply = await self.request("POST", "/api/step-up/unlock", {"code": totp(SEED, self.clock())}, headers)
+        headers["X-Shield-Step-Up"] = reply["data"]["token"]
+        self.assertEqual((await self.request("POST", path, {"count": 0}, headers))[0], 400)
+        with patch.object(self.ledger, "record_operation", side_effect=OSError("fixture audit failure")):
+            self.assertEqual((await self.request("POST", path, {}, headers))[0], 503)
+        self.assertEqual(self.store.unparsed_npm_lines(), 1)
+        self.assertEqual(collector.collector_gaps, before)
+        # Counter maintenance remains available without the Edge publication lock.
+        shutil.rmtree(self.edge.state)
+        clear = self.store.clear_unparsed_npm_lines
+        def clear_after_audit():
+            self.assertTrue(self.ledger.verify_audit_chain())
+            self.assertEqual([(row["action"], row["result"]) for row in self.ledger.audit_list()],
+                             [("collector.clear_unparsed", "applied"), ("collector.clear_unparsed", "pending")])
+            clear()
+
+        with patch.object(self.store, "clear_unparsed_npm_lines", side_effect=clear_after_audit):
+            status, _, reply = await self.request("POST", path, {}, headers)
+        self.assertEqual((status, reply["data"]), (200, {"cleared": True}))
+        self.assertEqual(self.store.unparsed_npm_lines(), 0)
+        self.assertEqual(collector.collector_gaps, {"uncovered_npm_error_files": 2})
+        self.assertEqual(json.loads(status_path.read_text()), collector.collector_gaps)
+        status, _, reader, writer = await self.request("GET", "/api/events", headers=headers, stream=True)
+        try:
+            self.assertEqual(status, 200)
+            await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+            with log.open("a") as stream:
+                stream.write("new unparseable line\n")
+            await collector.poll()
+            event = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+            self.assertEqual(event, f"event: collector-gaps\ndata: {canonical(before)}\n\n".encode())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        self.assertEqual(self.store.unparsed_npm_lines(), 1)
+        self.assertEqual(json.loads(status_path.read_text()), before)
+
+    async def test_whitelist_edit_http_publishes_changes_and_records_audit(self):
+        edge = self.broker.edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "enabled").touch()
+        headers = await self.session()
+        with patch.object(edge, "policy") as publish:
+            status, _, reply = await self.request("POST", "/api/operations/whitelist.add",
+                                                  {"source": PEER, "note": "before"}, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            rows = (await self.request("GET", "/api/whitelist", headers=headers))[2]["data"]
+            self.assertEqual([(row["expiry"], row["note"]) for row in rows], [(None, "before")])
+            path = "/api/operations/whitelist.edit"
+            edit = {"old_source": PEER, "source": "HOME.example.net", "exempt": True, "note": "after", "days": 365}
+            self.assertEqual((await self.request("POST", path, edit | {"days": 366}, headers))[0], 400)
+            status, _, reply = await self.request("POST", path, edit, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            rows = (await self.request("GET", "/api/whitelist", headers=headers))[2]["data"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["source"], rows[0]["scope"], rows[0]["note"]),
+                             ("home.example.net", "source-exempt", "after"))
+            self.assertIsNotNone(rows[0]["expiry"])
+            status, _, reply = await self.request("POST", path, {
+                "old_source": "home.example.net", "source": "home.example.net",
+            }, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            self.assertEqual(edge_policy.whitelist(edge.whitelist_text()), [
+                {"source": "home.example.net", "scope": "geo", "expiry": None, "note": ""},
+            ])
+        self.assertEqual(publish.call_count, 3)
+        self.assertEqual([row["action"] for row in self.ledger.audit_list() if row["result"] == "applied"],
+                         ["whitelist.edit", "whitelist.edit", "whitelist.add"])
+        self.assertTrue(self.ledger.verify_audit_chain())
+
+    async def test_sites_only_show_registered_npm_hosts_and_eligible_stacks(self):
+        edge = self.broker.edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        edge.sites("add", "health.example.net", "status", stack="04-komari")
+        lifecycle.write_proxy_config(self.root, "https://panel.example.net:8443", 20010)
+        stack = self.root / "srv/stacks/01-npmplus"
+        stack.mkdir(parents=True)
+        (stack / "compose.yaml").touch()
+        folder = self.root / "srv/data/npmplus/nginx/proxy_host"
+        folder.mkdir(parents=True)
+        (folder / "1.conf").write_text("server {\n server_name health.example.net panel.example.net unregistered.example.net;\n}\n")
+        headers = await self.session()
+        status, _, reply = await self.request("GET", "/api/sites", headers=headers)
+        self.assertEqual(status, 200)
+        result = reply["data"]
+        self.assertEqual({row["host"] for row in result["items"]}, {"health.example.net", "panel.example.net"})
+        self.assertTrue(all(row["exists_in_npm"] for row in result["items"]))
+        self.assertEqual(result["stacks"], {"01-npmplus": "npmplus", "04-komari": "komari",
+                                           "vpskit-shield": "vpskit-shield"})
+        self.assertNotIn("ops-kit.example.com", result["summary"])
+
     async def test_country_lists_diagnosis_and_merged_priors(self):
         subnet = "45.141.233.0/24"
         lookup = Mock(side_effect={PEER: "SG", "45.141.233.0": "JP"}.get)
@@ -1302,6 +1430,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.edge.ops = self.root / "ops"
         self.edge.ops.mkdir()
         (self.edge.ops / "source-whitelist.conf").write_text(f"{PEER}\n100.64.0.0/10\nddns.example.org\n")
+        self.edge.whitelist_text.side_effect = (self.edge.ops / "source-whitelist.conf").read_text
         (self.edge.ops / "source-blacklist.conf").write_text(f"{subnet}\n")
         self.edge.bl_suggest.return_value = [{"cidr": subnet}]
         self.edge.diagnose.return_value = [{"state": "clear"}] * 5
@@ -1474,13 +1603,15 @@ class Element {
     this.handlers = {};
     this.classList = { toggle: (name, on) => { this[name] = on; } };
     this.isConnected = true;
+    if (tag === 'input') { this.value = ''; this.checked = false; this.disabled = false; }
   }
   setAttribute(key, value) {
     this.attrs[key] = String(value);
     if (key === 'disabled') this.disabled = true;
     if (key === 'hidden') this.hidden = true;
+    if (key === 'checked') this.checked = true;
     if (key === 'id') this.id = value;
-    if (key === 'value') this.value = value;
+    if (key === 'value') this.value = String(value);
   }
   removeAttribute(key) { delete this.attrs[key]; }
   append(...items) {
@@ -1536,6 +1667,17 @@ const accessEvents = [
   ['s-ui', 's-ui', 's-ui', false],
 ];
 let blockDisabled = '';
+let loggedUnparsed = 1;
+let stackRows = [
+  {id: '01-npmplus', service: 'npmplus', installed: true, running: true},
+  {id: '04-komari', service: 'komari', installed: true, running: false},
+  {id: '06-filebrowser', service: 'filebrowser', installed: false, running: null},
+];
+const whitelistRows = [
+  {source: peer + '/32', expiry: null, scope: 'source-exempt', note: 'Previous note <b>'},
+  {source: 'home.example.net', expiry: Math.floor(Date.now() / 1000) + 2 * 86400 - 60,
+    scope: 'geo', note: ''},
+];
 const writes = [];
 let milliseconds = 0;
 const calls = [];
@@ -1548,12 +1690,18 @@ const ctx = vm.createContext({document, Node: Element, window: new Element('wind
     if (route.startsWith('operations/')) {
       assert.equal(options.headers['X-Shield-Step-Up'], 'initial-grant');
       writes.push({method: route.slice(11), payload: JSON.parse(options.body)});
+      if (route === 'operations/collector.clear_unparsed') loggedUnparsed = 0;
     }
     const data = {
       'auth/2fa': {csrf: 'csrf', ...(route === 'auth/2fa' && !JSON.parse(options.body).recovery
         ? {step_up: 'initial-grant', step_up_expires: 1780646700, step_up_ttl_seconds: 300} : {})},
       diagnose: {country: 'SG', block_disabled: blockDisabled, layers: []},
       status: {sui_net_ip: '172.22.0.20'},
+      stacks: stackRows,
+      whitelist: whitelistRows,
+      compliance: {items: [], collector_gaps: loggedUnparsed ? {unparsed_npm_lines: loggedUnparsed} : {}},
+      audit: {valid: true},
+      'audit-log': [],
       search: {items: url.searchParams.get('whitelist_only') === 'true' ? [
         {ip: peer, whitelisted: true, service: 'cpa-api', status: 200, last_seen: 1780646400},
         {ip: '1.1.1.1', whitelisted: false, service: 'cpa-api', status: 200, last_seen: 1780646400}
@@ -1575,7 +1723,7 @@ const inbound = () => streams.filter(s => s.url.pathname === '/api/live-inbound'
 const assertNpmChip = (label, service, english = false) => {
   assert.equal(label.find(node => node.tag === 'strong')[0].textContent, service);
   const chip = label.querySelector('.via-npm');
-  assert.equal(chip.textContent, english ? 'via NPM' : 'NPM 中转');
+  assert.equal(chip.textContent, 'NPM');
   assert.equal(chip.attrs.title, english ? 'Proxied via NPMplus' : '经 NPMplus 反向代理中转');
   assert.equal(chip.attrs.style, undefined);
 };
@@ -1696,8 +1844,16 @@ const assertAccessServices = container => {
   inbound().emit('inbound', {...health, badge: 'LOG', peer: '::1', summary: 'health status=418'});
   inbound().emit('inbound', {...health, severity: 'warn', peer: '::1', summary: 'local alert'});
   assert.equal(events().length, 8);
-  assert.ok(events().some(event => event.textContent.includes('s-ui 管理员通道')));
-  assert.ok(events().some(event => event.textContent.includes('本机回环')));
+  const peerChips = events().flatMap(event => event.querySelectorAll('.peer-chip'));
+  assert.ok(peerChips.some(chip => chip.textContent === 'sui' && chip.attrs.title === 's-ui 管理员通道'));
+  assert.ok(peerChips.some(chip => chip.textContent === '本机' && chip.attrs.title === '本机回环'));
+  run('toggleLanguage()');
+  for (const [ip, label, title] of [['172.22.0.20', 'sui', 's-ui admin channel'], ['::1', 'local', 'Loopback']]) {
+    const chip = run(`sourceWithCountry(code('${ip}'), '', '${ip}').querySelector('.peer-chip')`);
+    assert.equal(chip.textContent, label);
+    assert.equal(chip.attrs.title, title);
+  }
+  run('toggleLanguage()');
   await control('隐藏高频正常/本机流').fire('click');
   assert.equal(events().length, 13);
   await control('隐藏高频正常/本机流').fire('click');
@@ -1762,6 +1918,9 @@ const assertAccessServices = container => {
   assert.ok(previous.closed);
   await settle();
   assertAccessServices(appRoot.querySelector('.overview-live'));
+  const core = appRoot.querySelector('.stack-mini-grid');
+  assert.equal(core.querySelectorAll('.stack-mini').length, 1);
+  assert.ok(core.textContent.includes('NPMplus'));
   const feed = run(`accessList(['unban', 'found'].map(reason => ({ip: '${peer}', service: 'fail2ban',
                            country: 'SG', reason, blocked: false, last_seen: 1780646400})))`);
   assert.equal(feed.find(x => classes(x, 'country-badge')).length, 4);
@@ -1799,6 +1958,95 @@ const assertAccessServices = container => {
     assert.ok(protectedDrawer.find(x => x.tag === 'button' && x.textContent === '永久拉黑')[0].disabled);
     assert.ok(protectedDrawer.textContent.includes(hint));
   }
+  document.querySelectorAll().forEach(dialog => dialog.close());
+  location.pathname = '/radar';
+  run("state.radar.mode = 'trusted'; render()");
+  await settle();
+  const note = appRoot.querySelector('.record-note');
+  assert.equal(note.textContent, 'Previous note <b>');
+  assert.equal(note.children.length, 1);
+  const editButtons = () => appRoot.find(x => x.tag === 'button' && x.textContent === '修改');
+  assert.equal(editButtons().length, 2);
+  await editButtons()[0].fire('click');
+  let edit = document.querySelectorAll().at(-1);
+  assert.equal(edit.attrs['aria-label'], '修改白名单条目');
+  let [source, permanentField, duration, noteField, exempt] = edit.find(x => x.tag === 'input');
+  assert.equal(source.value, peer + '/32');
+  assert.equal(permanentField.checked, true);
+  assert.equal(duration.disabled, true);
+  assert.equal(duration.value, '7');
+  assert.equal(duration.attrs.max, '365');
+  assert.equal(exempt.checked, true);
+  assert.equal(noteField.value, 'Previous note <b>');
+  permanentField.checked = false;
+  await permanentField.fire('change');
+  assert.equal(duration.disabled, false);
+  source.value = 'updated.example.net';
+  duration.value = '365';
+  await edit.find(x => x.tag === 'form')[0].fire('submit');
+  assert.deepEqual(writes.at(-1), {method: 'whitelist.edit', payload: {
+    old_source: peer + '/32', source: 'updated.example.net', days: 365, exempt: true, note: 'Previous note <b>',
+  }});
+  await settle();
+  await editButtons()[1].fire('click');
+  edit = document.querySelectorAll().at(-1);
+  [source, permanentField, duration] = edit.find(x => x.tag === 'input');
+  assert.equal(source.value, 'home.example.net');
+  assert.equal(duration.value, '2');
+  permanentField.checked = true;
+  await permanentField.fire('change');
+  assert.equal(duration.disabled, true);
+  await edit.find(x => x.tag === 'form')[0].fire('submit');
+  assert.deepEqual(writes.at(-1), {method: 'whitelist.edit', payload: {
+    old_source: 'home.example.net', source: 'home.example.net', exempt: false, note: '',
+  }});
+  await settle();
+  await control('添加白名单').fire('click');
+  const add = document.querySelectorAll().at(-1);
+  [source, permanentField] = add.find(x => x.tag === 'input');
+  source.value = '203.0.113.8';
+  permanentField.checked = true;
+  await permanentField.fire('change');
+  await add.find(x => x.tag === 'form')[0].fire('submit');
+  assert.deepEqual(writes.at(-1), {method: 'whitelist.add', payload: {
+    source: '203.0.113.8', exempt: false, note: '',
+  }});
+  location.pathname = '/audit';
+  run('render()');
+  await settle();
+  const cards = () => appRoot.querySelectorAll('.stack-card');
+  assert.equal(cards().length, 1);
+  assert.match(cards()[0].textContent, /01-npmplus/);
+  assert.equal(control('显示未运行服务 (2)').attrs['aria-expanded'], 'false');
+  await control('显示未运行服务 (2)').fire('click');
+  assert.equal(cards().length, 3);
+  assert.ok(cards().some(card => card.textContent.includes('已停止')));
+  assert.ok(cards().some(card => card.textContent.includes('未安装')));
+  await control('隐藏未运行服务').fire('click');
+  assert.equal(cards().length, 1);
+  assert.ok(appRoot.textContent.includes('NPMplus 日志覆盖'));
+  assert.ok(appRoot.textContent.includes('累计未解析的访问日志 1 条'));
+  await control('清零计数').fire('click');
+  await settle();
+  assert.deepEqual(writes.at(-1), {method: 'collector.clear_unparsed', payload: {}});
+  assert.equal(control('清零计数'), undefined);
+  streams.find(stream => stream.url.pathname === '/api/events')
+    .emit('collector-gaps', {unparsed_npm_lines: 1});
+  assert.ok(control('清零计数'));
+  assert.ok(appRoot.textContent.includes('累计未解析的访问日志 1 条'));
+  stackRows = stackRows.map(stack => ({...stack, running: null}));
+  run('render()');
+  await settle();
+  assert.equal(cards().length, 2);
+  stackRows = stackRows.map(stack => ({...stack, running: false}));
+  run('render()');
+  await settle();
+  assert.ok(appRoot.textContent.includes('暂无运行中的服务'));
+  assert.equal(cards().length, 0);
+  location.pathname = '/overview';
+  run('render()');
+  await settle();
+  assert.ok(appRoot.querySelector('.stack-mini-grid').textContent.includes('暂无运行中的服务'));
   milliseconds = 300000;
   assert.equal(run('secondsLeft()'), 0);
   await run("signIn('challenge', 'recovery', true)");
@@ -2287,7 +2535,7 @@ _edge_menu_shield
     def test_panel_aliases_and_systemd_unit_verification(self):
         expected = {"init": "ssh enroll", "reset-pw": "ssh reset-password", "reset-2fa": "ssh reset-2fa",
                     "unlock": "ssh unlock"}
-        for name in ("status", "start", "stop", "audit", "proxy-config", "rollback"):
+        for name in ("status", "start", "stop", "audit", "proxy-config", "rollback", "clear-unparsed"):
             expected[name] = name
         for alias, target in expected.items():
             with self.subTest(alias=alias):
@@ -2303,6 +2551,51 @@ _edge_menu_shield
         verify = subprocess.run(["systemd-analyze", "verify", *[str(unit_dir / name) for name in UNITS]],
                                 capture_output=True, text=True)
         self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_shield_cli_clears_counter_as_service_user_and_refreshes_signed_audit(self):
+        db_path = self.root / "events.sqlite3"
+        status_path = self.root / lifecycle.COLLECTOR_STATUS.name
+        ledger = Store(self.root / "ledger.sqlite3", audit_key=KEY)
+        self.addCleanup(ledger.close)
+        current_uid = os.geteuid()
+        service = SimpleNamespace(pw_uid=10002, pw_gid=10002)
+        edge_policy.atomic(status_path, {"unparsed_npm_lines": 5, "unreadable_npm_directory": 1})
+        with closing(Store(db_path)) as store:
+            store.ingest([], unparsed_npm_lines=5)
+
+            def service_process(argv, *, cwd, user, group, extra_groups, check):
+                self.assertEqual(argv[-2:], [str(lifecycle.RUNTIME / "current/lib/shield_cli.py"), "clear-unparsed"])
+                self.assertEqual(cwd, "/")
+                self.assertEqual((user, group, extra_groups, check), (10002, 10002, (), True))
+                self.assertEqual(ledger.audit_list()[0]["result"], "pending")
+                with (patch("shield_cli.os", os),
+                      patch("shield_cli.Store", Store)):
+                    shield_cli.clear_unparsed_as_service(db_path, status_path)
+
+            with (
+                patch("shield_cli.os", SimpleNamespace(geteuid=lambda: 0, umask=os.umask)),
+                patch("shield_cli.service_user", return_value=service),
+                patch("shield_cli.signing_key", return_value=KEY),
+                patch("shield_cli.ROOT_DATA", self.root),
+                patch("shield_cli.Store", return_value=ledger) as open_ledger,
+                patch("shield_cli.subprocess.run", side_effect=service_process) as child,
+                patch.object(ledger, "close") as deferred_close,
+                patch("builtins.print") as output,
+            ):
+                shield_cli.main(["clear-unparsed"])
+            deferred_close.assert_called_once()
+            child.assert_called_once()
+            open_ledger.assert_called_once_with(self.root / "ledger.sqlite3", audit_key=KEY)
+            output.assert_called_once_with('{"cleared":true}')
+            self.assertEqual(store.unparsed_npm_lines(), 0)
+        self.assertEqual(shield_cli.read_collector_status(status_path, current_uid), {"unreadable_npm_directory": 1})
+        self.assertEqual([(row["action"], row["result"]) for row in ledger.audit_list()],
+                         [("collector.clear_unparsed", "applied"), ("collector.clear_unparsed", "pending")])
+        self.assertTrue(ledger.verify_audit_chain())
+        link = self.root / "linked.sqlite3"
+        link.symlink_to(db_path)
+        with self.assertRaises(OSError):
+            shield_cli.clear_unparsed_as_service(link, status_path)
 
     def test_static_assets_are_same_origin_and_csp_compatible(self):
         web = ROOT / WEB_ROOT

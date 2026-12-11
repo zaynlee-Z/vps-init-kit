@@ -210,7 +210,10 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
         if access and access.time is not None and access.status is not None:
             status, reason = access.status, access.reason
             note = ""
-            if status == 451:
+            if status == 0:
+                reason = "client_close" if reason == "none" else reason
+                sev, is_deny = "ok", False
+            elif status == 451:
                 note = " (地区拒绝)"
                 sev, is_deny = "warn", True
             elif status == 444 or reason == "guard":
@@ -227,7 +230,7 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
             else:
                 sev, is_deny = "ok", False
             summary = f"site={access.site} service={access.service} method={access.method} reason={reason}{note}"
-            return FormattedEvent("npm", sev, f"{status:<4d}", access.ip, summary, is_deny, service=access.service)
+            return FormattedEvent("npm", sev, f"{status:03d} ", access.ip, summary, is_deny, service=access.service)
         if raw_line[:4].isdigit():
             if "handshake rejected while SSL handshaking" in raw_line or "WRONG_VERSION_NUMBER" in raw_line:
                 return FormattedEvent("npm", "warn", "TLS ", extract_ip(raw_line), "TLS 握手失败", True)

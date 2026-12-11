@@ -12,6 +12,7 @@ import signal
 import socket
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -19,9 +20,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from edge_access_log import discover_npm_logs
 from edge_policy import atomic, require
 from edge_runtime import Edge, lock, run
+from safe_paths import absolute_parts, directory
 from shield_auth import Auth, new_seed, otpauth_uri, totp_counter
 from shield_broker import Broker, BrokerClient, activation_socket, compliance, stack_inventory
-from shield_collector import Broadcast, Collector, FileSource, JournalSource, read_collector_status
+from shield_collector import (Broadcast, Collector, FileSource, JournalSource, gaps_with_unparsed_count,
+                              read_collector_status)
 from shield_geo import CountryLookup
 from shield_http import HTTPServer
 from shield_lifecycle import (BROKER_SOCKET, COLLECTOR_STATUS, PANEL_SOCKET, ROOT_DATA, ENABLED_UNITS, NPMPLUS_UID, PROXY_ENV,
@@ -187,6 +190,42 @@ def collector_status(path=COLLECTOR_STATUS):
         return {"collector_status_unavailable": 1}
 
 
+def clear_unparsed_as_service(db_path, status_path):
+    def publish(count):
+        with suppress(FileNotFoundError), directory(absolute_parts(str(status_path.parent))) as parent:
+            path = Path(f"/proc/self/fd/{parent}") / status_path.name
+            gaps = read_collector_status(path, os.geteuid())
+            if "collector_status_unavailable" not in gaps:
+                atomic(path, gaps_with_unparsed_count(gaps, count))
+
+    with directory(absolute_parts(str(db_path.parent))) as parent:
+        path = Path(f"/proc/self/fd/{parent}") / db_path.name
+        private_file(path, create=False)
+        with closing(Store(path)) as store:
+            store.clear_unparsed_npm_lines()
+            store.publish_collector_status(publish)
+
+
+def clear_unparsed():
+    user = service_user()
+    if os.geteuid() != 0:
+        require(os.geteuid() == user.pw_uid, "root required")
+        clear_unparsed_as_service(DEFAULT_DB, COLLECTOR_STATUS)
+        return
+    with private_umask(), closing(Store(ROOT_DATA / "ledger.sqlite3", audit_key=signing_key())) as ledger:
+        method = "collector.clear_unparsed"
+        operation = ledger.record_operation(method, "", "local-root", "pending")
+        try:
+            command = RUNTIME / "current/lib/shield_cli.py"
+            subprocess.run(["/usr/bin/python3", "-E", "-B", str(command), "clear-unparsed"],
+                           cwd="/", user=user.pw_uid, group=user.pw_gid, extra_groups=(), check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            ledger.record_operation(method, "", "local-root", "failed", operation=operation)
+            raise RuntimeError("could not reset the Shield collector count") from error
+        ledger.record_operation(method, "", "local-root", "applied", operation=operation)
+    print(canonical({"cleared": True}))
+
+
 def service_status(*, chain=False):
     result = audit(run, chain=chain)
     if result.get("http") == "active":
@@ -244,6 +283,7 @@ def parser():
     proxy.add_argument("--proxy-gid", type=int, help="socket group (default: proxy UID)")
     sub.add_parser("stacks", help="list the ten /srv stacks and container states")
     sub.add_parser("compliance", help="check edge, Shield permissions, 2FA, audit, storage and log coverage")
+    sub.add_parser("clear-unparsed", help="reset the accumulated count of unparsed NPMplus access lines")
     sub.add_parser("audit-log", help="show the latest 50 redacted Shield audit entries")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--yes", action="store_true", help="stop and remove Shield service units")
@@ -320,6 +360,9 @@ def main(argv=None):
     action = args.action
     if action == "serve":
         asyncio.run(run_http(args))
+        return
+    if action == "clear-unparsed":
+        clear_unparsed()
         return
     require(os.geteuid() == 0, "root required")
     if action == "broker":

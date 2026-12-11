@@ -122,8 +122,8 @@ export async function write(method, data) {
   throw new APIError(401, 'auth', 'step-up required');
 }
 
-export function subscribe({ onAccess, onReset, onStatus }) {
-  return openStream('/api/events', { access: onAccess, reset: onReset }, onStatus, onReset);
+export function subscribe({ onAccess, onCoverage, onReset, onStatus }) {
+  return openStream('/api/events', { access: onAccess, 'collector-gaps': onCoverage, reset: onReset }, onStatus, onReset);
 }
 
 export function subscribeInbound({ sources, ip, denyOnly, whitelistOnly, onInbound, onSources, onStatus }) {

@@ -23,6 +23,7 @@ const enrollmentCommand = 'sudo vpskit --shield ssh enroll';
 const state = {
   authenticated: false, enrolled: null, challenge: null, recovery: false, stream: 'connecting',
   overviewWindow: '24h', trafficMode: 'inbound', suiNetIP: null,
+  showStoppedStacks: false,
   traffic: { mode: '30d', ip: '', service: '', access: '', hideLocal: false, whitelistOnly: false },
   inbound: { sources: new Set(coreInbound), ip: '', denyOnly: false, paused: false,
     fold: true, hideLocal: true, whitelistOnly: false, showExtras: false },
@@ -32,6 +33,7 @@ let main;
 let screenCleanups = [];
 let closeStream;
 let refreshFeed;
+let updateCoverage;
 let windowButton;
 const ttlUpdates = new Map();
 
@@ -376,7 +378,8 @@ function startSession() {
   render();
   closeStream = subscribe({
     onAccess: () => refreshFeed?.(),
-    onReset: () => refreshFeed?.(),
+    onCoverage: (gaps) => updateCoverage?.(gaps),
+    onReset: () => { refreshFeed?.(); updateCoverage?.(); },
     onStatus: setStreamStatus,
   });
 }
@@ -485,6 +488,7 @@ function render() {
   screenCleanups = [];
   ttlUpdates.clear();
   refreshFeed = undefined;
+  updateCoverage = undefined;
   document.title = t('brand');
   document.querySelector('#skip').textContent = t('skip');
   root.removeAttribute('aria-busy');
@@ -559,11 +563,12 @@ function activityStatus(row) {
   const event = fail2ban && row.reason === 'unban' ? 'unbanned'
     : fail2ban && row.reason === 'found' ? 'violationDetected'
     : row.blocked ? 'blocked' : fail2ban ? 'fail2banEvent' : 'allowed';
-  let status = row.status ? String(row.status) : t(event);
+  const disconnected = row.status === 0 && (row.source === 'npm' || row.source === 'npm-fallback');
+  let status = disconnected ? '000' : row.status ? String(row.status) : t(event);
   if (row.hits > 1) status += ' × ' + number(row.hits);
   const tone = event === 'unbanned' ? 'blue'
     : row.status === 451 || row.status === 429 || event === 'violationDetected' ? 'amber'
-    : row.blocked ? 'red' : fail2ban ? 'muted' : 'teal';
+    : row.blocked ? 'red' : fail2ban || disconnected ? 'muted' : 'teal';
   return badge(status, tone);
 }
 
@@ -582,15 +587,15 @@ function countryBadge(cc, showName = false) {
 }
 
 function peerChannel(ip) {
-  if (ip === '127.0.0.1' || ip === '::1') return 'loopback';
-  if (ip && ip === state.suiNetIP) return 'suiAdmin';
+  if (ip === '127.0.0.1' || ip === '::1') return 'peerLoopback';
+  if (ip && ip === state.suiNetIP) return 'peerSui';
   return '';
 }
 
 function sourceWithCountry(label, country, ip, whitelisted) {
   const channel = peerChannel(ip);
   return element('span', { class: 'source-country' }, label, countryBadge(country),
-    channel && text('span', t(channel), 'peer-chip'),
+    channel && element('span', { class: 'peer-chip', title: t(channel + 'Title') }, t(channel)),
     whitelisted === true && text('span', t('whitelist'), 'peer-chip trusted-peer'));
 }
 
@@ -731,12 +736,13 @@ function overview(container) {
       : empty());
   });
   load(stacks, () => request('stacks'), (data) => {
-    stacks.replaceChildren(...data.map((stack) => {
+    const visible = data.filter((stack) => stack.running ?? stack.installed);
+    stacks.replaceChildren(...(visible.length ? visible.map((stack) => {
       const [label, tone] = stackState(stack);
       return div('stack-mini', icon('server'), div('', text('strong', serviceName(stack.service)),
         div('inline mini-status', dot(tone), t(label))),
       stack.installed && stack.url && externalService(stack, t('openService')));
-    }));
+    }) : [empty('noRunningStacks', 'server')]));
   });
   const refresh = (initial = false) => load(events, () => request('search', { query: { limit: 8 } }),
     (data) => events.replaceChildren(accessList(data.items)), initial);
@@ -1060,18 +1066,31 @@ async function blockSource(source, changed) {
   }
 }
 
-function trustedDialog({ source = '', changed = () => {} } = {}) {
-  const { dialog, body } = createDialog(t('addTrusted'));
-  const src = input({ value: source, maxlength: 253, required: true, spellcheck: 'false', placeholder: '203.0.113.8' });
-  const days = input({ type: 'number', value: '7', min: '1', max: '90', required: true });
-  const note = input({ type: 'text', maxlength: 200 });
-  const exempt = input({ type: 'checkbox' });
+function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
+  const { dialog, body } = createDialog(t(entry ? 'editTrusted' : 'addTrusted'));
+  const src = input({ value: entry?.source ?? source, maxlength: 253, required: true, spellcheck: 'false',
+    placeholder: '203.0.113.8' });
+  const isPermanent = Boolean(entry && entry.expiry === null);
+  const left = Math.ceil((entry?.expiry - now()) / 86400);
+  const days = input({ type: 'number', value: left > 0 ? Math.min(365, left) : 7, min: 1, max: 365,
+    required: true, disabled: isPermanent });
+  const permanent = input({ type: 'checkbox', checked: isPermanent });
+  permanent.addEventListener('change', () => {
+    days.disabled = permanent.checked;
+    if (!days.disabled && !days.value) days.value = '7';
+  });
+  const note = input({ type: 'text', maxlength: 200, value: entry?.note ?? '' });
+  const exempt = input({ type: 'checkbox', checked: entry?.scope === 'source-exempt' });
   const error = element('p', { class: 'form-error', role: 'alert' });
   const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
-  const form = element('form', { class: 'form' }, labelField(t('sourceField'), src), labelField(t('days'), days),
+  const form = element('form', { class: 'form' }, labelField(t('sourceField'), src),
+    element('label', { class: 'checkbox-line' }, permanent, t('validPermanently')), labelField(t('days'), days),
     labelField(t('note'), note), element('label', { class: 'checkbox-line' }, exempt, t('exempt')), error, submit);
   submitForm(form, submit, error, async () => {
-    await write('whitelist.add', { source: src.value.trim(), days: Number(days.value), exempt: exempt.checked, note: note.value.trim() });
+    await write(entry ? 'whitelist.edit' : 'whitelist.add', {
+      ...(entry ? { old_source: entry.source } : {}), source: src.value.trim(),
+      ...(!permanent.checked ? { days: Number(days.value) } : {}), exempt: exempt.checked, note: note.value.trim(),
+    });
     dialog.close();
     changed();
     notify(t('saved'));
@@ -1187,14 +1206,17 @@ function radar(container) {
 function policyRows(rows, trusted, refresh) {
   if (!rows.length) return empty('noMatches');
   return div('record-list', rows.map((row) => div('record',
-    div('record-title', sourceWithCountry(code(row.source), row.country), text('small', row.expiry ? stamp(row.expiry) : t('permanent'))),
+    div('record-title', sourceWithCountry(code(row.source), row.country),
+      text('small', row.expiry ? stamp(row.expiry) : t('permanent')),
+      trusted && row.note && text('small', row.note, 'record-note')),
     trusted && badge(t('scope.' + row.scope), 'teal'),
     row.expiry && row.expiry <= now() && badge(t('expired'), 'muted'),
-    button(t('remove'), async () => {
+    div('row-actions', trusted && button(t('edit'), () => trustedDialog({ entry: row, changed: refresh }),
+      { kind: 'button small' }), button(t('remove'), async () => {
       if (await confirmAction(t('removeSource', { source: row.source }))) {
         await operate(trusted ? 'whitelist.del' : 'blacklist.del', { source: row.source }, refresh);
       }
-    }, { glyph: 'x', kind: 'button small' }))));
+    }, { glyph: 'x', kind: 'button small' })))));
 }
 
 function historyRows(rows) {
@@ -1410,43 +1432,74 @@ function siteDialog(refresh, stacks, site) {
 
 function audit(container) {
   const stacks = div('stack-grid');
+  let stackRows = [];
+  const stackToggle = button('', () => {
+    state.showStoppedStacks = !state.showStoppedStacks;
+    paintStacks();
+  }, { kind: 'button small' });
+  stackToggle.hidden = true;
+  function paintStacks() {
+    const unknown = stackRows.every((stack) => stack.running === null);
+    const running = stackRows.filter((stack) => unknown ? stack.installed : stack.running === true);
+    const hidden = stackRows.length - running.length;
+    stackToggle.hidden = hidden === 0;
+    stackToggle.textContent = state.showStoppedStacks ? t('hideStoppedStacks')
+      : t('showStoppedStacks', { count: number(hidden) });
+    stackToggle.setAttribute('aria-expanded', state.showStoppedStacks && hidden > 0);
+    const visible = state.showStoppedStacks ? stackRows : running;
+    stacks.replaceChildren(...(visible.length ? visible.map((stack) => {
+      const [label, tone] = stackState(stack);
+      return div('stack-card', div('between', div('metric-icon', icon('server')), badge(t(label), tone)),
+        text('h3', serviceName(stack.service)), code(stack.id),
+        div('between stack-uid', text('span', t('isolation')), stack.uid ? code(stack.uid) : text('small', t('noIsolation'))),
+        stack.installed && stack.url && externalService(stack, t('openService')));
+    }) : [empty('noRunningStacks', 'server')]));
+  }
   const checks = div('checks');
+  const coverage = div('check-unit');
+  let coverageVersion = 0;
+  coverage.hidden = true;
+  const paintCoverage = (data) => {
+    coverage.hidden = !data;
+    const { unreadable_npm_files: unreadable = [], ...counts } = data || {};
+    const gaps = Object.entries(counts);
+    coverage.replaceChildren(div('between', text('strong', t('logCoverage')),
+      div('inline', badge(t(gaps.length ? 'warn' : 'pass'), gaps.length ? 'amber' : 'teal'),
+        counts.unparsed_npm_lines > 0 && button(t('clearUnparsed'), () =>
+          operate('collector.clear_unparsed', {}, refresh), { kind: 'button small' }))),
+    ...gaps.map(([key, count]) => div('', text('small', t('collector.' + key, { count: number(count) }),
+      'collector-gap'), key === 'unreadable_npm_streams' && unreadable.length > 0 &&
+      text('small', t('collectorFiles', { files: unreadable.join(t('fileSeparator')) }), 'collector-files'))));
+  };
   const entries = div('audit-log');
   const verified = div('');
   const verify = () => load(verified, () => request('audit'), ({ valid }) =>
     verified.replaceChildren(badge(t(valid ? 'auditValid' : 'auditInvalid'), valid ? 'teal' : 'red', valid ? 'check' : 'info')));
   const refresh = () => {
+    const version = ++coverageVersion;
     load(stacks, () => request('stacks'), (data) => {
-      stacks.replaceChildren(...data.map((stack) => {
-        const [label, tone] = stackState(stack);
-        return div('stack-card', div('between', div('metric-icon', icon('server')), badge(t(label), tone)),
-          text('h3', serviceName(stack.service)), code(stack.id),
-          div('between stack-uid', text('span', t('isolation')), stack.uid ? code(stack.uid) : text('small', t('noIsolation'))),
-          stack.installed && stack.url && externalService(stack, t('openService')));
-      }));
+      stackRows = data;
+      paintStacks();
     });
     load(checks, () => request('compliance'), (data) => {
-      const { unreadable_npm_files: unreadable = [], ...counts } = data.collector_gaps || {};
-      const gaps = Object.entries(counts);
-      const collection = data.collector_gaps && div('check-unit',
-        div('between', text('strong', t('logCoverage')),
-          badge(t(gaps.length ? 'warn' : 'pass'), gaps.length ? 'amber' : 'teal')),
-        gaps.map(([key, count]) => div('', text('small', t('collector.' + key, { count: number(count) }),
-          'collector-gap'), key === 'unreadable_npm_streams' && unreadable.length > 0 &&
-          text('small', t('collectorFiles', { files: unreadable.join(t('fileSeparator')) }), 'collector-files'))));
       checks.replaceChildren(...data.items.map((item) => div('check-unit',
         div('between', div('inline', icon(item.state === 'pass' ? 'check' : 'info', item.state === 'pass' ? 'teal' : 'amber'),
           text('strong', t('check.' + item.id))), badge(t(item.state), item.state === 'pass' ? 'teal' : 'amber')),
-        item.id === 'storage' && quotaBlock(item))));
-      if (collection) checks.append(collection);
+        item.id === 'storage' && quotaBlock(item))), coverage);
+      if (version === coverageVersion) paintCoverage(data.collector_gaps);
     });
     load(entries, () => request('audit-log'), (data) => entries.replaceChildren(historyRows(data)));
     verify();
   };
+  updateCoverage = (gaps) => {
+    if (!gaps) { refresh(); return; }
+    coverageVersion += 1;
+    paintCoverage(gaps);
+  };
   const commands = [enrollmentCommand, 'sudo vpskit --shield ssh status', 'sudo vpskit --shield ssh reset-password',
     'sudo vpskit --shield ssh reset-2fa', 'sudo vpskit --shield ssh revoke-sessions', 'sudo vpskit --shield ssh unlock'];
   container.append(titleBlock('audit', button(t('refresh'), refresh, { glyph: 'refresh' })),
-    panel('stackMatrix', stacks, { glyph: 'server', hint: 'stackHint' }),
+    panel('stackMatrix', stacks, { glyph: 'server', hint: 'stackHint', accessory: stackToggle }),
     panel('compliance', checks, { glyph: 'shield' }),
     panel('auditChain', entries, { glyph: 'audit', hint: 'auditRetention', accessory: verified }),
     panel('recoverySSH', div('commands', commands.map(command)), { glyph: 'terminal' }));
