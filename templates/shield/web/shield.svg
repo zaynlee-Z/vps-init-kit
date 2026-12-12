@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
-  <rect x="1" y="1" width="38" height="38" rx="11" fill="#102B29" stroke="#185449"/>
-  <path d="M20 9l10 4v6c0 6-4.1 10-10 13-5.9-3-10-7-10-13v-6z" fill="none" stroke="#45E4B6" stroke-width="1.8" stroke-linejoin="round"/>
-  <path d="M14.5 21h3l1.5-4 2.7 7 1.6-3h2.2" fill="none" stroke="#45E4B6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 36">
+  <defs><linearGradient id="logo" x2=".8" y2="1"><stop stop-color="#58cdfd"/><stop offset="1" stop-color="#3977ff"/></linearGradient></defs>
+  <path d="M16 1 30 6v10Q30 27 16 35 2 27 2 16V6Z" fill="url(#logo)"/>
+  <path d="M16 5 26 8.7V16Q26 24 16 30.2 6 24 6 16V8.7Z" fill="#0e192b"/>
+  <path d="M4 17h7l2.7-5.7 4.5 10.3 2.6-5.1H28" fill="none" stroke="#7adfff" stroke-width="2" stroke-linejoin="round"/>
 </svg>

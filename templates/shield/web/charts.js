@@ -1,6 +1,5 @@
 import { date, number, t } from './i18n.js';
 
-const palette = { hits: '#38BDF8', blocked: '#10B981', grid: '#27364c', text: '#9DAFC8' };
 const mono = 'ui-monospace, SFMono-Regular, Consolas, monospace';
 
 function smooth(context, points) {
@@ -18,13 +17,17 @@ function ceiling(value) {
   return [1, 2, 2.5, 5, 10].map((multiplier) => multiplier * unit).find((tick) => tick >= value) || 1;
 }
 
-export function trendChart(canvas, liveLabel, data, window) {
+export function trendChart(canvas, liveLabel, data, range, onInspect) {
   const context = canvas.getContext('2d');
   if (!context || !data.length) return () => {};
+  const peak = data.reduce((index, point, i) => point.blocked > data[index].blocked ? i : index, 0);
   let selected = -1;
   let geometry;
 
   function draw() {
+    const theme = getComputedStyle(canvas);
+    const color = key => theme.getPropertyValue('--' + key).trim();
+    const palette = { hits: color('blue'), blocked: color('red'), grid: color('border'), text: color('muted') };
     const bounds = canvas.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     const width = bounds.width;
@@ -51,7 +54,7 @@ export function trendChart(canvas, liveLabel, data, window) {
     const y = (value) => bottom - plotHeight * value / (tick * rows);
     geometry = { left, plotWidth };
     const compactNumber = (value) => number(value, { notation: 'compact', maximumFractionDigits: 1 });
-    const timeFormat = window === '24h' ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { month: 'numeric', day: 'numeric' };
+    const timeFormat = range === '24h' ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { month: 'numeric', day: 'numeric' };
 
     context.font = (compact ? '9px ' : '10px ') + mono;
     context.textBaseline = 'middle';
@@ -94,10 +97,37 @@ export function trendChart(canvas, liveLabel, data, window) {
       context.stroke();
     }
 
-    if (selected < 0) return;
+    if (selected < 0) {
+      if (!data[peak].blocked) return;
+      const px = x(peak);
+      const py = y(data[peak].blocked);
+      context.strokeStyle = palette.blocked + '99';
+      context.lineWidth = 1;
+      context.setLineDash([3, 4]);
+      context.beginPath();
+      context.moveTo(px, top);
+      context.lineTo(px, bottom);
+      context.stroke();
+      context.setLineDash([]);
+      context.beginPath();
+      context.arc(px, py, 4, 0, Math.PI * 2);
+      context.fillStyle = palette.blocked;
+      context.fill();
+      const label = t('peak') + '  ' + number(data[peak].blocked);
+      context.font = (compact ? '10px' : '12px') + ' system-ui, sans-serif';
+      const size = context.measureText(label).width + 16;
+      const left = Math.max(0, Math.min(width - size, px > width / 2 ? px - size - 10 : px + 10));
+      const labelY = Math.max(top, py - 33);
+      context.fillStyle = color('raised');
+      context.fillRect(left, labelY, size, 24);
+      context.fillStyle = color('danger-text');
+      context.textAlign = 'left';
+      context.fillText(label, left + 8, labelY + 12);
+      return;
+    }
     const point = data[selected];
     const leftX = x(selected);
-    context.strokeStyle = '#859BB8';
+    context.strokeStyle = color('muted');
     context.lineWidth = 1;
     context.setLineDash([4, 4]);
     context.beginPath();
@@ -110,7 +140,7 @@ export function trendChart(canvas, liveLabel, data, window) {
       context.arc(leftX, y(point[key]), 4, 0, Math.PI * 2);
       context.fillStyle = palette[key];
       context.fill();
-      context.strokeStyle = '#0F1624';
+      context.strokeStyle = color('card');
       context.lineWidth = 2;
       context.stroke();
     }
@@ -125,16 +155,16 @@ export function trendChart(canvas, liveLabel, data, window) {
     context.beginPath();
     if (context.roundRect) context.roundRect(panelX, panelY, panelWidth, 67, 8);
     else context.rect(panelX, panelY, panelWidth, 67);
-    context.fillStyle = '#111C2E';
+    context.fillStyle = color('raised');
     context.fill();
-    context.strokeStyle = '#354A64';
+    context.strokeStyle = color('border');
     context.stroke();
-    context.fillStyle = '#EEF5FE';
+    context.fillStyle = color('ink');
     context.fillText(time, panelX + 11, panelY + 15);
     labels.forEach((label, index) => {
       context.fillStyle = index ? palette.blocked : palette.hits;
       context.fillRect(panelX + 11, panelY + 33 + index * 16, 6, 6);
-      context.fillStyle = '#CFDAEB';
+      context.fillStyle = color('subtle');
       context.fillText(label, panelX + 23, panelY + 36 + index * 16);
     });
     const description = [time, ...labels].join(' · ');
@@ -154,13 +184,26 @@ export function trendChart(canvas, liveLabel, data, window) {
     draw();
   }
   function keyboard(event) {
+    if (event.key === 'Enter' && selected >= 0) {
+      event.preventDefault();
+      onInspect(data[selected]);
+      return;
+    }
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
     selected = Math.max(0, Math.min(data.length - 1, selected + (event.key === 'ArrowLeft' ? -1 : 1)));
     draw();
   }
+  function inspect(event) {
+    if (!geometry) return;
+    pointAt(event);
+    onInspect(data[selected]);
+  }
+  const theme = new MutationObserver(draw);
+  theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   const resize = new ResizeObserver(draw);
   resize.observe(canvas);
+  canvas.addEventListener('click', inspect);
   canvas.addEventListener('pointermove', pointAt);
   canvas.addEventListener('pointerdown', pointAt);
   canvas.addEventListener('pointerleave', clear);
@@ -168,7 +211,9 @@ export function trendChart(canvas, liveLabel, data, window) {
   canvas.addEventListener('keydown', keyboard);
   draw();
   return () => {
+    theme.disconnect();
     resize.disconnect();
+    canvas.removeEventListener('click', inspect);
     canvas.removeEventListener('pointermove', pointAt);
     canvas.removeEventListener('pointerdown', pointAt);
     canvas.removeEventListener('pointerleave', clear);

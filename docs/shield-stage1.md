@@ -15,6 +15,10 @@ HTTP 监听 `/run/vpskit-shield-http/http.sock`。Root Broker 由 systemd 在 `/
 
 NPMplus 通过 `ops-kit.<主域名>` 提供 HTTPS 入口，使用 `admin-shield-guard.conf` 覆盖代理头并转发 `/api/events`、`/api/stream` 与 `/api/live-inbound` 的 SSE。已有 Proxy Host 的 Advanced 内容为手工配置时，升级后从 `/srv/ops/nginx-snippets/admin-shield-guard.conf` 同步新增的实时流 location，保留自定义域名和 ACL。注册后可从主菜单 `[s]` 查看合规和最近审计流水。双救援部署见 [README](../README.md#vpskit-shield-面板与-ssh-急救)。
 
+控制台默认使用深色主题。登录页和控制台右上角都能切换到白天模式，浏览器会记住选择。切换主题不会刷新页面、重连实时流或改变双因素授权窗口。异常提醒来自当前页面读取的防护、采集、服务和审计状态，以及实时流推送的采集缺口。提示自动收起后，可用右上角铃铛查看尚未恢复的异常。提醒仅保存在当前页面的内存中，退出登录时清除。
+
+态势总览的指标包含当前时段，变化幅度只比较两期中对应的完整小时或天。上期数据不足、基数为零或选择 90 天归档时，相关指标保留说明。点击趋势图或峰值可按时段查看近 30 天的访问明细。网段排名排除 451，点击网段后可查看该网段的全部拦截类型，包括 451。
+
 实时访问页可以切换核心入站实时流和 30 天访问记录。核心入站流从打开时开始监听，最多允许三个并发连接，事件不落库。暂停、切换页面或关闭浏览器标签页会释放监听。30 天查询和 90 天态势统计由已有采集器提供。
 
 `sudo vpskit --shield proxy-config --origin https://ops-kit.<主域名> --proxy-uid 20010` 将代理设置写入 root 所有的 `/etc/vpskit-shield/proxy.env`。配置代理后目录权限为 `0750`，Socket 为 `0660`，默认组为代理 UID 对应的 GID `20010`。纯本地模式使用 `0700` 和 `0600`。已有 systemd drop-in 中显式的 `serve` 参数优先于环境文件。

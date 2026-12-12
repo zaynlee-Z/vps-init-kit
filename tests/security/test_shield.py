@@ -1613,6 +1613,7 @@ class Element {
     if (key === 'id') this.id = value;
     if (key === 'value') this.value = String(value);
   }
+  getAttribute(key) { return this.attrs[key]; }
   removeAttribute(key) { delete this.attrs[key]; }
   append(...items) {
     items.filter(x => x instanceof Element).forEach(x => { x.parent = this; });
@@ -1652,7 +1653,7 @@ class Source {
 const body = new Element('body');
 const appRoot = new Element('div');
 const nodes = {'#app': appRoot, '#alerts': new Element('div'), '#skip': new Element('a')};
-const document = Object.assign(new Element('document'), {body, documentElement: {}, cookie: '',
+const document = Object.assign(new Element('document'), {body, documentElement: new Element('html'), cookie: '',
   createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
   querySelector: tag => nodes[tag], querySelectorAll: () => body.find(x => x.tag === 'dialog' && x.open)});
 const location = {origin: 'https://shield.example.test', protocol: 'https:', pathname: '/traffic'};
@@ -1681,7 +1682,11 @@ const whitelistRows = [
 const writes = [];
 let milliseconds = 0;
 const calls = [];
-const ctx = vm.createContext({document, Node: Element, window: new Element('window'), location,
+const prefs = new Map();
+const localStorage = {getItem: key => prefs.get(key), setItem: (key, value) => prefs.set(key, value)};
+const ctx = vm.createContext({document, localStorage, Node: Element, location,
+  window: Object.assign(new Element('window'), {scrollTo() {}}),
+  history: {pushState(_state, _title, path) { location.pathname = path; }},
   URL, URLSearchParams, EventSource: Source, performance: {now: () => milliseconds},
   setInterval() {}, setTimeout() {}, clearTimeout() {},
   fetch: async (url, options) => {
@@ -1696,7 +1701,7 @@ const ctx = vm.createContext({document, Node: Element, window: new Element('wind
       'auth/2fa': {csrf: 'csrf', ...(route === 'auth/2fa' && !JSON.parse(options.body).recovery
         ? {step_up: 'initial-grant', step_up_expires: 1780646700, step_up_ttl_seconds: 300} : {})},
       diagnose: {country: 'SG', block_disabled: blockDisabled, layers: []},
-      status: {sui_net_ip: '172.22.0.20'},
+      status: {enabled: true, phase: 'active', collector_gaps: {}, sui_net_ip: '172.22.0.20'},
       stacks: stackRows,
       whitelist: whitelistRows,
       compliance: {items: [], collector_gaps: loggedUnparsed ? {unparsed_npm_lines: loggedUnparsed} : {}},
@@ -1706,7 +1711,12 @@ const ctx = vm.createContext({document, Node: Element, window: new Element('wind
         {ip: peer, whitelisted: true, service: 'cpa-api', status: 200, last_seen: 1780646400},
         {ip: '1.1.1.1', whitelisted: false, service: 'cpa-api', status: 200, last_seen: 1780646400}
       ] : accessEvents.map(([source, service]) => ({ip: peer, source, service, last_seen: 1780646400}))},
-      overview: {db_bytes: 0, quota_bytes: 1024, sui_net_ip: '172.22.0.20'}, priors: {ban: 1, fail2ban: 3},
+      analytics: [{hits: 20, blocked: 3}],
+      overview: {db_bytes: 0, quota_bytes: 1024, sui_net_ip: '172.22.0.20',
+        window: '24h', start: 1780646400, end: 1780650050, total_requests: 35, blocked_total: 6,
+        trend: [{bucket: 1780646400, hits: 30, blocked: 6}, {bucket: 1780650000, hits: 5, blocked: 0}],
+        top_subnets: [],
+        mitigation_share: [{category:'444', share:1, hits:6}]}, priors: {ban: 1, fail2ban: 3},
     }[route];
     return {ok: true, json: async () => ({ok: true, data})};
   },
@@ -1714,6 +1724,7 @@ const ctx = vm.createContext({document, Node: Element, window: new Element('wind
 const i18n = fs.readFileSync('i18n.js', 'utf8').replace(/^export /gm, '');
 const api = fs.readFileSync('api.js', 'utf8').replace(/^export /gm, '');
 const app = fs.readFileSync('app.js', 'utf8').replace(/^import .*;\n/gm, '').replace(/void start\(\);\s*$/, '');
+ctx.trendChart = () => () => {};
 vm.runInContext(i18n + '\n' + api + '\n' + app, ctx);
 const run = code => vm.runInContext(code, ctx);
 const classes = (node, name) => (node.attrs.class || '').split(' ').includes(name);
@@ -1744,6 +1755,11 @@ const assertAccessServices = container => {
 (async () => {
   run('state.enrolled = true; render()');
   let password = appRoot.find(x => x.tag === 'input' && x.attrs.type === 'password')[0];
+  assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+  await appRoot.querySelector('.theme-toggle').fire('click');
+  assert.equal(document.documentElement.attrs['data-theme'], 'light');
+  assert.equal(prefs.get('shield-theme'), 'light');
+  assert.equal(appRoot.find(x => x.attrs.type === 'password')[0], password);
   assert.ok(appRoot.textContent.includes('管理员密码'));
   assert.equal(password.attrs.placeholder, '请输入密码');
   assert.equal(password.attrs.minlength, undefined);
@@ -1777,6 +1793,27 @@ const assertAccessServices = container => {
     badge: 'DENY', is_deny: true, summary: 'Failed password [REDACTED]'};
   inbound().emit('inbound', record);
   const events = () => appRoot.querySelector('.inbound-list').querySelectorAll('.inbound-row');
+  const beforeTheme = inbound();
+  const callCount = calls.length;
+  await appRoot.querySelector('.theme-toggle').fire('click');
+  assert.equal(prefs.get('shield-theme'), 'dark');
+  assert.equal(calls.length, callCount);
+  assert.equal(inbound(), beforeTheme);
+  assert.equal(inbound().closed, undefined);
+  assert.equal(appRoot.querySelector('.window-button'), timer);
+  assert.equal(run('secondsLeft()'), 300);
+  const eventStream = streams.find(s => s.url.pathname === '/api/events');
+  eventStream.emit('collector-gaps', {unparsed_npm_lines: 1, unreadable_npm_files: ['<private>']});
+  assert.ok(appRoot.querySelector('.notice-panel').textContent.includes('日志采集有缺口'));
+  assert.ok(!appRoot.textContent.includes('private'));
+  await appRoot.querySelector('.notice-toggle').fire('click');
+  eventStream.emit('collector-gaps', {unparsed_npm_lines: 2});
+  assert.equal(appRoot.querySelector('.notice-panel'), undefined);
+  await appRoot.querySelector('.notice-toggle').fire('click');
+  assert.equal(appRoot.querySelectorAll('.notice-item').length, 1);
+  eventStream.emit('collector-gaps', {});
+  assert.equal(appRoot.querySelector('.notice-panel'), undefined);
+  assert.equal(writes.length, 0);
   const row = events()[0];
   assert.equal(row.querySelector('.country-badge').textContent, 'SG');
   assert.equal(row.querySelector('.flag-svg').children[0].attrs.href, '/flags.svg#flag-SG');
@@ -1918,6 +1955,16 @@ const assertAccessServices = container => {
   assert.ok(previous.closed);
   await settle();
   assertAccessServices(appRoot.querySelector('.overview-live'));
+  assert.equal(appRoot.querySelectorAll('.sparkline').length, 4);
+  assert.ok(appRoot.querySelector('.metric-list').textContent.includes('50%'));
+  assert.equal(appRoot.querySelectorAll('.ring').length, 1);
+  assert.ok(appRoot.querySelector('.notice-panel').textContent.includes('已停止的服务'));
+  const countBeforeFilter = calls.length;
+  await appRoot.querySelector('.overview-live').querySelectorAll('.segment')[1].fire('click');
+  await settle();
+  assert.equal(calls.length, countBeforeFilter + 1);
+  assert.equal(calls.at(-1).pathname, '/api/search');
+  assert.equal(calls.at(-1).searchParams.get('blocked'), 'true');
   const core = appRoot.querySelector('.stack-mini-grid');
   assert.equal(core.querySelectorAll('.stack-mini').length, 1);
   assert.ok(core.textContent.includes('NPMplus'));
@@ -2047,10 +2094,40 @@ const assertAccessServices = container => {
   run('render()');
   await settle();
   assert.ok(appRoot.querySelector('.stack-mini-grid').textContent.includes('暂无运行中的服务'));
+  const beforeArchive = calls.length;
+  run('inspectBucket({bucket: now() - 31 * 86400}, 86400)');
+  assert.equal(location.pathname, '/overview');
+  assert.equal(calls.length, beforeArchive);
+  const bucket = run('now() - 7200');
+  run('inspectBucket({bucket: ' + bucket + '}, 3600)');
+  await settle();
+  assert.equal(location.pathname, '/traffic');
+  const latestSearch = () => calls.filter(url => url.pathname === '/api/search').at(-1).searchParams;
+  assert.equal(latestSearch().get('start'), String(bucket));
+  assert.equal(latestSearch().get('end'), String(bucket + 3600));
+  await appRoot.querySelector('.time-filter').fire('click');
+  await settle();
+  assert.equal(latestSearch().has('end'), false);
+  const picker = appRoot.querySelector('.service-picker');
+  await picker.fire('click');
+  assert.equal(picker.attrs['aria-expanded'], 'true');
+  const statusSelect = appRoot.find(node => node.tag === 'select')[0];
+  statusSelect.value = '444';
+  await statusSelect.fire('change');
+  await settle();
+  assert.equal(latestSearch().get('status'), '444');
   milliseconds = 300000;
   assert.equal(run('secondsLeft()'), 0);
   await run("signIn('challenge', 'recovery', true)");
   assert.equal(run('secondsLeft()'), 0);
+  assert.ok(run('issues.size') > 0);
+  run('expireSession(false)');
+  assert.equal(run('issues.size'), 0);
+  assert.equal(appRoot.querySelector('.notice-panel'), undefined);
+  assert.equal(eventStream.closed, true);
+  localStorage.setItem = () => { throw new Error('storage unavailable'); };
+  await appRoot.querySelector('.theme-toggle').fire('click');
+  assert.equal(document.documentElement.attrs['data-theme'], 'light');
   const css = fs.readFileSync('styles.css', 'utf8');
   assert.match(css, /html,\s*body\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*overflow-x:\s*clip/);
   assert.match(css, /#app,\s*\.screen,\s*\.topbar,\s*\.panel\s*\{[^}]*min-width:\s*0/);
