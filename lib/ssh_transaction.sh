@@ -88,7 +88,7 @@ _ssh_tx_rollback_locked() {
         _ssh_tx_disarm "$state"
         return
     fi
-    local snapshot root socket_active socket_enabled service_active service_enabled firewall status=0
+    local snapshot root socket_active socket_enabled service_active service_enabled firewall status=0 listener_failed=0
     local -a saved=()
     readarray -t saved < "$state/original" || return 1
     snapshot="${saved[0]}"
@@ -151,19 +151,25 @@ _ssh_tx_rollback_locked() {
         fi
     fi
     if (( status != 0 )); then
+        listener_failed=1
         log_err "未能恢复原 SSH 监听，已保留救援端口及 SELinux 标签。快照 ${snapshot}，事务状态 ${state}。"
-        return "$status"
     fi
     # Restore the saved unit and only undo rules created or removed in this transaction.
     if [[ -f "$state/firewalld-undo" ]]; then
         local scope action rule zone
         local -a flags
         while read -r scope action rule zone; do
+            # If the old listener is unavailable, restore its firewall grants
+            # but keep the rescue port grants and SELinux label in place.
+            (( status == 0 )) || [[ "$action" == add ]] || continue
             flags=()
             [[ -z "$zone" ]] || flags+=("--zone=$zone")
             [[ "$scope" != permanent ]] || flags+=(--permanent)
             firewall-cmd "${flags[@]}" "--$action-$rule" || status=1
         done < <(tac "$state/firewalld-undo")
+    fi
+    if (( listener_failed != 0 )); then
+        return "$status"
     fi
     if [[ -f "$state/firewalld-started" ]]; then
         systemctl stop firewalld || status=1

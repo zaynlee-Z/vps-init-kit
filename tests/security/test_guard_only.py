@@ -168,6 +168,19 @@ main "$@"
         self.assertEqual(nft.call_args.kwargs["state"], e.state)
         self.no_web()
 
+    def test_early_restore_and_replay_tolerate_missing_resolver(self):
+        self.init()
+        e = self.edge
+        (e.state / "enabled").touch()
+        policy.atomic(e.state / "tickets.json", {"ssh/8.8.8.8": -1})
+        self.assertFalse((e.etc / "resolv.conf").exists())
+        with (patch.object(runtime, "table_exists", return_value=True), patch.object(runtime, "nft") as nft,
+              patch.object(runtime, "run", side_effect=lambda *args, **kwargs: "[]" if args[:2] == ("ip", "-j") else "")):
+            e.restore()
+            e.replay_legacy(resolve_ddns=False)
+        self.assertGreaterEqual(nft.call_count, 2)
+        self.no_web()
+
     def test_failed_topology_preflight_preserves_boot_snapshot(self):
         self.init()
         e = self.edge

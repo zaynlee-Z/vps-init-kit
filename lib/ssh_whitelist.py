@@ -64,7 +64,7 @@ def ssh_peers(command, ports=(), *, strict=False):
     return peers
 
 
-def host_networks(command, resolver, *, include_docker=False):
+def host_networks(command, resolver, *, include_docker=False, allow_missing_resolver=False):
     nets = set()
     for row in json.loads(command("ip", "-j", "address")):
         for entry in row["addr_info"]:
@@ -75,7 +75,13 @@ def host_networks(command, resolver, *, include_docker=False):
         for row in json.loads(command("ip", "-j", family, "route", "show", "default")):
             if "gateway" in row:
                 nets.add(ipaddress.ip_network(row["gateway"].split("%", 1)[0]))
-    for line in resolver.read_text().splitlines():
+    try:
+        resolver_lines = resolver.read_text().splitlines()
+    except FileNotFoundError:
+        if not allow_missing_resolver:
+            raise
+        resolver_lines = []
+    for line in resolver_lines:
         fields = line.split()
         if fields[:1] == ["nameserver"]:
             if len(fields) < 2 or (server := peer_address(fields[1])) is None:

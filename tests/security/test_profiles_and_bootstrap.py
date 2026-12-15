@@ -350,7 +350,7 @@ if [[ "$FAIL_AT" != before-reload ]]; then touch "$SSH_TX_DIR/ssh-changed"; fi
 printf '%s\n' snap root "${SOCKET_ACTIVE:-false}" disabled true enabled active sshd.service sshd.socket enforcing > "$SSH_TX_DIR/original"
 printf '22 2200\n' > "$SSH_TX_DIR/ports"
 printf '22222\n' > "$SSH_TX_DIR/selinux-added"
-printf 'runtime remove port=22222/tcp external\n' > "$SSH_TX_DIR/firewalld-undo"
+printf 'runtime add port=22/tcp external\nruntime remove port=22222/tcp external\n' > "$SSH_TX_DIR/firewalld-undo"
 printf '22222 external\n' > "$SSH_TX_DIR/offline-added"
 backup_restore_snapshot() { echo "snapshot $*"; [[ "$FAIL_AT" != snapshot ]]; }
 sshd() { echo "sshd $*"; [[ "$FAIL_AT" != syntax ]]; }
@@ -380,6 +380,7 @@ _ssh_tx_rollback_locked "$SSH_TX_DIR"
                 out = self.shell(script, FAIL_AT=failure, ok=False)
                 self.assertIn("--files-only --keep-firewalld-zones", out)
                 self.assertIn("已保留救援端口及 SELinux 标签", out)
+                self.assertIn("runtime --zone=external --add-port=22/tcp", out)
                 self.assertNotIn("--remove-port", out)
                 self.assertNotIn("label port -d", out)
                 self.assertNotIn("systemctl stop firewalld", out)

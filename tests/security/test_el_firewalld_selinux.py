@@ -510,7 +510,8 @@ nmcli() {
 }
 os_firewalld_wan_zones firewall-offline-cmd
 """
-        result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT,
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", script], cwd=ROOT,
+                                env=dict(os.environ, BASH_ENV=os.devnull),
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["external", "trusted", "dmz", "public"])

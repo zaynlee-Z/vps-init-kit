@@ -1352,9 +1352,10 @@ class Edge:
         atomic(marker, "1\n")
         (self.state / "restoring").unlink(missing_ok=True)
 
-    def protected(self, c):
+    def protected(self, c, *, allow_missing_resolv=False):
         nets = [ip.ip_network(s) for s in c["protected"] + [r["address"] for r in c.get("web", [])]]
-        nets.extend(host_networks(run, self.etc / "resolv.conf", include_docker=self.plan.web and self.root == Path("/")))
+        nets.extend(host_networks(run, self.etc / "resolv.conf", include_docker=self.plan.web and self.root == Path("/"),
+                                  allow_missing_resolver=allow_missing_resolv))
         if self.standalone:
             nets.extend(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=True)))
         return nets
@@ -2967,7 +2968,7 @@ http {
         return {"fail2ban": value} if isinstance(value, int) else value.copy()
 
     def _ticket_protected(self, c, *, resolve_ddns=True):
-        dynamic = self.protected(c) if not self.offline else map(ip.ip_network, c["protected"])
+        dynamic = self.protected(c, allow_missing_resolv=not resolve_ddns) if not self.offline else map(ip.ip_network, c["protected"])
         if resolve_ddns:
             allowed = self._active_whitelist_nets(c, strict=True)
         else:
