@@ -4,7 +4,6 @@ import contextlib
 import ctypes
 import errno
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +16,7 @@ import subprocess
 import tempfile
 from zipfile import BadZipFile, ZipFile
 
+from py_compat import file_sha256
 from safe_paths import apply_metadata, directory, ensure_dir, regular, replace_file, trusted
 
 PLUGINS = {
@@ -71,7 +71,7 @@ def download_verified(assets, name, checksums, path):
         raise ValueError(f"{name}: missing or conflicting SHA-256")
     curl(assets[name], "-o", str(path))
     with path.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != matches.pop():
+        if file_sha256(source) != matches.pop():
             raise ValueError(f"{name}: SHA-256 mismatch")
 
 

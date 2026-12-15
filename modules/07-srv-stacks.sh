@@ -527,6 +527,29 @@ _render_srv_snippet() {
     chown root:root "$dst"
 }
 
+_srv_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
+
+# Compare, preview and install the same profile-specific Compose file.
+_srv_compose() {
+    local action="$1" stack="$2" source_file="${VPSKIT_ROOT}/templates/srv/stacks/$2/compose.yaml"
+    local target="${SRV_ROOT}/stacks/${stack}/compose.yaml"
+    if [[ "$stack" == 01-npmplus ]] && ! _srv_shield_enabled; then
+        local rendered
+        rendered="$(sed '\|^ *- /run/vpskit-shield-http:/run/vpskit-shield-http$|d' "$source_file")" || return 1
+        _srv_compose_file "$action" /dev/stdin "$target" <<< "$rendered"
+    else
+        _srv_compose_file "$action" "$source_file" "$target"
+    fi
+}
+
+_srv_compose_file() {
+    case "$1" in
+        install) install -m 0640 -o root -g root "$2" "$3" ;;
+        compare) cmp -s "$2" "$3" ;;
+        diff) diff -u "$3" "$2" ;;
+    esac
+}
+
 # 渲染各独立 Stack 的 compose.yaml（支持三态智能对比 + 快照备份升级）与 0600 .env 文件
 _render_stack_files() {
     local tpl_base="${VPSKIT_ROOT}/templates/srv"
@@ -548,8 +571,8 @@ _render_stack_files() {
         dst_dir="${SRV_ROOT}/stacks/${s}"
         install -d -m 0750 -o root -g root "$dst_dir"
         if [[ ! -f "${dst_dir}/compose.yaml" ]]; then
-            install -m 0640 -o root -g root "${tpl_base}/stacks/${s}/compose.yaml" "${dst_dir}/compose.yaml"
-        elif ! cmp -s "${tpl_base}/stacks/${s}/compose.yaml" "${dst_dir}/compose.yaml"; then
+            _srv_compose install "$s" || return 1
+        elif ! _srv_compose compare "$s"; then
             outdated_stacks+=("$s")
         fi
     done
@@ -564,7 +587,7 @@ _render_stack_files() {
             log_warn "检测到以下现有 compose.yaml 与仓库最新标准模板存在差异: ${outdated_stacks[*]}"
             for s in "${outdated_stacks[@]}"; do
                 printf '%b--- diff: %s/compose.yaml ---%b\n' "$C_DIM" "$s" "$C_RESET"
-                diff -u "${SRV_ROOT}/stacks/${s}/compose.yaml" "${tpl_base}/stacks/${s}/compose.yaml" | head -n 24 || true
+                _srv_compose diff "$s" | head -n 24 || true
             done
             if prompt_confirm "是否先将旧 compose.yaml 备份至快照目录，再同步为最新模板？" "n"; then
                 do_sync="true"
@@ -576,8 +599,8 @@ _render_stack_files() {
         if [[ "$do_sync" == "true" ]]; then
             [[ -z "${CURRENT_BACKUP_DIR:-}" ]] && backup_init_session "srv-templates"
             for s in "${outdated_stacks[@]}"; do
-                backup_register_target "${SRV_ROOT}/stacks/${s}/compose.yaml"
-                install -m 0640 -o root -g root "${tpl_base}/stacks/${s}/compose.yaml" "${SRV_ROOT}/stacks/${s}/compose.yaml"
+                backup_register_target "${SRV_ROOT}/stacks/${s}/compose.yaml" || return 1
+                _srv_compose install "$s" || return 1
                 log_ok "已备份旧配置并同步最新模板: /srv/stacks/${s}/compose.yaml"
             done
         fi
@@ -588,7 +611,9 @@ _render_stack_files() {
     # 补齐 Nginx 边缘防护片段；--edge-render 已生成 s-ui 路由 JSON。
     _render_srv_snippet "${tpl_base}/nginx-snippets/cpa-v1-guard.conf"        "${SRV_ROOT}/ops/nginx-snippets/cpa-v1-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-rescue-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-rescue-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/admin-shield-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-shield-guard.conf"
+    if _srv_shield_enabled; then
+        _render_srv_snippet "${tpl_base}/nginx-snippets/admin-shield-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-shield-guard.conf"
+    fi
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-sui-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-sui-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/admin-cpa-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-cpa-guard.conf"
     _render_srv_snippet "${tpl_base}/nginx-snippets/sui-sub-guard.conf"       "${SRV_ROOT}/ops/nginx-snippets/sui-sub-guard.conf"
@@ -777,11 +802,17 @@ _setup_tailscale_ufw_and_fail2ban() {
 
     # 1. Tailscale 安装（默认直接安装打通私网底座）
     if ! command -v tailscale >/dev/null 2>&1; then
-        log_info "正在添加 Tailscale 官方 Debian (${OS_CODENAME:-trixie}) 软件源并安装..."
+        local distro=debian suite="${OS_CODENAME:-}" repo
+        [[ "${OS_ID:-}" != ubuntu ]] || distro=ubuntu
+        if [[ -z "$suite" || "$suite" == unknown ]]; then
+            suite="$(os_apt_suite)" || return 1
+        fi
+        repo="https://pkgs.tailscale.com/stable/${distro}/${suite}"
+        log_info "正在添加 Tailscale 官方 ${distro} (${suite}) 软件源并安装..."
         install -d -m 0755 /usr/share/keyrings
-        if curl -fsSL --retry 3 "https://pkgs.tailscale.com/stable/debian/${OS_CODENAME:-trixie}.noarmor.gpg" \
+        if curl -fsSL --retry 3 "${repo}.noarmor.gpg" \
                 -o /usr/share/keyrings/tailscale-archive-keyring.gpg && \
-           curl -fsSL --retry 3 "https://pkgs.tailscale.com/stable/debian/${OS_CODENAME:-trixie}.tailscale-keyring.list" \
+           curl -fsSL --retry 3 "${repo}.tailscale-keyring.list" \
                 -o /etc/apt/sources.list.d/tailscale.list; then
             chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg /etc/apt/sources.list.d/tailscale.list
             apt_update_safe || return 1
@@ -841,6 +872,11 @@ _generate_srv_runbook() {
     fi
 
     local pub_ip="${PUBLIC_IPV4:-<你的服务器公网IPv4>}"
+    local shield_label="" shield_proxy=""
+    if _srv_shield_enabled; then
+        shield_label="、**VPSKit Shield**"
+        shield_proxy="   - \`ops-kit.${SRV_DOMAIN}\` | 转发地址填 \`http://127.0.0.1:80\` 占位、Custom Locations 留空 | Advanced 完整粘贴 \`admin-shield-guard.conf\`，由它接管 Unix Socket 转发。首次执行 \`sudo vpskit --shield ssh enroll && sudo vpskit --shield start\` 激活。Tailscale 客户端应将该域名解析到宿主机 Tailscale IPv4，并通过私网直连。"
+    fi
 
     (
         umask 077
@@ -854,7 +890,7 @@ _generate_srv_runbook() {
 ## 一、 架构访问边界总览
 
 1. **管理后台（宿主机回环、SSH 转发与 NPMplus 管理域名）**
-   - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**、**VPSKit Shield**。
+   - 包含：**00-dockge**、**01-npmplus 后台**、**02-s-ui 面板**、**03-cpa 管理端**${shield_label}。
    - 管理端口默认绑定 127.0.0.1，可以通过 SSH 本地转发访问。若需 Tailscale 直连，在对应 Stack 的 .env 设置 ADMIN_BIND_PREFIX=<本机 Tailscale IPv4>:，再重建该 Stack。
    - **公网陌生人**：高位端口由 \`inet vpskit_edge\` WAN 原始目的规则与 UFW 丢弃；管理域名基于真实对端 \`\$vpskit_peer\` 白名单校验，陌生人一律返回 \`444\` 静默断连并进入独立 \`f2b_guard\` 集合封禁（绝不连坐 SSH）。
    - **非管理员节点用户**：在 \`s-ui\` 路由层直接 \`reject\` 拦截，无法触达管理域与内网 IP。
@@ -912,7 +948,7 @@ _generate_srv_runbook() {
    - \`ops-npm.<你的主域名>\` -> \`https://npmplus:81\` | 开 WebSockets | Advanced 粘贴 \`admin-rescue-guard.conf\`
    - \`ops-sui.<你的主域名>\` -> \`http://s-ui:2095\` | 开 WebSockets | Advanced 粘贴 \`admin-sui-guard.conf\` (自动跳 \`/app/\`)
    - \`ops-cpa.<你的主域名>\` -> \`http://cpa:8317\` | 开 WebSockets + **Disable Response Buffering** | Advanced 粘贴 \`admin-cpa-guard.conf\` (自动跳 \`/management.html\`，并同源挂载 \`/keeper/\` 用量面板)
-   - \`ops-kit.${SRV_DOMAIN}\` | 转发地址填 \`http://127.0.0.1:80\` 占位、Custom Locations 留空 | Advanced 完整粘贴 \`admin-shield-guard.conf\`，由它接管 Unix Socket 转发。首次执行 \`sudo vpskit --shield ssh enroll && sudo vpskit --shield start\` 激活。Tailscale 客户端应将该域名解析到宿主机 Tailscale IPv4，并通过私网直连。
+${shield_proxy}
    - \`sub.<你的主域名>\` -> \`http://s-ui:2096\` | Advanced 粘贴 \`sui-sub-guard.conf\` *(⚠️ 务必与 s-ui 订阅路径前缀一致)*
    - \`boost.<你的主域名>\` -> \`http://subboost:3000\` | Advanced 粘贴 \`subboost-guard.conf\` *(首次初始化请用底部附录的 Setup 链接创建管理员；若拉取本机 \`http://s-ui:2096...\` 内网源请在 SubBoost 设置开启允许本地/内网订阅源)*
    - \`api.<你的主域名>\` -> \`http://cpa:8317\` | **必开 Disable Response Buffering**，**勿勾 Block Common Exploits**（防代码含 SQL/Shell 误报 403）| Advanced 粘贴 \`cpa-v1-guard.conf\`

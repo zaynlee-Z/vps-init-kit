@@ -2,7 +2,7 @@
 # ==============================================================================
 # modules/03-docker.sh - 官方最新稳定版 Docker Engine (deb822) 部署模块
 # 特性：
-#   - 采用 Debian 13 标准 deb822 格式 (/etc/apt/sources.list.d/docker.sources)
+#   - 采用 Debian / Ubuntu 标准 deb822 格式 (/etc/apt/sources.list.d/docker.sources)
 #   - 自动感知国内外网络环境，支持切换国内镜像源 (阿里云/清华)
 #   - 非破坏性合并 /etc/docker/daemon.json（限制日志大小 + live-restore）
 # ==============================================================================
@@ -25,6 +25,15 @@ run_module_docker() {
 }
 
 _docker_install_apt() {
+    local suite="${OS_CODENAME:-}"
+    if [[ -z "$suite" || "$suite" == unknown ]]; then
+        if [[ -z "${OS_ID:-}" ]]; then
+            suite=trixie
+        else
+            suite="$(os_apt_suite)" || return 1
+        fi
+    fi
+
     # 1. 移除可能冲突的非官方旧包（不执行 purge /var/lib/docker 保护已有数据）
     local conflict_pkgs=(docker.io docker-compose docker-doc podman-docker)
     local to_remove=()
@@ -82,20 +91,10 @@ _docker_install_apt() {
         rm -f /etc/apt/sources.list.d/docker.list
     fi
 
-    local suite="${OS_CODENAME:-trixie}"
-    if [[ "$suite" == unknown ]]; then
-        case "${OS_ID:-}:${OS_VERSION_ID:-}" in
-            debian:12) suite=bookworm ;;
-            ubuntu:22.04) suite=jammy ;;
-            ubuntu:24.04) suite=noble ;;
-            ubuntu:26.04) suite=resolute ;;
-            *) suite=trixie ;;
-        esac
-    fi
     local arch
     arch="$(dpkg --print-architecture)"
 
-    write_file_idempotent "/etc/apt/sources.list.d/docker.sources" 0644 <<EOF || true
+    write_file_idempotent "/etc/apt/sources.list.d/docker.sources" 0644 --ok-if-unchanged <<EOF || return 1
 Types: deb
 URIs: ${repo_base}
 Suites: ${suite}

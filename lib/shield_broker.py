@@ -24,6 +24,7 @@ import edge_runtime
 from edge_runtime import BAN_KINDS, lock, whitelist_source
 import live_inbound
 import shield_lifecycle as lifecycle
+from py_compat import async_timeout
 from shield_auth import AuthError, Locked, TOKEN_RE
 from shield_collector import read_collector_status
 from shield_store import DEFAULT_DB, address, canonical, database_usage, network, quota_check, whitelist_matcher
@@ -655,7 +656,7 @@ class Broker:
                         next_auth = time.monotonic() + LIVE_HEARTBEAT
                     try:
                         source, event = await asyncio.wait_for(pending.get(), max(0, next_auth - time.monotonic()))
-                    except TimeoutError:
+                    except asyncio.TimeoutError:
                         continue
                     if event is None:
                         active.remove(source)
@@ -712,7 +713,7 @@ class Broker:
             finally:
                 self.active -= 1
                 self.last_request = time.monotonic()
-        except (OSError, asyncio.IncompleteReadError, TimeoutError):
+        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
             pass
         except (AuthError, RPCError, ValueError, sqlite3.Error, RuntimeError, RecursionError, TypeError, KeyError) as error:
             if isinstance(error, Locked):
@@ -725,7 +726,7 @@ class Broker:
                 code, message = "unavailable", "broker operation unavailable"
             else:
                 code, message = "invalid", "invalid broker parameters"
-            with suppress(OSError, TimeoutError):
+            with suppress(OSError, asyncio.TimeoutError):
                 await asyncio.wait_for(write_frame(
                     writer, error_response(request_id, code, message)
                 ), 5)
@@ -764,7 +765,7 @@ class Broker:
         cleanup = time.monotonic() + 3600
         try:
             while not terminate.is_set():
-                with suppress(TimeoutError):
+                with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(terminate.wait(), min(1, self.idle))
                 if self.active == 0 and time.monotonic() - self.last_request >= self.idle:
                     break
@@ -802,7 +803,7 @@ class BrokerClient:
     async def call(self, method, **params):
         timeout = max(self.timeout, 240) if method in WRITES else self.timeout
         try:
-            async with asyncio.timeout(timeout), self._connect(method, params) as reader:
+            async with async_timeout(timeout), self._connect(method, params) as reader:
                 return await self._response(reader, timeout=timeout)
         except TimeoutError as error:
             raise RPCError("unavailable", "broker unavailable") from error
@@ -810,10 +811,10 @@ class BrokerClient:
     @asynccontextmanager
     async def _connect(self, method, params):
         try:
-            async with asyncio.timeout(self.timeout):
+            async with async_timeout(self.timeout):
                 reader, writer = await asyncio.open_unix_connection(str(self.path), limit=MAX_FRAME)
             try:
-                async with asyncio.timeout(self.timeout):
+                async with async_timeout(self.timeout):
                     if self.expected_uid is not None and peer_uid(writer) != self.expected_uid:
                         raise RPCError("peer", "unexpected broker UID")
                     await write_frame(writer, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
@@ -834,7 +835,7 @@ class BrokerClient:
 
     async def _response(self, reader, *, timeout=None):
         try:
-            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+            async with async_timeout(self.timeout if timeout is None else timeout):
                 response = await read_frame(reader)
         except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError) as error:
             raise RPCError("unavailable", "broker unavailable") from error

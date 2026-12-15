@@ -1,4 +1,4 @@
-"""Independent VPSKit edge commands. Only render accepts an alternate root."""
+"""Independent VPSKit edge commands with offline render and initialization."""
 
 import argparse
 import contextlib
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require
+from edge_policy import PUBLIC_ROLES, STACK_SERVICES, render_sui_routes, require, srv_domain, srv_ports
 from edge_runtime import Edge, lock, run
 import shield_lifecycle
 from srv_admin_bind import stage as stage_admin_bindings
@@ -115,18 +115,19 @@ def main(argv):
         rp = sub.add_parser("reset")
         rp.add_argument("--no-sync", action="store_true")
     args = parser.parse_args(argv[1:])
-    root = getattr(args, "root", Path("/")).resolve()
+    edge = Edge(getattr(args, "root", Path("/")).resolve())
+    root = edge.root
     require(root != Path("/") or os.geteuid() == 0, "root required")
-    edge = Edge(root)
     if action == "edge-render":
-        domain = args.domain or shield_lifecycle.srv_domain(root) or "example.com"
+        domain = args.domain or srv_domain(root) or "example.com"
         edge.render(args.config, domain)
-        if (edge.ops / "edge.json").is_file():
-            domain = edge.conf()["domain"]
-        proxy_changed = shield_lifecycle.render_gateway(root, domain)
-        changed = shield_lifecycle.install(root)
-        if root == Path("/") and (changed or proxy_changed):
-            shield_lifecycle.refresh(run, True, restart=True)
+        if edge.shield_enabled():
+            if (edge.ops / "edge.json").is_file():
+                domain = edge.conf()["domain"]
+            proxy_changed = shield_lifecycle.render_gateway(root, domain)
+            changed = shield_lifecycle.install(root)
+            if root == Path("/") and (changed or proxy_changed):
+                shield_lifecycle.refresh(run, True, restart=True)
         print(edge.base)
         return
     if action == "edge-init-from-srv":
@@ -137,15 +138,17 @@ def main(argv):
             require("=" in item, "--web expects IFACE=IP")
             iface, addr = item.split("=", 1)
             web_override.append((iface, addr))
-        proxy_env = root / shield_lifecycle.PROXY_ENV.relative_to("/")
-        previous_proxy = proxy_env.read_bytes() if proxy_env.is_file() else None
+        install_shield = not args.no_units and edge.shield_enabled()
+        if install_shield:
+            proxy_env = root / shield_lifecycle.PROXY_ENV.relative_to("/")
+            previous_proxy = proxy_env.read_bytes() if proxy_env.is_file() else None
         cfg = edge.init_from_srv(
             wan_override=args.wan or None,
             domain_override=args.domain,
             web_override=web_override or None,
             install_units=not args.no_units,
         )
-        if not args.no_units:
+        if install_shield:
             changed = shield_lifecycle.install(root)
             if root == Path("/"):
                 shield_lifecycle.refresh(run, changed or proxy_env.read_bytes() != previous_proxy, restart=True)
@@ -174,9 +177,11 @@ def main(argv):
         )
         return
     emergency = action == "edge-rollback" and args.force
-    if action == "edge-rollback":
+    if action == "edge-rollback" and (edge.shield_enabled() or any(
+        (edge.etc / "systemd/system" / unit).is_file() for unit in shield_lifecycle.UNITS
+    )):
         try:
-            shield_lifecycle.stop(run, remove=args.finish or args.force)
+            shield_lifecycle.stop(run, remove=args.finish or args.force, root=root)
         except (OSError, RuntimeError) as error:
             if not emergency:
                 raise
@@ -214,6 +219,7 @@ def main(argv):
         if action == "edge-restore":
             edge.restore()
         elif action == "edge-upgrade":
+            shield_enabled = edge.shield_enabled()
             release = None
 
             def preflight(candidate):
@@ -223,16 +229,23 @@ def main(argv):
 
             def publish(candidate):
                 stage_admin_bindings(root / "srv")
+                if not shield_enabled:
+                    render_sui_routes(edge.ops, srv_ports(root), candidate["domain"], include_shield=False)
+                    return
                 shield_lifecycle.render_gateway(root, candidate["domain"])
                 shield_lifecycle.stage_npmplus_mount(root)
                 shield_lifecycle.install(root, files=release)
                 # A previous attempt may have published this release before its reload failed.
                 shield_lifecycle.refresh(run, True, restart=True)
 
-            current = root / shield_lifecycle.RUNTIME.relative_to("/") / "current"
-            edge.upgrade_runtime(preflight=preflight, finish=publish,
-                                 shield_generation=str(current.readlink()) if current.is_symlink() else None)
-            print("边缘规则、Shield 和同步定时器已完成升级。")
+            if shield_enabled:
+                current = root / shield_lifecycle.RUNTIME.relative_to("/") / "current"
+                edge.upgrade_runtime(preflight=preflight, finish=publish,
+                                     shield_generation=str(current.readlink()) if current.is_symlink() else None)
+                print("边缘规则、Shield 和同步定时器已完成升级。")
+            else:
+                edge.upgrade_runtime(finish=publish)
+                print("边缘规则和同步定时器已完成升级。")
         elif action == "edge-migrate":
             edge.migrate(args.commit)
         elif action == "edge-rollback":
@@ -268,7 +281,8 @@ def main(argv):
             edge.check_logs()
         elif action == "edge-audit":
             edge.audit()
-            print("Shield", shield_lifecycle.audit(run, chain=True))
+            if edge.shield_enabled():
+                print("Shield", shield_lifecycle.audit(run, chain=True))
         elif action == "edge-diagnose":
             edge.diagnose(args.address)
         elif action == "edge-anomalies":
@@ -278,7 +292,7 @@ def main(argv):
                        stack=getattr(args, "stack", None))
         elif action == "wl":
             if args.op == "edit":
-                edge.shield_policy_change("source-whitelist.conf", lambda: edge.wl(
+                edge.policy_transaction("source-whitelist.conf", lambda: edge.wl(
                     "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
                     expires=args.expires, note=args.note, old_source=args.old_source,
                 ))

@@ -373,9 +373,14 @@ run_module_security_audit() {
     fi
 
     # 6. Fail2ban 规则与转发链动作核查
-    if _status_cap shield && [[ -f /etc/systemd/system/vpskit-shield.service || -e /etc/vpskit-shield/proxy.env ]]; then
-        shield_cli audit && _audit_pass "VPSKit Shield 服务权限与审计链核验通过" \
-            || _audit_fail "VPSKit Shield 服务权限或审计链异常"
+    local host_root="${VPSKIT_HOST_ROOT:-/}"
+    if [[ -f "${host_root%/}/etc/systemd/system/vpskit-shield.service" || -e "${host_root%/}/etc/vpskit-shield/proxy.env" ]]; then
+        if _status_cap shield; then
+            shield_cli audit && _audit_pass "VPSKit Shield 服务权限与审计链核验通过" \
+                || _audit_fail "VPSKit Shield 服务权限或审计链异常"
+        elif [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+            _audit_warn "当前模式已禁用 Shield，检测到历史残留 proxy.env 或 vpskit-shield.service，请手工核查。"
+        fi
     fi
     if ! _status_cap fail2ban && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
         _audit_skip "Fail2ban 未纳管"
@@ -689,7 +694,11 @@ live_inbound_menu() {
         ui_screen_header "主菜单 > 实时监控" \
             "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \
             "vpskit --live [sources] [--deny-only] [--whitelist-only] [--ip <IP>]"
-        printf '  %b[1]%b 核心入站实时流（Web 入口：Shield → 实时访问）\n' "$C_GREEN" "$C_RESET"
+        if _status_cap shield; then
+            printf '  %b[1]%b 核心入站实时流（Web 入口：Shield → 实时访问）\n' "$C_GREEN" "$C_RESET"
+        else
+            printf '  %b[1]%b 核心入站实时流\n' "$C_GREEN" "$C_RESET"
+        fi
         printf '  %b[2]%b 仅看拦截与异常\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[3]%b Web 与全部容器实时流\n' "$C_CYAN" "$C_RESET"
         printf '  %b[4]%b 追踪指定 IP / 关键字\n' "$C_CYAN" "$C_RESET"

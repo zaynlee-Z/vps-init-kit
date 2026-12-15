@@ -8,6 +8,8 @@ edge_cli() {
     PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/edge_cli.py" "$@"
 }
 
+_edge_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
+
 shield_cli() {
     PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/shield_cli.py" "$@"
 }
@@ -219,19 +221,21 @@ _edge_print_dashboard() {
         "管理公网入口的黑名单、白名单、地区访问策略与边缘防护引擎。"
     printf '  引擎状态 : %b  |  地区策略: %s\n' "$phase_str" "$geo_line"
     printf '  黑名单   : %s 条 (%s)  |  白名单: %s 条\n' "$bl_cnt" "$auto_bl_desc" "$wl_cnt"
-    local shield_status="未安装"
-    if [[ -f /etc/systemd/system/vpskit-shield.service ]]; then
-        shield_status="已安装，未运行"
-        if systemctl is-active --quiet vpskit-shield.service 2>/dev/null; then
-            shield_status="Unix socket 运行中"
+    if _edge_shield_enabled; then
+        local shield_status="未安装"
+        if [[ -f /etc/systemd/system/vpskit-shield.service ]]; then
+            shield_status="已安装，未运行"
+            if systemctl is-active --quiet vpskit-shield.service 2>/dev/null; then
+                shield_status="Unix socket 运行中"
+            fi
         fi
+        printf '  VPSKit Shield : %s\n' "$shield_status"
     fi
-    printf '  VPSKit Shield : %s\n' "$shield_status"
     if [[ -f /srv/ops/edge-runtime/state/upgrade.json ]] &&
         grep -Eq '"status": "(failed|running)"' /srv/ops/edge-runtime/state/upgrade.json; then
         echo "  边缘升级 : 待续跑，可通过 [4] 重试或查看 --edge-audit。"
     fi
-    if [[ -f /etc/vpskit-shield/proxy.env ]]; then
+    if _edge_shield_enabled && [[ -f /etc/vpskit-shield/proxy.env ]]; then
         printf '  Shield 网关  : 已配置 | 使用 --shield audit 核验权限\n'
     fi
     echo "  ------------------------------------------------------------------"
@@ -485,7 +489,11 @@ _edge_menu_upgrade_and_sync() {
         case "$s_choice" in
             1)
                 if _edge_run_ui --edge-upgrade; then
-                    log_ok "边缘规则、Shield 与同步定时器已通过升级验证。"
+                    if _edge_shield_enabled; then
+                        log_ok "边缘规则、Shield 与同步定时器已通过升级验证。"
+                    else
+                        log_ok "边缘规则与同步定时器已通过升级验证。"
+                    fi
                 else
                     log_warn "请查看升级失败点，修复后从此菜单续跑，或在迁移与回滚菜单回退。"
                 fi
@@ -775,7 +783,7 @@ edge_init_from_srv_wizard() {
     local has_root_arg="false"
     local arg
     for arg in "$@"; do
-        [[ "$arg" == "--root" ]] && has_root_arg="true"
+        [[ "$arg" == "--root" || "$arg" == --root=* ]] && has_root_arg="true"
         pass_args+=("$arg")
     done
 
@@ -938,7 +946,7 @@ _edge_menu_lifecycle() {
     local m_choice="" cfg_path=""
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 迁移与回滚" \
-            "用于配置渲染、双轨切流与受控回滚；新机首次生成配置请走主菜单 [s] -> [8]。" \
+            "用于配置渲染、双轨切流与受控回滚；新机首次生成配置请走主菜单 [i] -> [8]。" \
             "文档: ${VPSKIT_ROOT}/docs/edge-manual-migration.md"
         echo "  [1] 渲染边缘配置"
         echo "  [2] 预交接（双轨观察）"
@@ -1012,7 +1020,7 @@ edge_menu_sites() {
             "管理 NPMplus 站点日志分类与防护角色（普通站点 / API / 订阅）。" \
             "vpskit --site <list|add|del>"
         if ! _edge_run_ui --site list; then
-            log_warn "请检查 /srv/ops/edge.json；首次配置可从主菜单 [s] 新机初始化 -> [8] 运行边缘向导。"
+            log_warn "请检查 /srv/ops/edge.json；首次配置可从主菜单 [i] 新机初始化 -> [8] 运行边缘向导。"
             return 0
         fi
         echo ""
@@ -1033,7 +1041,9 @@ edge_menu_sites() {
                     *) log_warn "无效的站点类型"; continue ;;
                 esac
                 echo "  00-dockge  01-npmplus  02-s-ui  03-cpa  04-komari  05-vaultwarden"
-                echo "  06-filebrowser  07-derper  08-warp  09-subboost  vpskit-shield"
+                printf '  06-filebrowser  07-derper  08-warp  09-subboost'
+                _edge_shield_enabled && printf '  vpskit-shield'
+                echo
                 prompt_input "关联栈 ID（可留空）" "" stack
                 args=(--site add "$host" --role "$role")
                 [[ -z "$stack" ]] || args+=(--stack "$stack")
@@ -1193,6 +1203,10 @@ _edge_menu_bl() {
 }
 
 _edge_menu_shield() {
+    if ! _edge_shield_enabled; then
+        log_warn "当前模式未启用 Shield，已拒绝此操作。"
+        return 0
+    fi
     require_root
     local choice="" confirm="" recovery="" proxy_origin="" proxy_uid="" proxy_gid=""
     local -a proxy_args=()
@@ -1262,7 +1276,7 @@ run_module_edge_menu() {
         printf '  %b[4]%b 规则升级与情报同步\n' "$C_CYAN" "$C_RESET"
         printf '  %b[5]%b 边缘审计与探针\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[6]%b 迁移与回滚\n' "$C_YELLOW" "$C_RESET"
-        printf '  %b[7]%b VPSKit Shield\n' "$C_CYAN" "$C_RESET"
+        _edge_shield_enabled && printf '  %b[7]%b VPSKit Shield\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
 

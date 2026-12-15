@@ -21,6 +21,7 @@ from edge_runtime import (
     NPM_PROTOCOL_LOG, SSH_INTRUSION_LOG, SSH_PEER_LOG, SSH_PROBE_LOG, SUI_PEER_LOG,
     UFW_SCAN_LOG,
 )
+from py_compat import async_timeout, parse_iso_utc
 from shield_store import Cursor, Event, address
 
 F2B_ACTION = re.compile(
@@ -79,7 +80,7 @@ def gaps_with_unparsed_count(gaps, count):
 
 
 def timestamp(value, zone):
-    dt = datetime.fromisoformat(value.replace(",", "."))
+    dt = parse_iso_utc(value.replace(",", "."))
     return int((dt if dt.tzinfo else dt.replace(tzinfo=zone)).timestamp())
 
 
@@ -322,7 +323,7 @@ class JournalSource:
         )
         rows, latest = [], None
         try:
-            async with asyncio.timeout(10):
+            async with async_timeout(10):
                 for _ in range(limit):
                     line = await proc.stdout.readline()
                     if not line:
@@ -340,7 +341,7 @@ class JournalSource:
                     proc.kill()
             # asyncio can defer wait() until stdout disconnects. Drain in bounded
             # chunks to resume a paused pipe even when the child already exited.
-            async with asyncio.timeout(self.CLEANUP_TIMEOUT):
+            async with async_timeout(self.CLEANUP_TIMEOUT):
                 while await proc.stdout.read(64 * 1024):
                     pass
                 await proc.wait()

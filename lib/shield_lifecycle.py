@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from edge_access_log import MANAGED_NPM_LOG
-from edge_policy import BASE, DNS_NAME, TPL, atomic, parse_ports_env, read_json, require
+from edge_policy import (BASE, DNS_NAME, TPL, atomic, parse_ports_env,
+                         render_sui_routes, require, srv_domain, srv_ports)
 from safe_paths import absolute_parts, apply_metadata, directory, regular
 
 UNITS = ("vpskit-shield-broker.socket", "vpskit-shield-broker.service", "vpskit-shield.service")
@@ -39,7 +40,8 @@ NPMPLUS_SOCKET_VOLUME = "      - /run/vpskit-shield-http:/run/vpskit-shield-http
 PROXY_KEYS = ("SHIELD_ORIGIN", "SHIELD_PROXY_UID", "SHIELD_PROXY_GID", "SHIELD_PROXY_MANAGED")
 WEB_ROOT = Path("templates/shield/web")
 PYTHON_FILES = (
-    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "live_inbound.py", "safe_paths.py",
+    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "host_manifest.py",
+    "live_inbound.py", "py_compat.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
     "srv_admin_bind.py", "ssh_whitelist.py",
@@ -81,11 +83,6 @@ def proxy_settings(origin=None, proxy_uids=None, proxy_gid=None, *, env=None):
     return origin, proxy_uids, proxy_gid
 
 
-def srv_ports(root):
-    path = root / "srv/ops/ports.env"
-    return parse_ports_env(path.read_text()) if path.is_file() else {}
-
-
 def sui_net_ip(root):
     with suppress(OSError, ValueError):
         addr = ipaddress.IPv4Address(srv_ports(root).get("SUI_NET_IP", ""))
@@ -106,11 +103,6 @@ def configured_origin(root):
         if host and DNS_NAME.fullmatch(host):
             return f"https://{parse_origin(origin)}"
     return None
-
-
-def srv_domain(root=Path("/")):
-    return (read_json(root / "srv/ops/edge.json", {}).get("domain") or
-            srv_ports(root).get("SRV_DOMAIN"))
 
 
 def panel_origin(domain):
@@ -226,15 +218,7 @@ def render_gateway(root, domain):
     atomic(target, (srv_templates / guard).read_text().replace("__SUI_NET_IP__", sui_ip)
            .replace("__SRV_DOMAIN__", domain.lower()))
 
-    if all(ports.get(key) for key in ("SUI_ADMIN_USER", "NPM_NET_IP", "WARP_NET_IP")):
-        routes = Path("s-ui-snippets/routing-and-warp.json")
-        raw = (srv_templates / routes).read_text().replace("__SRV_DOMAIN__", domain.lower())
-        for key in ("NPM_NET_IP", "WARP_NET_IP"):
-            raw = raw.replace(f"__{key}__", str(ipaddress.IPv4Address(ports[key])))
-        raw = raw.replace('"__SUI_ADMIN_USER__"', json.dumps(ports["SUI_ADMIN_USER"], ensure_ascii=False))
-        target = ops / routes
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic(target, raw)
+    render_sui_routes(ops, ports, domain)
     return changed
 
 

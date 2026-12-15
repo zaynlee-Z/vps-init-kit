@@ -6,6 +6,8 @@ from ipaddress import ip_address
 import re
 import stat
 
+from py_compat import parse_iso_utc
+
 NPM_LOG_DIR = "srv/logs/npmplus"
 SERVICE_SLUG = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"
 LEGACY_FORMAT = (
@@ -61,7 +63,7 @@ class AccessEvent:
 def access_log_time(value):
     try:
         when = (datetime.strptime(value, "%d/%b/%Y:%H:%M:%S %z") if "/" in value
-                else datetime.fromisoformat(value))
+                else parse_iso_utc(value))
         return when if when.tzinfo is not None else None
     except ValueError:
         return None

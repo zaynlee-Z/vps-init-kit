@@ -142,7 +142,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --with-bootstrap                           在 guard-only / custom 计划中追加系统开荒
   --stacks <csv>                             计划中指定栈 ID（如 01-npmplus,02-s-ui）
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
-  --edge-render [--root DIR] [--config JSON]  只渲染边缘组件，可在空目录预览
+  --edge-render [--root DIR] [--config JSON]  渲染边缘组件，按目标目录的 host.json 决定是否安装 Shield
   --edge-restore | --sync-drop | --sync-whitelist
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
                                               收尾前按清单使用 --edge-unban IP 解封永久票据
@@ -175,7 +175,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               发布并核验白名单后解封；--exempt 同时豁免公网 Web 的 DROP 情报
   --edge-ticket ban KIND IP SECONDS [START] [--jail NAME]
   --edge-ticket unban KIND IP [--jail NAME]    Fail2ban 内部动作，按 jail 更新票据
-  --edge-upgrade                              预检并升级边缘规则、NPMplus、Shield 和同步定时器，失败后可重跑
+  --edge-upgrade                              预检并升级边缘规则、NPMplus、可选 Shield 和同步定时器，失败后可重跑
                                               同步受管管理端口绑定。维护窗口重建容器后应用
   --shield <start|stop|status|audit>          管理 Shield 本地 Unix socket 控制台与权限审计
                                               start 归位已有 NPMplus 日志与本地 GeoIP 数据库的读取权限
@@ -202,7 +202,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --backup-srv [output.tar.gz]              一致性备份 /srv，恢复容器后原子发布 0600 归档（支持 --encrypt / --exclude-cpa-archive）
   --restore-srv <archive>                   预检归档和 net_core 后恢复 /srv，验收失败自动恢复原目录
-  --edge-init-from-srv                      向导：自动探测主机公网网卡/IP 与 /srv/ops/ports.env 生成 edge.json 并安装 systemd 单元
+  --edge-init-from-srv [--root DIR] [--domain DOMAIN] [--wan IFACE] [--web IFACE=IP] [--no-units]
+                                              从网卡与 ports.env 生成 edge.json，可跳过 systemd 单元安装
+                                              两个 --root 入口均读取 DIR 下的能力声明，未声明时沿用 Legacy（含 Shield）
   --cpa-plugins                             校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | edge | status | audit
@@ -1007,6 +1009,25 @@ main() {
     esac
     os_detect_platform
     [[ "$OS_ID:$OS_MAJOR_VERSION" != centos:7 ]] || die "$(os_tier_reason)"
+    # Offline Edge previews must use the same root for the shell gate and Python.
+    if [[ "${1:-}" == --edge-render || "${1:-}" == --edge-init-from-srv ]]; then
+        local -a args=("$@")
+        local i preview_root=""
+        for ((i=1; i<${#args[@]}; i++)); do
+            case "${args[i]}" in
+                --root)
+                    preview_root="${args[i+1]:-}"
+                    [[ -n "$preview_root" && "$preview_root" != --* ]] || die "--root 需要目标目录"
+                    ;;
+                --root=*) preview_root="${args[i]#--root=}"; [[ -n "$preview_root" ]] || die "--root 需要目标目录" ;;
+            esac
+        done
+        if [[ -n "$preview_root" ]]; then
+            local VPSKIT_HOST_ROOT
+            VPSKIT_HOST_ROOT="$(realpath -m -- "$preview_root")" || die "无法解析预览目录"
+            [[ -d "$VPSKIT_HOST_ROOT" ]] || mkdir -p -- "$VPSKIT_HOST_ROOT"
+        fi
+    fi
     vpskit_load_capabilities || die "无法安全解析 host.json，已停止。"
     case "${1:-}" in
         --shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)

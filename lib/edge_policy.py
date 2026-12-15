@@ -1,5 +1,6 @@
-"""Offline validation and rendering for the VPSKit edge policy (Python 3.11+)."""
+"""Offline validation and rendering for the VPSKit edge policy (Python 3.10+)."""
 
+from bisect import bisect_right
 import hashlib
 import ipaddress as ip
 import json
@@ -9,7 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+
+from py_compat import parse_iso_utc
 
 BASE = Path(__file__).resolve().parents[1]
 TPL = BASE / "templates/edge"
@@ -81,6 +83,45 @@ def read_json(path, default=None):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def address(value):
+    if "%" in value:
+        raise ValueError("scoped addresses are unsupported")
+    addr = ip.ip_address(value)
+    return getattr(addr, "ipv4_mapped", None) or addr
+
+
+def network(value, *, strict=True):
+    if "/" not in value:
+        return ip.ip_network(address(value))
+    if "%" in value:
+        raise ValueError("scoped networks are unsupported")
+    net = ip.ip_network(value, strict=strict)
+    if net.version == 6 and net.subnet_of(ip.ip_network("::ffff:0:0/96")):
+        return ip.ip_network((net.network_address.ipv4_mapped, net.prefixlen - 96))
+    return net
+
+
+def whitelist_matcher(values):
+    families = {4: [], 6: []}
+    for value in values:
+        net = network(value)
+        families[net.version].append(net)
+    ranges = {
+        version: sorted((net.network_address.packed, net.broadcast_address.packed)
+                        for net in ip.collapse_addresses(nets))
+        for version, nets in families.items()
+    }
+    by_size = {size: (tuple(start for start, _ in ranges[version]), tuple(end for _, end in ranges[version]))
+               for size, version in ((4, 4), (16, 6))}
+
+    def matches(packed):
+        starts, ends = by_size[len(packed)]
+        index = bisect_right(starts, packed) - 1
+        return index >= 0 and packed <= ends[index]
+
+    return matches
 
 
 def port_list(values):
@@ -283,7 +324,7 @@ def whitelist(raw):
             require(
                 re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", opts["expires"]), f"expires line {n}"
             )
-            expiry = datetime.fromisoformat(opts["expires"]).timestamp()
+            expiry = parse_iso_utc(opts["expires"]).timestamp()
         try:
             net = ip.ip_network(source)
         except ValueError:
@@ -324,7 +365,7 @@ def blacklist(raw):
                 re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", opts["expires"]),
                 f"expires line {n}",
             )
-            expiry = datetime.fromisoformat(opts["expires"]).timestamp()
+            expiry = parse_iso_utc(opts["expires"]).timestamp()
         try:
             net = ip.ip_network(source, strict=False)
         except ValueError:
@@ -554,7 +595,7 @@ def parse_bans(raw, jail):
         addr, start, duration, end = m.groups()
         # Fail2ban formats in the daemon's local timezone. Resolve DST folds
         # against the reported duration; reject an ambiguous wall clock.
-        a, b = map(datetime.fromisoformat, (start, end))
+        a, b = map(parse_iso_utc, (start, end))
         ends = {
             b.replace(fold=j).timestamp()
             for i in (0, 1)
@@ -583,6 +624,34 @@ def parse_ports_env(raw):
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             env[k] = v
     return env
+
+
+def srv_ports(root):
+    path = root / "srv/ops/ports.env"
+    return parse_ports_env(path.read_text()) if path.is_file() else {}
+
+
+def srv_domain(root=Path("/")):
+    return (read_json(root / "srv/ops/edge.json", {}).get("domain") or
+            srv_ports(root).get("SRV_DOMAIN"))
+
+
+def render_sui_routes(ops, ports, domain, *, include_shield=True):
+    if all(ports.get(key) for key in ("SUI_ADMIN_USER", "NPM_NET_IP", "WARP_NET_IP")):
+        routes = Path("s-ui-snippets/routing-and-warp.json")
+        raw = (BASE / "templates/srv" / routes).read_text().replace("__SRV_DOMAIN__", domain.lower())
+        for key in ("NPM_NET_IP", "WARP_NET_IP"):
+            raw = raw.replace(f"__{key}__", str(ip.IPv4Address(ports[key])))
+        raw = raw.replace('"__SUI_ADMIN_USER__"', json.dumps(ports["SUI_ADMIN_USER"], ensure_ascii=False))
+        if not include_shield:
+            data = json.loads(raw)
+            for rule in data["rules"]:
+                if "domain" in rule:
+                    rule["domain"] = [host for host in rule["domain"] if host != f"ops-kit.{domain.lower()}"]
+            raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        target = ops / routes
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic(target, raw)
 
 
 _IGNORED_IFACE_PREFIXES = ("lo", "tailscale", "docker", "br-", "veth", "tun", "tap", "wg", "virbr")
@@ -670,11 +739,15 @@ def role_sites(c, role):
     return c.get(f"{role}_sites", [role])
 
 
-def with_site_defaults(c):
+def with_site_defaults(c, *, include_shield=True):
     """Reserve the Shield admin host and upgrade the original subscription defaults."""
     admin = role_sites(c, "admin")
     shield = f"ops-kit.{c['domain']}".lower()
-    if not any(site_host(n, c["domain"]).lower() == shield for n in admin):
+    if not include_shield:
+        # The stock example and older generated configurations include this reserved admin.
+        if "ops-kit" in admin:
+            c = dict(c, admin_sites=[n for n in admin if n != "ops-kit"])
+    elif not any(site_host(n, c["domain"]).lower() == shield for n in admin):
         require(not any(site_host(n, c["domain"]).lower() == shield
                         for role in PUBLIC_ROLES for n in role_sites(c, role)) and
                 shield not in {n.lower() for n in c["fallback_names"]},
@@ -704,6 +777,8 @@ def build_edge_config(
     admin_tcp,
     bridge_gateway="172.22.0.1",
     inherited=None,
+    *,
+    include_shield=True,
 ):
     """Build and validate an edge.json dict from discovered /srv and host topology."""
     base = inherited if isinstance(inherited, dict) else {}
@@ -744,4 +819,4 @@ def build_edge_config(
     }
     if "site_stacks" in base:
         data["site_stacks"] = base["site_stacks"]
-    return config(with_site_defaults(data))
+    return config(with_site_defaults(data, include_shield=include_shield))

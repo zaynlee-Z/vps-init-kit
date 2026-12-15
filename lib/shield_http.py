@@ -17,6 +17,7 @@ import time
 from urllib.parse import parse_qs, unquote
 
 from edge_policy import is_global_unicast
+from py_compat import async_timeout
 from shield_broker import MAX_LIVE_STREAMS, WRITES, RPCError, fields, integer, live_filters, peer_uid, until_disconnect
 from shield_collector import gaps_with_unparsed_count
 from shield_lifecycle import parse_origin, proxy_settings
@@ -234,7 +235,7 @@ class HTTPServer:
         await self._send(writer, status, canonical(payload).encode("utf-8"), headers=headers)
 
     async def _read_request(self, reader):
-        async with asyncio.timeout(6):
+        async with async_timeout(6):
             raw = await reader.readuntil(b"\r\n\r\n")
             if len(raw) > MAX_HEADERS:
                 reject(431, "headers", "headers too large")
@@ -330,7 +331,7 @@ class HTTPServer:
                         data.cancel()
                         with suppress(asyncio.CancelledError):
                             await data
-            except (RPCError, OSError, TimeoutError):
+            except (RPCError, OSError, asyncio.TimeoutError):
                 return
             finally:
                 disconnect.cancel()
@@ -348,7 +349,7 @@ class HTTPServer:
                 await self._headers(writer, 200, (("Content-Type", "text/event-stream; charset=utf-8"),
                                                   ("X-Accel-Buffering", "no")))
                 writer.write(b"retry: 2000\n\n")
-                with suppress(RPCError, OSError, TimeoutError):
+                with suppress(RPCError, OSError, asyncio.TimeoutError):
                     while not writer.is_closing():
                         event, data = frame["event"], frame["data"]
                         if event == "inbound":
@@ -513,7 +514,7 @@ class HTTPServer:
                 await self._send(writer, 200, data, mime=mime, head=method == "HEAD")
             else:
                 reject(404, "route", "unknown resource")
-        except (OSError, asyncio.IncompleteReadError, TimeoutError):
+        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
             pass
         except (HTTPError, RPCError, ValueError, asyncio.LimitOverrunError, sqlite3.Error, RecursionError) as error:
             if isinstance(error, HTTPError):
@@ -528,7 +529,7 @@ class HTTPServer:
                 status, code, message = 503, "storage", "storage unavailable"
             else:
                 status, code, message = 400, "request", "invalid request parameters"
-            with suppress(OSError, TimeoutError):
+            with suppress(OSError, asyncio.TimeoutError):
                 await self._json(writer, status, error=(code, message))
         finally:
             self.connections.discard(writer)

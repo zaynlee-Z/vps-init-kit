@@ -129,6 +129,19 @@ os_profile_supported() {
     return 1
 }
 
+# Docker and Tailscale publish separate Debian and Ubuntu repositories.
+os_apt_suite() {
+    case "${OS_ID:-}:${OS_VERSION_ID:-}" in
+        debian:12) echo bookworm ;;
+        debian:13) echo trixie ;;
+        ubuntu:22.04) echo jammy ;;
+        ubuntu:24.04) echo noble ;;
+        ubuntu:26.04) echo resolute ;;
+        ubuntu:*) echo "无法确定 Ubuntu 软件源代号" >&2; return 1 ;;
+        *) echo trixie ;;
+    esac
+}
+
 os_map_package() {
     case "${PKG_MANAGER:-apt}:$1" in
         dnf:bind9-dnsutils|dnf:dnsutils) echo bind-utils ;;

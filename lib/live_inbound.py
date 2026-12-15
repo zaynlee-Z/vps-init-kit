@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 
+from py_compat import async_timeout
 from edge_access_log import NPM_LOG_DIR, discover_npm_logs, parse_access_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -119,7 +120,7 @@ class FormattedEvent:
 
 def source_whitelist(root):
     from edge_runtime import Edge
-    from shield_store import address, whitelist_matcher
+    from edge_policy import address, whitelist_matcher
 
     matches = whitelist_matcher(Edge(root).source_whitelist_networks())
 
@@ -490,7 +491,7 @@ async def _follow_process(cmd, *, stderr=subprocess.STDOUT):
                 _kill_group(proc, signal.SIGTERM)
                 try:
                     await asyncio.wait_for(_reap(proc), .3)
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     _kill_group(proc, signal.SIGKILL)
                     await _reap(proc)
 
@@ -530,7 +531,7 @@ async def _discover_running_containers():
     known = {*ALL_KNOWN_SOURCES, "npmplus", "s-ui", "derper"}
     if shutil.which("docker"):
         try:
-            async with asyncio.timeout(5), _follow_process(
+            async with async_timeout(5), _follow_process(
                 ("docker", "ps", "--format", "{{.Names}}"), stderr=subprocess.DEVNULL,
             ) as proc:
                 names = {name async for line in _new_lines(proc.stdout) if (name := line.strip()) in known}

@@ -1,6 +1,5 @@
 """Bounded event storage and an authenticated, append-only operation ledger."""
 
-from bisect import bisect_right
 from collections import Counter
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -8,7 +7,6 @@ import fcntl
 from functools import wraps
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,6 +15,8 @@ import stat
 import tempfile
 from threading import RLock
 import time
+
+from edge_policy import address, network, whitelist_matcher
 
 DAY = 86400
 GIB = 1024 ** 3
@@ -117,45 +117,6 @@ def mitigation(reason):
         "guard": "444", "geo": "451", "auth": "401-403", "reality_probe": "reality",
         "auth_failed": "ssh-portscan", "ssh_probe": "ssh-portscan", "port_scan": "ssh-portscan",
     }.get(reason, "other")
-
-
-def address(value):
-    if "%" in value:
-        raise ValueError("scoped addresses are unsupported")
-    addr = ipaddress.ip_address(value)
-    return getattr(addr, "ipv4_mapped", None) or addr
-
-
-def network(value, *, strict=True):
-    if "/" not in value:
-        return ipaddress.ip_network(address(value))
-    if "%" in value:
-        raise ValueError("scoped networks are unsupported")
-    net = ipaddress.ip_network(value, strict=strict)
-    if net.version == 6 and net.subnet_of(ipaddress.ip_network("::ffff:0:0/96")):
-        return ipaddress.ip_network((net.network_address.ipv4_mapped, net.prefixlen - 96))
-    return net
-
-
-def whitelist_matcher(values):
-    families = {4: [], 6: []}
-    for value in values:
-        net = network(value)
-        families[net.version].append(net)
-    ranges = {
-        version: sorted((net.network_address.packed, net.broadcast_address.packed)
-                        for net in ipaddress.collapse_addresses(nets))
-        for version, nets in families.items()
-    }
-    by_size = {size: (tuple(start for start, _ in ranges[version]), tuple(end for _, end in ranges[version]))
-               for size, version in ((4, 4), (16, 6))}
-
-    def matches(packed):
-        starts, ends = by_size[len(packed)]
-        index = bisect_right(starts, packed) - 1
-        return index >= 0 and packed <= ends[index]
-
-    return matches
 
 
 def private_file(path, *, create=True):

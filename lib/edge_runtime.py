@@ -23,14 +23,15 @@ import zlib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit
 
+import host_manifest
 from edge_access_log import (
     LEGACY_FORMAT, NPM_LOG_DIR, SERVICE_FORMAT, SERVICE_SLUG, access_log_time, discover_npm_logs,
     log_rotations, parse_access_log,
 )
+from py_compat import parse_iso_utc
 from safe_paths import absolute_parts, directory, regular, replace_file
 from ssh_whitelist import host_networks, peer_address, ssh_peers
 from srv_admin_bind import check_binding
-from shield_lifecycle import configured_origin
 from edge_policy import (
     BASE,
     TPL,
@@ -60,9 +61,11 @@ from edge_policy import (
     proxy_drop_rules,
     read_json,
     recidive_drop_rules,
+    render_sui_routes,
     require,
     resolve,
     sha,
+    srv_ports,
     suggest_blacklist_subnets,
     validate_feed,
     whitelist,
@@ -439,8 +442,19 @@ class Edge:
         self.etc = root / "etc"
         self.root = root
 
+    def shield_enabled(self):
+        host = host_manifest.resolve_host(self.root)
+        return host["capabilities"]["shield"] if host["mode"] == "managed" else True
+
+    def shield_origin(self):
+        if not self.shield_enabled():
+            return None
+        from shield_lifecycle import configured_origin
+
+        return configured_origin(self.root)
+
     def shield_host(self):
-        origin = configured_origin(self.root)
+        origin = self.shield_origin()
         return urlsplit(origin).hostname if origin else None
 
     def site_inventory(self, c):
@@ -451,9 +465,9 @@ class Edge:
                  for name in role_sites(c, role)}
         for host in bindings:
             hosts.setdefault(host, "other")
-        origin = configured_origin(self.root)
+        origin = self.shield_origin()
         shield_host = urlsplit(origin).hostname if origin else None
-        default_shield = f"ops-kit.{domain.lower()}"
+        default_shield = f"ops-kit.{domain.lower()}" if self.shield_enabled() else None
         npm_hosts = npmplus_configured_hosts(self.root)
         if shield_host:
             hosts[shield_host] = "admin"
@@ -499,19 +513,22 @@ class Edge:
         with lock(self.state / "publish.lock"):
             c = json.loads(supplied.read_text()) if supplied else read_json(self.ops / "edge.json")
             active = (self.state / "enabled").exists()
+            include_shield = self.shield_enabled()
             if c is not None:
                 c = config(c)
                 if not active:
-                    c = with_site_defaults(c)
+                    c = with_site_defaults(c, include_shield=include_shield)
                 elif supplied:
                     installed = self.conf()
-                    if c == with_site_defaults(installed):
+                    if c == with_site_defaults(installed, include_shield=include_shield):
                         c = installed
                 site = site_http(c, self.shield_host())
             else:
                 require(DNS_NAME.fullmatch(domain), "invalid site domain")
-                site = base_http(domain, ["ops-cpa", "ops-sui", "ops-dg", "ops-npm", "ops-kit"], ["_", "localhost"],
-                                 shield_host=self.shield_host())
+                admins = ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"]
+                if include_shield:
+                    admins.append("ops-kit")
+                site = base_http(domain, admins, ["_", "localhost"], shield_host=self.shield_host())
             rules = firewall(c) if c else None
             if active:
                 previous = self.ng.joinpath("http-base.conf").read_text()
@@ -520,7 +537,7 @@ class Edge:
                 require(previous in (before, legacy_site_http(before)),
                         "active topology changed; coordinate C2/C3 reconfiguration")
                 snapshot = self.firewall_snapshot(c, rules)
-                if snapshot != rules or with_site_defaults(c) != c:
+                if snapshot != rules or with_site_defaults(c, include_shield=include_shield) != c:
                     print("运行 sudo vpskit --edge-upgrade 更新域名分类与封禁规则。", file=sys.stderr)
                 rules = snapshot
                 if before != site:
@@ -542,6 +559,8 @@ class Edge:
             if c:
                 atomic(self.nftdir / "edge.nft", rules)
                 atomic(self.ops / "edge.json", c)
+            if not include_shield:
+                render_sui_routes(self.ops, srv_ports(self.root), c["domain"] if c else domain, include_shield=False)
 
     def firewall_snapshot(self, c, rules):
         snapshot = (self.nftdir / "edge.nft").read_text()
@@ -603,7 +622,9 @@ class Edge:
         require(host != self.shield_host(), "site is reserved for the configured Shield origin")
         require(host not in {n.lower() for n in c["fallback_names"]}, "reserved fallback name")
         # An existing public assignment can be deleted before reserving ops-kit.
-        updated = c if op == "del" and host == f"ops-kit.{domain.lower()}" else with_site_defaults(c)
+        include_shield = self.shield_enabled()
+        deleting_gateway = include_shield and op == "del" and host == f"ops-kit.{domain.lower()}"
+        updated = c if deleting_gateway else with_site_defaults(c, include_shield=include_shield)
         roles = {r: role_sites(updated, r) for r in (*PUBLIC_ROLES, "admin")}
         owners = {r for r, names in roles.items() if any(site_host(n, domain).lower() == host for n in names)}
         require("admin" not in owners, "admin sites use the dedicated rescue configuration")
@@ -614,6 +635,7 @@ class Edge:
                 updated = dict(updated, **{f"{role}_sites": [*roles[role], host]})
             if stack is not None:
                 require(stack in STACK_SERVICES, "invalid managed stack ID")
+                require(include_shield or stack != "vpskit-shield", "Shield is disabled")
                 bindings[host] = stack
         else:
             require(len(owners) == 1 or (not owners and host in bindings), "domain missing or assigned to multiple roles")
@@ -626,7 +648,7 @@ class Edge:
             bindings.pop(host, None)
         if bindings or "site_stacks" in updated:
             updated = dict(updated, site_stacks=bindings)
-        self.publish_sites(c, config(with_site_defaults(updated)))
+        self.publish_sites(c, config(with_site_defaults(updated, include_shield=include_shield)))
         print(role, host, "已登记" if op == "add" else "已移除")
         if op == "add":
             print("地区策略须在该 NPMplus Proxy Host 的 Advanced 中包含 include /etc/vpskit-edge/ordinary.conf;")
@@ -727,6 +749,7 @@ class Edge:
             admin_tcp=admin_ports,
             bridge_gateway=bridge_gw,
             inherited=inherited,
+            include_shield=self.shield_enabled(),
         )
 
     def init_from_srv(
@@ -751,9 +774,10 @@ class Edge:
         if self.root == Path("/"):
             os.chown(cfg_path, 0, 0)
         self.render(cfg_path)
-        from shield_lifecycle import render_gateway
+        if self.shield_enabled():
+            from shield_lifecycle import render_gateway
 
-        render_gateway(self.root, cfg["domain"])
+            render_gateway(self.root, cfg["domain"])
         if install_units:
             unit_dst = self.etc / "systemd/system"
             unit_dst.mkdir(parents=True, exist_ok=True)
@@ -1491,12 +1515,12 @@ http {
 
         if not any((item["expiry"] is None or item["expiry"] >= expiry)
                    and (not exempt or item["scope"] == "source-exempt") for item in active):
-            self.shield_policy_change("source-whitelist.conf", add_and_publish)
+            self.policy_transaction("source-whitelist.conf", add_and_publish)
         else:
             publish_and_verify()
         self.unban(addr, strict=True, publish_locked=True)
 
-    def shield_policy_change(self, name, action):
+    def policy_transaction(self, name, action):
         """Restore intended inputs if a validated Edge publication fails."""
         path = self.ops / name
         is_whitelist = name == "source-whitelist.conf"
@@ -1521,6 +1545,8 @@ http {
                 else:
                     self.policy()
             raise
+
+    shield_policy_change = policy_transaction
 
     def _active_manual_blocks(self, c, *, strict=True):
         path = self.ops / "source-blacklist.conf"
@@ -1908,7 +1934,7 @@ http {
             match = F2B_BAN_LOG.search(line)
             if match:
                 with contextlib.suppress(ValueError):
-                    logged = datetime.fromisoformat(match["time"]).timestamp()
+                    logged = parse_iso_utc(match["time"]).timestamp()
                     if logged >= cutoff:
                         record(match["ip"], "f2b")
                     # The recidive jail derives its bans from the same records.
@@ -2216,7 +2242,7 @@ http {
                     self._write_ops("source-blacklist.conf", new_content)
                     return self.sync_blacklist()
 
-                blocks = self.shield_policy_change("source-blacklist.conf", publish) if path.exists() else publish()
+                blocks = self.policy_transaction("source-blacklist.conf", publish) if path.exists() else publish()
                 print(
                     f"自动黑名单同步完成：新增 {summary}，清理过期自动项 {pruned} 条，当前内核生效 {len(blocks)} 条。"
                 )
@@ -2403,7 +2429,7 @@ http {
                     print(f"WARN {addr} 24 小时自动拉黑冷却期记录失败（{error}）")
             try:
                 if strict:
-                    self.shield_policy_change("source-blacklist.conf", lambda: self._unban_blacklist(addr, strict=True))
+                    self.policy_transaction("source-blacklist.conf", lambda: self._unban_blacklist(addr, strict=True))
                 else:
                     self._unban_blacklist(addr)
             except (RuntimeError, OSError, ValueError) as error:
@@ -2775,7 +2801,8 @@ http {
             previous = read_json(journal_path, {})
             require(isinstance(previous, dict), "invalid edge upgrade journal")
             c = self.conf()
-            updated = config(with_site_defaults(c))
+            include_shield = self.shield_enabled()
+            updated = config(with_site_defaults(c, include_shield=include_shield))
             rules = firewall(c)
             snapshot = self.firewall_snapshot(c, rules)
             phase = self.state / "migration.json"
@@ -2810,8 +2837,10 @@ http {
             if not bl_path.exists():
                 bl_template = (TPL / bl_path.name).read_text()
             blacklist(bl_template if bl_template is not None else bl_path.read_text())
-            step = "Shield 发布文件与网关预检"
-            guard = preflight(updated) if preflight else None
+            guard = None
+            if include_shield and preflight:
+                step = "Shield 发布文件与网关预检"
+                guard = preflight(updated)
             step = "nftables、Nginx、Fail2ban 与 systemd 候选预检"
             self._preflight_upgrade(rules, delta, site, overlay, units, npm_files, active, guard)
 
@@ -2875,7 +2904,7 @@ http {
                     record("切换 NPMplus 日志格式")
                     switch_access_log(True)
             if finish:
-                record("发布 Shield 与管理栈配置")
+                record("发布 Shield 与管理栈配置" if include_shield else "发布管理栈配置")
                 finish(updated)
             record("安装定时器单元")
             unit_dst = self.etc / "systemd/system"
