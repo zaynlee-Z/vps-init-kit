@@ -42,7 +42,7 @@ NPMPLUS_SOCKET_VOLUME = "      - /run/vpskit-shield-http:/run/vpskit-shield-http
 PROXY_KEYS = ("SHIELD_ORIGIN", "SHIELD_PROXY_UID", "SHIELD_PROXY_GID", "SHIELD_PROXY_MANAGED")
 WEB_ROOT = Path("templates/shield/web")
 PYTHON_FILES = (
-    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "host_manifest.py", "stack_registry.py",
+    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "guard_engine.py", "host_manifest.py", "stack_registry.py",
     "live_inbound.py", "py_compat.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",

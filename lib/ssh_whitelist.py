@@ -146,7 +146,7 @@ def main():
     result = ignore_ips(raw, cache, time.time())
     if "--host" in sys.argv[3:]:
         ports = [value for value in sys.argv[3:] if value.isdecimal()]
-        dynamic = host_networks(command, Path("/etc/resolv.conf"), include_docker=True)
+        dynamic = host_networks(command, Path("/etc/resolv.conf"), include_docker="--no-docker" not in sys.argv[3:])
         dynamic.update(map(ipaddress.ip_network, ssh_peers(command, ports, strict=True)))
         result = list(dict.fromkeys(result + sorted(map(str, dynamic))))
     print(' '.join(result))

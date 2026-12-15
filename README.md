@@ -115,7 +115,7 @@ sudo ./vpskit.sh --all \
 
 ### 选择主机模式和业务栈
 
-首次运行向导可选 `[1] full` 或 `[2] no-panel`。Debian、Ubuntu 上的业务节点可只部署 NPMplus 与 CPA。
+首次运行向导可选 `[1] full`、`[2] no-panel`、`[3] guard-only` 或 `[4] bootstrap-only`。Debian、Ubuntu 上的业务节点可只部署 NPMplus 与 CPA。
 
 ```bash
 sudo vpskit --profile plan no-panel --stacks 01-npmplus,03-cpa
@@ -134,6 +134,52 @@ sudo vpskit --stacks enable 06-filebrowser
 `full` 降级前先用 `sudo vpskit --profile plan no-panel` 查看清单，再执行 `sudo vpskit --profile apply no-panel` 并输入 `YES`。降级保留 `/var/lib/vpskit-shield*` 和 `/srv/data/*`。请在 NPMplus 删除旧 Shield Proxy Host，维护窗口内重建 npmplus 以应用挂载变更。
 
 未选择 `02-s-ui` 时，管理域只允许 Tailscale 双栈和本机回环。已复制到 NPMplus 的 Advanced 配置需要手动更新，请用对应的新片段替换旧放行规则，再执行 `sudo vpskit --audit` 检查。
+
+### 独立 Host-Guard 与原地扩展
+
+只需要宿主机防护时，选择首次向导的 `[3]`，或进入 `[i] → [p] → [3]`。空白主机会先列出监听端口和未纳管 Docker，允许输入要保留的端口，例如 `443/tcp 53/udp`。核对 SSH 登录方式和业务端口后输入 `YES`。已有 `bootstrap-only` 的机器跳过系统开荒和 SSH 重配。已有 Web 边缘防护的机器保留原入口。
+
+```bash
+sudo vpskit --profile plan guard-only
+sudo vpskit --profile apply guard-only
+sudo vpskit --wl add 203.0.113.8 --exempt --days 7
+sudo vpskit --sync-whitelist
+sudo vpskit --sync-drop
+sudo vpskit --bl auto --dry-run
+sudo vpskit --bans
+sudo vpskit --unban self
+sudo vpskit --audit
+```
+
+B 机的 `[4]` 可新增能力、更新规则、审计、管理封禁与名单、备份和回滚。独立配置在 `/etc/vpskit/guard/`，运行态与锁在 `/var/lib/vpskit/guard/`。六个宿主机 jail 使用 SSH、端口扫描和累犯三类封禁集。三个定时器负责白名单、DROP 和自动黑名单。UFW 日志关闭时初始化会开启 low，保留已有较高等级。自动拉黑依赖 SSH 日志、内核日志和 Fail2ban 记录，启用 Web 后还要求可核验的正常访问日志。
+
+`--wl add IP --exempt` 在独立 Guard 上写入 `target=ssh`，只豁免发往本机 SSH 端口的新连接的 DROP 检查。Web 主机默认 `public-web`，可显式指定 `--target ssh`。旧记录缺省按 `public-web` 处理。可用 `--wl del IP` 撤销豁免，或用 `--bl del IP` 解除黑名单。
+
+从 B 原地升级为 A 或 Full 时可直接选择所需的栈。也可从 A 追加 Full 的面板能力。
+
+```bash
+sudo vpskit --profile apply no-panel --stacks 01-npmplus,03-cpa --srv-domain example.org
+sudo vpskit --profile plan full
+sudo vpskit --profile apply full
+sudo vpskit --upgrade
+```
+
+升级继承 `guard_layout=standalone`。主机名单、票据、DROP 和发布锁留在原处，Web 配置、Nginx 与 GeoIP 放在 `/srv`，共享 `inet vpskit_edge`。新装的业务栈需按原流程审核并启动。若提示 Web 日志待核验，先准备 `/srv/ops/Country.mmdb`、启动 NPMplus 并检查日志，再依次运行 `--edge-probe`、`--edge-check-ports`、`--edge-migrate --commit`、`--sync-whitelist` 和 `--edge-audit`。待接入期间保留宿主机防护。遇到未完成的迁移或回滚，先按菜单恢复该事务。
+
+`--upgrade` 按现有声明升级防护、管理端口绑定和配置片段，Shield 仅在已声明时更新。Legacy 沿用 `--edge-upgrade`。此命令不会升级系统或 Docker 大版本。原生 Web 与 Legacy 继续使用 `/srv/ops/edge-runtime` 和原有编号备份。
+
+#### 备份、恢复与回滚
+
+```bash
+sudo vpskit --backup-host /root/vpskit-host.tar.gz
+sudo vpskit --restore-host /root/vpskit-host.tar.gz
+sudo vpskit --edge-init --wan ens7
+sudo vpskit --edge-audit
+```
+
+请按目标机实际网卡替换 `ens7`。归档权限为 `0600`，只包含 `host.json` 和独立布局的 `guard.json`、黑白名单。运行态 WAN、锁、票据及 DDNS 缓存不随归档恢复。恢复仅写入策略，需重新探测网卡和 SSH 端口。业务数据另用 `--backup-srv`。使用 `--edge-init --root DIR --wan IFACE` 可在已有主机声明的目录中离线生成 Guard 配置，离线审计只检查文件。
+
+受控回滚先执行 `--edge-rollback`，按 v2 清单校验并还原原始配置。核对 SSH 防护接管、处理剩余封禁后执行 `--edge-rollback --finish`。独立 Guard 的策略文件继续保留，可通过 `--edge-init` 重新接入。
 
 ### 方式四：初始化 `/srv` 企业级容器编排栈（仅生成编排与防护片段，不自动拉起容器）
 

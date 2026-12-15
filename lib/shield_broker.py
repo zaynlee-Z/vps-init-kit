@@ -466,7 +466,8 @@ class Broker:
             return whitelist(edge.whitelist_text())[:300]
         if method == "edge.blacklist":
             fields(params)
-            return blacklist((edge.ops / "source-blacklist.conf").read_text())[:300]
+            sources = edge.sources if edge.standalone is True else edge.ops
+            return blacklist((sources / "source-blacklist.conf").read_text())[:300]
         if method == "edge.suggestions":
             fields(params, (), ("hours", "min_ips"))
             return edge.bl_suggest(hours=integer(params.get("hours", 24), 1, 48),
@@ -487,8 +488,8 @@ class Broker:
             denied = countries(raw)
             allowed = sorted(ISO - set(denied))
             allow_only = any(line.lstrip().startswith("!") for line in raw.splitlines())
-            policy = read_json(edge.state / "policy.json", {})
-            publication = read_json(edge.state / "publish.json", {})
+            policy = read_json(edge.web_state / "policy.json", {})
+            publication = read_json(edge.web_state / "publish.json", {})
             active = (bool(policy.get("version")) and (edge.state / "enabled").is_file() and
                       not (edge.state / "rollback.json").exists() and
                       (edge.ng / "current").resolve().name == policy["version"] and

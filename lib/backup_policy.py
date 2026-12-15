@@ -116,7 +116,8 @@ def empty_snapshot(path):
 
 def redline(path):
     s = '/' + path.as_posix().strip('/') + '/'
-    return ('/keeper/backups/' in s or '/08-edge/state/' in s
+    return ('/etc/vpskit/' in s or '/var/lib/vpskit/guard/' in s
+            or '/keeper/backups/' in s or '/08-edge/state/' in s
             or '/08-edge/legacy-overlay/' in s or '/edge-runtime/state/' in s
             or '/legacy-overlay/' in s or 'edge.json.migrated-backup' in path.parts)
 
@@ -147,7 +148,8 @@ class Policy:
         self.logs = Path(env.get('VPSKIT_VAR_LOG', '/var/log')).absolute()
         self.cpa = Path(env.get('VPSKIT_CPA_CONFIG', '/srv/data/cpa/config.yaml')).absolute()
         self.keep_system = number(env.get('BACKUP_KEEP_SYS_ROTATIONS', '1'))
-        self.protected = [Path(env[k]).resolve() for k in ('CURRENT_BACKUP_DIR', 'TMPDIR') if env.get(k)]
+        self.protected = [self.root / "etc/vpskit", self.root / "var/lib/vpskit/guard"]
+        self.protected += [Path(env[k]).resolve() for k in ('CURRENT_BACKUP_DIR', 'TMPDIR') if env.get(k)]
         self.mounts = []
         self.items = []
         if inspect_docker:

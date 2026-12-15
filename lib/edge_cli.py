@@ -9,19 +9,44 @@ import time
 
 from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require, srv_domain
 from edge_runtime import Edge, lock, run
+import guard_engine
+import host_manifest
 import shield_lifecycle
 from srv_admin_bind import refresh_snippets, stage as stage_admin_bindings
 
 
 def main(argv):
     action = argv[0].removeprefix("--")
-    parser = argparse.ArgumentParser(prog="vpskit --" + action)
+    parser = argparse.ArgumentParser(prog="vpskit --" + action, allow_abbrev=False)
+    root_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    root_parser.add_argument("--root", type=Path, default=Path("/"))
+    target, rest = root_parser.parse_known_args(argv[1:])
+    if action in ("backup-host", "restore-host"):
+        parser.add_argument("archive", nargs="?" if action == "backup-host" else None)
+        args = parser.parse_args(rest)
+        root = target.root.resolve()
+        require(root != Path("/") or os.geteuid() == 0, "root required")
+        if action == "backup-host":
+            return guard_engine.backup_host(root, args.archive)
+        return guard_engine.restore_host(root, args.archive)
+    if action == "upgrade":
+        host = host_manifest.resolve_host(target.root.resolve())
+        if host["mode"] == "managed" and not host["capabilities"]["host_guard"]:
+            parser.parse_args(rest)
+            if host["capabilities"]["srv"]:
+                root = target.root.resolve()
+                require(root != Path("/") or os.geteuid() == 0, "root required")
+                stage_admin_bindings(root / "srv")
+                refresh_snippets(root, srv_domain(root) or "example.com")
+            print("已核对声明能力，未启用 Host-Guard。")
+            return
+        require(host["mode"] in ("managed", "legacy"), "没有可升级的受管安装")
+        action = "edge-upgrade"
     if action == "edge-render":
-        parser.add_argument("--root", type=Path, default=Path("/"))
         parser.add_argument("--config", type=Path)
+        parser.add_argument("--wan", action="append")
         parser.add_argument("--domain")
-    elif action == "edge-init-from-srv":
-        parser.add_argument("--root", type=Path, default=Path("/"))
+    elif action in ("edge-init", "edge-init-from-srv"):
         parser.add_argument("--domain")
         parser.add_argument("--wan", action="append", default=[])
         parser.add_argument("--web", action="append", default=[])
@@ -69,7 +94,8 @@ def main(argv):
             else:
                 command.add_argument("source")
                 command.add_argument("--no-sync", action="store_true")
-            command.add_argument("--exempt", action="store_true", help="also exempt public Web from DROP")
+            command.add_argument("--exempt", action="store_true", help="目标新连接豁免 DROP")
+            command.add_argument("--target", choices=("ssh", "public-web"))
             duration = command.add_mutually_exclusive_group()
             duration.add_argument("--days", type=int, help="entry lifetime in days")
             duration.add_argument("--expires", help="explicit UTC expiry")
@@ -114,10 +140,33 @@ def main(argv):
             gp.add_argument("--no-sync", action="store_true")
         rp = sub.add_parser("reset")
         rp.add_argument("--no-sync", action="store_true")
-    args = parser.parse_args(argv[1:])
-    edge = Edge(getattr(args, "root", Path("/")).resolve())
+    args = parser.parse_args(rest)
+    edge = Edge(target.root.resolve())
     root = edge.root
     require(root != Path("/") or os.geteuid() == 0, "root required")
+    preview = target.root.resolve() != Path("/")
+    edge.offline = edge.standalone and preview
+    require(not preview or edge.standalone or action in ("edge-init", "edge-init-from-srv", "edge-render"),
+            "非独立布局的 --root 仅支持渲染和初始化")
+    if not edge.plan.web:
+        host = host_manifest.resolve_host(root)
+        if host["mode"] == "orphaned-guard":
+            require(action in ("edge-audit", "edge-bans", "edge-unban", "edge-diagnose"),
+                    "orphaned-guard 仅允许诊断与救援")
+        else:
+            require(host.get("capabilities", {}).get("host_guard"), "当前主机未启用 Host-Guard")
+        require(action not in ("geo", "site", "edge-init-from-srv", "edge-probe", "edge-check-ports", "edge-check-logs"),
+                "当前主机未启用 Web-Edge / GeoIP，未修改任何文件")
+        if action in ("edge-render", "edge-init"):
+            require(not args.domain and not getattr(args, "web", []), "独立 Guard 不接受 Web 参数")
+            if action == "edge-render" and edge.offline and not (args.config or args.wan or edge.topology.exists()):
+                edge.paths.prepare()
+                print("已准备独立 Guard 目录与名单。请指定 --wan 或 --config 生成启动规则。")
+                return
+            cfg = edge.render_guard(getattr(args, "config", None), args.wan, discover=action == "edge-init",
+                                    publish=action == "edge-init" and not args.no_units)
+            print(edge.topology, cfg["wan"], cfg["ssh_tcp"], "离线" if edge.offline else "")
+            return
     if action == "edge-render":
         domain = args.domain or srv_domain(root) or "example.com"
         edge.render(args.config, domain)
@@ -131,7 +180,7 @@ def main(argv):
                 shield_lifecycle.refresh(run, True, restart=True)
         print(edge.base)
         return
-    if action == "edge-init-from-srv":
+    if action in ("edge-init", "edge-init-from-srv"):
         import json
 
         web_override = []
@@ -179,7 +228,7 @@ def main(argv):
         )
         return
     emergency = action == "edge-rollback" and args.force
-    if action == "edge-rollback" and (edge.shield_enabled() or any(
+    if action == "edge-rollback" and edge.plan.web and (edge.shield_enabled() or any(
         (edge.etc / "systemd/system" / unit).is_file() for unit in shield_lifecycle.UNITS
     )):
         try:
@@ -188,7 +237,7 @@ def main(argv):
             if not emergency:
                 raise
             print(f"WARN Shield 回滚：{error}", file=sys.stderr)
-    if emergency:
+    if emergency and not edge.standalone:
         try:
             edge.state.mkdir(mode=0o700, parents=True, exist_ok=True)
             with lock(edge.state / "publish.lock", emergency=True):
@@ -213,14 +262,22 @@ def main(argv):
             )
         return
     with lock(edge.state / "publish.lock"):
-        if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade"):
+        if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade") and not edge.offline and not (
+                action == "edge-migrate" and edge.standalone):
             require(
                 (edge.state / "enabled").exists() and not (edge.state / "rollback.json").exists(),
                 "edge inactive or rolling back",
             )
         if action == "edge-restore":
-            edge.restore()
+            if edge.offline:
+                edge.audit_guard()
+            else:
+                edge.restore()
         elif action == "edge-upgrade":
+            if not edge.plan.web:
+                edge.upgrade_runtime()
+                print("Host-Guard 配置已升级。")
+                return
             shield_enabled = edge.shield_enabled()
             release = None
 
@@ -238,7 +295,8 @@ def main(argv):
                 shield_lifecycle.stage_npmplus_mount(root)
                 shield_lifecycle.install(root, files=release)
                 # A previous attempt may have published this release before its reload failed.
-                shield_lifecycle.refresh(run, True, restart=True)
+                if root == Path("/"):
+                    shield_lifecycle.refresh(run, True, restart=True)
 
             if shield_enabled:
                 current = root / shield_lifecycle.RUNTIME.relative_to("/") / "current"
@@ -255,9 +313,16 @@ def main(argv):
         elif action == "sync-whitelist":
             edge.policy()
         elif action == "sync-drop":
+            if edge.offline:
+                print("离线模式跳过远程 DROP 下载与内核写入")
+                return
             edge.drop()
         elif action == "edge-unban":
             if args.whitelist:
+                if args.address == "self":
+                    peer = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT", "")).split()
+                    require(peer, "无法识别当前 SSH 来源")
+                    args.address = peer[0].removeprefix("::ffff:")
                 days = 7 if args.days is None else args.days
                 require(1 <= days <= 90, "--days must be between 1 and 90")
                 require(len(args.note) <= 200 and all(ch.isprintable() for ch in args.note), "invalid note")
@@ -296,11 +361,11 @@ def main(argv):
             if args.op == "edit":
                 edge.policy_transaction("source-whitelist.conf", lambda: edge.wl(
                     "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
-                    expires=args.expires, note=args.note, old_source=args.old_source,
+                    expires=args.expires, note=args.note, old_source=args.old_source, target_scope=args.target,
                 ))
             else:
                 edge.wl(args.op, getattr(args, "source", None), exempt=getattr(args, "exempt", False),
-                        days=getattr(args, "days", None), expires=getattr(args, "expires", None),
+                        target_scope=getattr(args, "target", None), days=getattr(args, "days", None), expires=getattr(args, "expires", None),
                         note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False))
         elif action == "bl":
             if args.op == "suggest":

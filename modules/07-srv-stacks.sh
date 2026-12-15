@@ -1015,7 +1015,7 @@ run_module_srv_stacks() (
     _init_or_load_srv_ports || return 1
     _setup_srv_directories_and_permissions || return 1
     _srv_write_manifest || return 1
-    _srv_render_edge || return 1
+    if [[ "${DEFER_PROFILE_EDGE:-false}" != true ]]; then _srv_render_edge || return 1; fi
     _render_stack_files || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
     if _srv_selected 08-warp; then _setup_warp_maintenance_timer || return 1; fi
@@ -1216,7 +1216,7 @@ srv_npmplus_repair() {
     if [[ "$ready" == "true" ]]; then
         log_ok "NPMplus 已恢复健康：nginx 进程正常且后端 /run/npmplus.sock 已响应！"
         # 若边缘防护已启用且当前策略仍指向旧 /tmp socket（或刚执行过 --rebuild），自动刷新至 /run socket
-        if [[ -f "${srv_root}/ops/edge-runtime/state/enabled" ]]; then
+        if [[ -f "${GUARD_RUNTIME_DIR:-$srv_root/ops/edge-runtime}/state/enabled" ]]; then
             local cur_policy="${srv_root}/ops/edge-runtime/nginx/current/policy.conf"
             if [[ "$rebuild" == "true" ]] || grep -q 'listen unix:/tmp/vpskit-edge-active\.sock;' "$cur_policy" 2>/dev/null; then
                 log_info "检测到边缘策略需同步至 /run/vpskit-edge-active.sock，正在执行 --sync-whitelist..."

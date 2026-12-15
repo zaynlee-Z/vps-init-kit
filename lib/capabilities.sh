@@ -11,6 +11,7 @@ _host_manifest() {
 
 vpskit_load_capabilities() {
     local lines k v mode="" profile="" stacks=""
+    VPSKIT_GUARD_LAYOUT=none
     VPSKIT_HOST_MODE=invalid
     VPSKIT_HOST_PROFILE=""
     VPSKIT_HOST_STACKS=""
@@ -22,6 +23,7 @@ vpskit_load_capabilities() {
     fi
     while IFS="=" read -r k v; do
         case "$k" in
+            HOST_LAYOUT) VPSKIT_GUARD_LAYOUT="$v" ;;
             HOST_MODE) mode="$v" ;;
             HOST_PROFILE) profile="$v" ;;
             HOST_STACKS) stacks="$v" ;;
@@ -40,6 +42,14 @@ vpskit_load_capabilities() {
     VPSKIT_HOST_MODE="$mode"
     VPSKIT_HOST_PROFILE="$profile"
     VPSKIT_HOST_STACKS="$stacks"
+    local base="${VPSKIT_HOST_ROOT:-/}"
+    if [[ "$VPSKIT_GUARD_LAYOUT" == standalone || "$mode" == orphaned-guard ]]; then
+        GUARD_CONFIG_DIR="${base%/}/etc/vpskit/guard"
+        GUARD_RUNTIME_DIR="${base%/}/var/lib/vpskit/guard"
+    else
+        GUARD_CONFIG_DIR="${base%/}/srv/ops"
+        GUARD_RUNTIME_DIR="$GUARD_CONFIG_DIR/edge-runtime"
+    fi
 }
 
 host_mode() { printf '%s\n' "$VPSKIT_HOST_MODE"; }

@@ -32,7 +32,8 @@ LEGACY = (
     "etc/systemd/system/vpskit-shield.service", "etc/systemd/system/vpskit-shield-broker.service",
     "etc/systemd/system/vpskit-shield-broker.socket", SSH_MARKER,
 )
-GUARD = ("var/lib/vpskit/guard/state/enabled", "etc/vpskit/guard/guard.json")
+GUARD = ("var/lib/vpskit/guard/state/enabled", "etc/vpskit/guard/guard.json",
+         "var/lib/vpskit/guard/state/migration.json", "var/lib/vpskit/guard/state/rollback.json")
 
 
 def validate_manifest(data):
@@ -54,7 +55,7 @@ def validate_manifest(data):
             if caps[name] and not caps[parent]:
                 raise ValueError(f"{name} requires {parent}")
     layout = ("srv" if caps["srv"] else "standalone") if caps["host_guard"] else "none"
-    if data["guard_layout"] != layout:
+    if data["guard_layout"] != layout and not (layout == "srv" and data["guard_layout"] == "standalone"):
         raise ValueError(f"expected guard_layout={layout}")
     if stacks and not caps["srv"]:
         raise ValueError("stacks require srv")
@@ -64,6 +65,8 @@ def validate_manifest(data):
         raise ValueError("komari_server and 04-komari must agree")
     if data["profile"] in ("guard-only", "bootstrap-only") and caps["srv"]:
         raise ValueError("isolated profiles cannot manage srv")
+    if data["profile"] == "guard-only" and not caps["host_guard"]:
+        raise ValueError("guard-only requires host_guard")
     if data["profile"] == "bootstrap-only" and caps["host_guard"]:
         raise ValueError("bootstrap-only cannot manage Guard")
     if data["profile"] == "no-panel" and (caps["shield"] or any(s in stacks for s in PANELS)):
@@ -72,7 +75,7 @@ def validate_manifest(data):
 
 
 def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
-                   with_bootstrap=False, stacks=None, os_tier="1"):
+                   with_bootstrap=False, stacks=None, os_tier="1", guard_layout=None):
     if profile not in PROFILES:
         raise ValueError("unknown profile")
     if stacks is None:
@@ -102,7 +105,7 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
         raise ValueError(f"profile not supported on OS tier {os_tier}")
     layout = "srv" if "web_edge" in enabled else "standalone" if "host_guard" in enabled else "none"
     return validate_manifest({
-        "schema_version": 1, "preset_version": 1, "profile": profile, "guard_layout": layout,
+        "schema_version": 1, "preset_version": 1, "profile": profile, "guard_layout": guard_layout or layout,
         "capabilities": {name: name in enabled for name in CAPABILITIES}, "stacks": stacks,
     })
 
@@ -195,11 +198,13 @@ def write_manifest(root, data, *, bootstrap_snapshot=None):
     validate_manifest(data)
     parts = _root_parts(root)
     current = resolve_host(root)
+    if current.get("guard_layout") == "standalone" and data["capabilities"]["host_guard"]:
+        data = {**data, "guard_layout": "standalone"}
     if current["mode"] == "orphaned-guard":
         raise ValueError("orphaned-guard: restore host.json first")
     if current["mode"] == "legacy":
         # First bootstrap creates this marker before publishing its declaration.
-        if data["profile"] not in ("bootstrap-only", "full", "no-panel") or not _new_ssh_marker(
+        if data["profile"] not in ("bootstrap-only", "guard-only", "full", "no-panel") or not _new_ssh_marker(
                 root, bootstrap_snapshot, srv=data["capabilities"]["srv"]):
             raise ValueError("legacy installation is read-only")
     with directory(parts) as base, directory(("etc",), parent=base, create=True, check=trusted) as etc:
@@ -251,6 +256,7 @@ def change_stacks(root, action, requested, publish):
 def shell_env(host):
     print("HOST_MODE=" + host["mode"])
     print("HOST_PROFILE=" + host.get("profile", ""))
+    print("HOST_LAYOUT=" + host.get("guard_layout", "none"))
     print("HOST_STACKS=" + ",".join(host.get("stacks", [])))
     for name in CAPABILITIES:
         print(f"CAP_{name}={int(host.get('capabilities', {}).get(name, False))}")
@@ -275,6 +281,7 @@ def main():
             sub.add_argument("--with-komari-agent", action="store_true")
             sub.add_argument("--with-bootstrap", action="store_true")
             sub.add_argument("--stacks")
+            sub.add_argument("--guard-layout", choices=("standalone", "srv", "none"))
             if command == "plan":
                 sub.add_argument("--shell-env", action="store_true")
             else:
@@ -288,7 +295,15 @@ def main():
         current = resolve_host(args.root)
         if args.profile == "no-panel" and current.get("profile") == "full" and args.stacks is None:
             args.stacks = [k for k in current["stacks"] if k not in PANELS]
-        result = expand_profile(args.profile, with_docker=args.with_docker,
+        if current.get("guard_layout") == "standalone" and args.profile in ("full", "no-panel", "guard-only"):
+            if args.guard_layout not in (None, "standalone"):
+                raise ValueError("不能迁移已有 standalone Guard 状态")
+            args.guard_layout = "standalone"
+        if current.get("profile") == "bootstrap-only" and args.profile == "guard-only":
+            args.with_bootstrap = True
+            args.with_docker |= current["capabilities"]["docker"]
+            args.with_komari_agent |= current["capabilities"]["komari_agent"]
+        result = expand_profile(args.profile, guard_layout=args.guard_layout, with_docker=args.with_docker,
                                 with_komari_agent=args.with_komari_agent, with_bootstrap=args.with_bootstrap,
                                 stacks=args.stacks, os_tier=args.os_tier)
         if args.command == "write":

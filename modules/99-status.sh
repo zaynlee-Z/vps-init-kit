@@ -70,7 +70,10 @@ run_module_status() {
             for jail in sshd sshd-intrusion npmplus-scan npmplus-guard npmplus-tls-scan npmplus-auth-scan \
                 sui-reality-scan ufw-trap-scan ufw-port-scan ufw-udp-scan npmplus-slow-scan vpskit-recidive; do
                 if [[ "$jail" == sui-reality-scan ]] && declare -F stack_enabled >/dev/null && ! stack_enabled 02-s-ui; then continue; fi
-                if [[ "$jail" != sshd ]] && ! _status_cap web_edge; then continue; fi
+                if ! _status_cap web_edge; then
+                    if [[ "$jail" != sshd ]] && ! _status_cap host_guard; then continue; fi
+                    [[ "$jail" != npmplus-* && "$jail" != sui-* ]] || continue
+                fi
                 if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')" &&
                     [[ "$count" =~ ^[0-9]+$ ]]; then
                     active_jails=$((active_jails + 1))
@@ -87,7 +90,7 @@ run_module_status() {
     fi
 
     local edge_status
-    if _status_cap web_edge; then edge_status="$(edge_status_summary_line)"; else edge_status="$disabled"; fi
+    if _status_cap host_guard; then edge_status="$(edge_status_summary_line)"; else edge_status="$disabled"; fi
 
     local komari_status="${C_YELLOW}未安装${C_RESET}"
     if ! _status_cap komari_agent; then
@@ -154,6 +157,10 @@ _audit_docker_user() {
 
 run_module_security_audit() {
     require_root
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only && "${VPSKIT_HOST_ROOT:-/}" != / ]]; then
+        edge_cli --edge-audit
+        return
+    fi
     log_step "VPS 深度安全与合规审计"
     if declare -F host_profile >/dev/null; then
         printf '  主机模式 %s | 防火墙 %s\n' "$(host_profile)" "${FIREWALL_BACKEND:-ufw}"
@@ -213,7 +220,9 @@ run_module_security_audit() {
     else
         _audit_fail "UFW 防火墙未启用！"
     fi
-    if ! _status_cap docker_firewall; then
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] && ! _status_cap docker_firewall; then
+        _audit_skip "DOCKER-USER 未纳管"
+    elif ! _status_cap docker_firewall; then
         if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
             { command -v docker >/dev/null && docker info >/dev/null 2>&1; }; then
             _audit_warn "检测到运行中的未纳管 Docker，请核查公网端口及防火墙绕过风险。"
@@ -386,7 +395,9 @@ except (OSError, RuntimeError, ValueError) as exc:
         fi
     fi
 
-    if _status_cap web_edge && edge_managed; then
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only || "${VPSKIT_HOST_MODE:-}" == orphaned-guard ]]; then
+        edge_cli --edge-audit && _audit_pass "独立 Guard 配置和防护检查" || _audit_fail "独立 Guard 审计失败"
+    elif _status_cap web_edge && edge_managed; then
         edge_cli --edge-audit || _audit_fail "边缘运行态审计未通过"
         if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
             _audit_pass "准实时双轨自动黑名单定时器 (vpskit-blacklist-auto.timer) 已启用"
@@ -397,7 +408,7 @@ except (OSError, RuntimeError, ValueError) as exc:
 
     # 6. Fail2ban 规则与转发链动作核查
     local host_root="${VPSKIT_HOST_ROOT:-/}"
-    if [[ -f "${host_root%/}/etc/systemd/system/vpskit-shield.service" || -e "${host_root%/}/etc/vpskit-shield/proxy.env" ]]; then
+    if _status_cap web_edge && [[ -f "${host_root%/}/etc/systemd/system/vpskit-shield.service" || -e "${host_root%/}/etc/vpskit-shield/proxy.env" ]]; then
         if _status_cap shield; then
             shield_cli audit && _audit_pass "VPSKit Shield 服务权限与审计链核验通过" \
                 || _audit_fail "VPSKit Shield 服务权限或审计链异常"
@@ -434,7 +445,9 @@ except (OSError, RuntimeError, ValueError) as exc:
 
 _audit_dns_hostname_warp() {
     local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
-    if ! _status_cap docker && ! command -v docker >/dev/null; then
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+        _audit_skip "容器网络未纳管"
+    elif ! _status_cap docker && ! command -v docker >/dev/null; then
         _audit_skip "Docker 未安装，跳过 DNS 配置"
     elif ! command -v jq >/dev/null; then
         _audit_warn "未安装 jq，无法检查 ${daemon_file} 的 DNS 配置"

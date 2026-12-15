@@ -7,6 +7,14 @@ _profile_plan() {
     if [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
         echo "降级 full -> no-panel。停止并移除 Shield 服务、网关配置和挂载，保留 /var/lib/vpskit-shield* 历史。" >&2
         echo "停止并取消管理 00-dockge、04-komari，保留 /srv/data/*。请移除旧 NPMplus 网关 Proxy Host。" >&2
+    elif [[ "$profile" == guard-only ]]; then
+        if [[ "$(host_profile)" == bootstrap-only ]]; then
+            echo "C → B 原地增量升级，保留已完成的开荒和 SSH，仅接入 Host-Guard。" >&2
+        else
+            echo "B 新机初始化，盘点端口后执行 SSH 隔离、防火墙、Fail2ban 和独立 Host-Guard。" >&2
+        fi
+    elif [[ "$(host_profile)" == guard-only || "$(host_profile):$profile" == no-panel:full ]]; then
+        echo "原地追加所选业务栈与 Web-Edge，保留 Guard 路径、内核表、票据和名单。" >&2
     elif [[ "$profile" == full || "$profile" == no-panel ]]; then
         echo "计划执行 clean → base → Docker → SSH 与防火墙 → 可选 Komari Agent → 初始化所选栈 → host.json → 状态检查。" >&2
     fi
@@ -24,6 +32,11 @@ _profile_apply() {
         run_module_status
         return
     fi
+    case "$(host_profile):$profile" in
+        uninitialized:guard-only|bootstrap-only:guard-only|guard-only:no-panel|guard-only:full|no-panel:full)
+            _profile_increment "$profile" "$@"
+            return ;;
+    esac
     case "$profile" in
         bootstrap-only|full|no-panel) ;;
         *) log_err "当前模式仅可预览。"; return 1 ;;
@@ -142,7 +155,7 @@ _profile_select() {
         case "$selection" in
             1) profile=full ;;
             2) profile=no-panel ;;
-            3) profile=guard-only ;;
+            3) guard_only_menu; return ;;
             4) profile=bootstrap-only ;;
             5) profile=custom ;;
             v|V) _host_manifest show --root "${VPSKIT_HOST_ROOT:-/}"; continue ;;
@@ -157,12 +170,12 @@ _profile_select() {
             if [[ "$profile" == no-panel && "$first" == true ]]; then
                 prompt_confirm "追加 Komari Zig Agent？" n && options+=(--with-komari-agent)
             fi
-            if host_is_uninitialized || [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
+            if host_is_uninitialized || [[ "$(host_profile)" == guard-only || "$(host_profile):$profile" == no-panel:full || "$(host_profile):$profile" == full:no-panel ]]; then
                 _profile_apply "$profile" "${options[@]}"
                 return
             fi
         elif [[ "$profile" == custom || "$first" == false ]]; then
-            if [[ "$profile" == guard-only || "$profile" == custom ]]; then
+            if [[ "$profile" == custom ]]; then
                 prompt_confirm "追加系统开荒？" n && options+=(--with-bootstrap)
             fi
             prompt_confirm "追加 Docker 和转发防护？" n && options+=(--with-docker)
@@ -193,15 +206,19 @@ _check_host_action() {
     local action="$1"
     if [[ "$(host_mode)" == orphaned-guard ]]; then
         case "$action" in
-            profile|audit|status|99|ssh-logs|ssh-rollback|rollback|list-backups|bans|unban|live-inbound|--edge-audit|--edge-diagnose|--diagnose|--edge-unban) return 0 ;;
+            --restore-host|profile|audit|status|99|ssh-logs|ssh-rollback|rollback|list-backups|bans|unban|live-inbound|--edge-audit|--edge-diagnose|--diagnose|--edge-unban) return 0 ;;
             *) die "orphaned-guard 缺少 host.json，仅允许诊断或救援。请使用 --audit、--unban 或 --rollback。" ;;
         esac
     fi
     host_is_managed_manifest || return 0
     case "$action" in
+        all) [[ "$VPSKIT_HOST_PROFILE" == full ]] ;;
         --shield|--panel) cap_enabled shield ;;
-        --geo) cap_enabled geoip ;;
-        --edge-*|--site|--bl|--wl|--sync-*|--anomalies|--diagnose|edge|08) cap_enabled web_edge ;;
+        --geo|--site)
+            cap_enabled web_edge && { [[ "$action" == --site ]] || cap_enabled geoip; } ||
+                die "当前主机未启用 Web-Edge / GeoIP，未修改任何文件" ;;
+        --edge-init-from-srv|--edge-probe|--edge-check-*) cap_enabled web_edge ;;
+        --edge-*|--bl|--wl|--sync-*|--anomalies|--diagnose|edge|08) cap_enabled host_guard ;;
         clean|01|base|02) cap_enabled bootstrap ;;
         docker|03) cap_enabled docker ;;
         firewall|05) cap_enabled firewall ;;
@@ -220,9 +237,10 @@ _menu_allowed() {
     case "$1:${2,,}" in
         main:s) cap_enabled shield ;;
         main:1) cap_enabled fail2ban ;;
-        main:2|main:4|init:8) cap_enabled web_edge ;;
+        main:2|main:4) cap_enabled host_guard ;;
+        init:8) cap_enabled web_edge ;;
         main:5|init:6) cap_enabled firewall ;;
-        main:6) cap_enabled docker || cap_enabled komari_agent ;;
+        main:6) [[ "$VPSKIT_HOST_PROFILE" != guard-only ]] && { cap_enabled docker || cap_enabled komari_agent; } ;;
         main:7|init:5) cap_enabled ssh ;;
         init:1) cap_enabled bootstrap && cap_enabled docker && cap_enabled komari_agent && cap_enabled srv ;;
         init:2|init:3) cap_enabled bootstrap ;;
@@ -243,4 +261,88 @@ _host_label() {
     label="$(host_profile)"
     if host_is_legacy; then label=Legacy; fi
     printf '%s %s | %s' "${OS_ID^}" "$OS_VERSION_ID" "$label"
+}
+
+_guard_inventory() {
+    local ports="" item
+    echo "B 新机初始化 · 只读盘点监听端口和未纳管 Docker"
+    ss -Hltunp || { log_err "无法盘点监听端口，未修改防火墙。"; return 1; }
+    if [[ -S /run/docker.sock ]] || pgrep -x dockerd >/dev/null 2>&1; then
+        log_warn "发现未纳管 Docker，请核对已发布端口。独立防护不会修改容器转发策略。"
+    fi
+    prompt_input "确认需保留的公网业务端口（如 443/tcp 53/udp，留空不新增）" "" ports
+    read -r -a GUARD_BUSINESS_PORTS <<< "$ports"
+    for item in "${GUARD_BUSINESS_PORTS[@]}"; do
+        [[ "$item" =~ ^[1-9][0-9]{0,4}/(tcp|udp)$ ]] && is_valid_port "${item%/*}" ||
+            { log_err "业务端口格式无效。"; return 1; }
+    done
+    echo "保留现有规则和 SSH，新增放行 ${ports:-无}。"
+}
+
+_profile_increment() {
+    local profile="$1" previous root="${VPSKIT_HOST_ROOT:-/}" had_docker=false had_agent=false
+    local -a GUARD_BUSINESS_PORTS=() finalize=()
+    shift
+    previous="$(host_profile)"
+    if [[ "$NON_INTERACTIVE" == true ]]; then
+        log_err "需要在终端核对端口和防护变更并输入 YES。"
+        return 1
+    fi
+    if host_is_uninitialized; then
+        _guard_inventory || return 1
+    else
+        cap_enabled docker && had_docker=true
+        cap_enabled komari_agent && had_agent=true
+        local state="${root%/}/var/lib/vpskit/guard/state"
+        if [[ -e "$state/rollback.json" ]] ||
+            grep -qsE '"phase"[[:space:]]*:[[:space:]]*"installing"' "$state/migration.json" ||
+            grep -qsE '"status"[[:space:]]*:[[:space:]]*"(failed|running)"' "$state/upgrade.json"; then
+            log_err "请先在防护菜单完成待处理事务。"
+            return 1
+        fi
+        if [[ "$previous" == no-panel ]] && grep -qsE '"web_pending": *true' "$state/migration.json"; then
+            log_err "请先启动 Web 服务并执行 --edge-migrate --commit 再追加面板。"
+            return 1
+        fi
+        if [[ "$previous" == guard-only && ( -f "$root/srv/ops/ports.env" || -d "$root/srv/ops/edge-runtime" ) ]]; then
+            log_err "发现未纳管业务配置，请先诊断冲突。"
+            return 1
+        fi
+    fi
+    prompt_confirm_yes "确认执行 $previous → $profile 并更新 host.json" || { log_info "已取消。"; return 0; }
+    (
+        local CURRENT_BACKUP_DIR="" ENABLE_UFW=true ENABLE_FAIL2BAN=true ENABLE_UFW_DOCKER_PROTECTION=true
+        local DEFER_PROFILE_EDGE=true
+        vpskit_load_capabilities "$profile" --os-tier "$OS_TIER" "$@" || exit 1
+        backup_init_session "$profile" || exit 1
+        if [[ "$previous" == uninitialized ]]; then
+            finalize+=(--bootstrap-snapshot "$CURRENT_BACKUP_DIR")
+            run_all_detections || exit 1
+            if cap_enabled bootstrap; then
+                run_module_clean && run_module_base || exit 1
+            fi
+        fi
+        if [[ "$profile" == guard-only && "$root" == / ]]; then
+            command -v nft >/dev/null || pkg_install nftables || exit 1
+            [[ -x /usr/local/bin/vpskit ]] || install_global_cli || exit 1
+        fi
+        if cap_enabled docker && [[ "$had_docker" != true ]]; then run_module_docker || exit 1; fi
+        if [[ "$previous" == uninitialized ]]; then run_module_security true || exit 1; fi
+        if cap_enabled komari_agent && [[ "$had_agent" != true ]]; then komari_install_zig_agent || exit 1; fi
+        if cap_enabled srv; then run_module_srv_stacks || exit 1; fi
+        backup_register_target "${root%/}/etc/vpskit/host.json" || exit 1
+        _host_manifest write "$profile" --root "$root" --os-tier "$OS_TIER" "$@" "${finalize[@]}" >/dev/null || exit 1
+    ) || return 1
+    vpskit_load_capabilities || return 1
+    if [[ "$profile" == guard-only ]]; then
+        edge_cli --edge-init || return 1
+        run_module_security_audit
+    elif [[ "$previous" == guard-only ]]; then
+        edge_cli --edge-init || return 1
+        log_info "已保留原表和名单。启动选定业务栈并准备 GeoIP 后，请同步白名单并执行 --edge-audit。"
+    elif edge_managed; then
+        edge_cli --upgrade
+    else
+        _srv_render_edge
+    fi
 }

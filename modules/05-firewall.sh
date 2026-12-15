@@ -47,6 +47,9 @@ _firewall_setup_firewalld() {
     for port in "$@"; do
         os_firewall_allow_tcp_port "$port" || return 1
     done
+    for port in "${GUARD_BUSINESS_PORTS[@]}"; do
+        firewall-cmd --add-port="$port" && firewall-cmd --permanent --add-port="$port" || return 1
+    done
     if declare -F cap_enabled >/dev/null && cap_enabled docker_firewall &&
         systemctl is-active --quiet docker; then
         _firewalld_docker_policy || return 1
@@ -116,6 +119,10 @@ firewall_setup_ufw() {
             ufw allow "${transition_old_port}/tcp" comment 'VPSKit SSH Transition' >/dev/null || return 1
             log_info "UFW 已临时保留过渡 SSH 端口: ${transition_old_port}/tcp"
         fi
+    done
+    local business_port
+    for business_port in "${GUARD_BUSINESS_PORTS[@]}"; do
+        ufw allow "$business_port" comment 'VPSKit retained service' || return 1
     done
     ufw default deny incoming >/dev/null || return 1
     ufw default allow outgoing >/dev/null || return 1
@@ -298,13 +305,18 @@ EOF
 # Read only active literals and fresh cached DDNS answers; never resolve DNS here.
 _firewall_ssh_ignore_ips() {
     local source_file="${1:-/srv/ops/source-whitelist.conf}" cache="${2:-/srv/ops/edge-runtime/state/ddns.json}"
-    if declare -F host_manages_srv >/dev/null && ! host_manages_srv; then
+    local -a isolation=()
+    if [[ "${VPSKIT_GUARD_LAYOUT:-}" == standalone ]]; then
+        source_file="${1:-$GUARD_CONFIG_DIR/source-whitelist.conf}"
+        cache="${2:-$GUARD_RUNTIME_DIR/state/ddns.json}"
+        if ! cap_enabled web_edge; then isolation+=(--no-docker); fi
+    elif declare -F host_manages_srv >/dev/null && ! host_manages_srv; then
         source_file="${1:-/etc/vpskit/source-whitelist.conf}"
         cache="${2:-/var/lib/vpskit/guard/state/ddns.json}"
     fi
     "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/ssh_whitelist.py" \
         "$source_file" "$cache" \
-        --host "${@:3}"
+        --host "${isolation[@]}" "${@:3}"
 }
 
 # 配置并启动 Fail2ban（基于 Debian 13 systemd backend + ufw banaction）

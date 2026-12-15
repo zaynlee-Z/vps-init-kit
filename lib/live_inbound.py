@@ -419,10 +419,17 @@ def discover_sources(
     """Build non-historical (-n 0 / --tail 0) stream commands for available sources."""
     active: list[SourceSpec] = []
     skipped: list[str] = []
+    from host_manifest import resolve_host
+    host = resolve_host(root)
+    host_only = (host["mode"] == "orphaned-guard" or host.get("profile") == "guard-only"
+                 or not host.get("capabilities", {}).get("docker", True))
+    if host_only:
+        selected = [s for s in selected if s in ("ssh", "fw", "f2b")]
+        running_containers = set()
     containers = _running_docker_containers() if running_containers is None else running_containers
     has_journalctl = bool(which_fn("journalctl"))
     has_tail = bool(which_fn("tail"))
-    has_docker = bool(which_fn("docker"))
+    has_docker = not host_only and bool(which_fn("docker"))
 
     for name in selected:
         if name == "ssh":
@@ -801,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     use_color = (not args.no_color) and sys.stdout.isatty()
     return run_monitor(
+        root=Path(os.environ.get("VPSKIT_HOST_ROOT", "/")),
         sources=parse_source_selection(args.sources, root=Path(os.environ.get("VPSKIT_HOST_ROOT", "/"))),
         ip_filter=args.ip.strip(),
         deny_only=args.deny_only,

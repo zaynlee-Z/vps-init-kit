@@ -213,24 +213,34 @@ def manual_block_drop_rules(v):
     return (f"{addr} saddr @manual_block_v{v} counter drop",)
 
 
-def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True):
+def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True, plan=None):
+    web = plan is None or plan.web
+    ssh_rescue = plan is not None and plan.layout == "standalone"
+    if plan and include_proxy is None:
+        include_proxy = plan.sui
     if include_proxy is None:
         include_proxy = "02-s-ui" in selection(c.get("managed_stacks"))
     sets = [
-        nft_set("policy_revision", "mark"),
+        *([nft_set("policy_revision", "mark")] if web else []),
         nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
         nft_set("ssh_ports", "inet_service", port_list(c["ssh_tcp"])),
-        nft_set("admin_tcp", "inet_service", port_list(c["admin_tcp"])),
+        *([nft_set("admin_tcp", "inet_service", port_list(c["admin_tcp"]))] if web else []),
     ]
     exemptions, bans = [], []
-    for proto in ("tcp", "udp"):
+    for proto in ("tcp", "udp") if web else ():
         ports = {p for row in c["web"] for p in row[proto]}
         if proto == "tcp":
             ports.add(80)
         sets.append(nft_set("ban_web_" + proto, "inet_service", sorted(ports)))
     for v in FAMILIES:
         typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
-        prefixes = ["drop", "source_exempt_web"]
+        prefixes = ["drop"]
+        if web:
+            prefixes.append("source_exempt_web")
+        if ssh_rescue:
+            prefixes.append("source_exempt_ssh")
+            exemptions.append(f"        ct state new fib daddr type local tcp dport @ssh_ports "
+                              f"{addr} saddr @source_exempt_ssh_v{v} return")
         if include_manual_block:
             prefixes.append("manual_block")
         for prefix in prefixes:
@@ -238,7 +248,7 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
         if include_manual_block:
             bans.extend("        " + rule for rule in manual_block_drop_rules(v))
         jails = ["guard", "scan", "proxy", "portscan", "recidive", "ssh"]
-        for jail in jails:
+        for jail in jails if web else plan.ban_kinds:
             if jail == "proxy" and not include_proxy:
                 continue
             if jail in ("portscan", "recidive") and not include_extended_bans:
@@ -259,7 +269,7 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                 bans.append(
                     f"        fib daddr type local {proto} dport @{ports} {addr} saddr @{name} counter drop"
                 )
-        for proto in ("tcp", "udp"):
+        for proto in ("tcp", "udp") if web else ():
             endpoints = sorted(
                 {
                     f'"{r["wan"]}" . {r["address"]} . {port}'
@@ -274,6 +284,8 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                 f"        ct state new fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
             )
     template = (TPL / "nft/vpskit-edge.nft").read_text()
+    if not web:
+        template = "".join(line for line in template.splitlines(True) if "@admin_tcp" not in line)
     require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__BANS__")),
             "incomplete nftables template")
     return (
@@ -322,7 +334,9 @@ def whitelist(raw):
             opts[key] = value
         scope = opts.get("scope", "geo")
         require(
-            scope in ("geo", "source-exempt") and opts.get("target", "public-web") == "public-web",
+            scope in ("geo", "source-exempt", "ssh") and (
+                opts.get("target", "public-web") == "public-web" and scope != "ssh"
+                or opts.get("target") == "ssh" and scope != "geo"),
             f"scope/target line {n}",
         )
         expiry = None
@@ -349,7 +363,10 @@ def whitelist(raw):
             source = str(net)
         comment = raw_lines[n - 1].partition("#")[2].replace("\t", " ")
         note = "".join(char for char in comment if char.isprintable()).strip()
-        result.append(dict(source=source, scope=scope, expiry=expiry, note=note))
+        record = dict(source=source, scope=scope, expiry=expiry, note=note)
+        if "target" in opts:
+            record["target"] = opts["target"]
+        result.append(record)
     return result
 
 
@@ -507,8 +524,11 @@ def resolve(name):
     return "ok", answers
 
 
-def memberships(records, cache, now, gateway, lookup=resolve):
-    geo, exempt, fresh = set(), set(), {}
+def memberships(records, cache, now, gateway=None, lookup=resolve, *, split=None, all_sources=False):
+    """Legacy Web callers passing a gateway keep their three-value result."""
+    geo, exempt, ssh, fresh = set(), set(), set(), {}
+    if split is None:
+        split = gateway is None
     for r in records:
         if r["expiry"] is not None and r["expiry"] <= now:
             continue
@@ -529,11 +549,15 @@ def memberships(records, cache, now, gateway, lookup=resolve):
         for answer in answers:
             net = ip.ip_network(answer)
             require(
-                ip.ip_address(gateway) not in net, "白名单包含 Docker 桥网关；暂停接入并核验 IPv6 对端"
+                gateway is None or ip.ip_address(gateway) not in net, "白名单包含 Docker 桥网关；暂停接入并核验 IPv6 对端"
             )
-            geo.add(str(net))
+            is_ssh = r.get("target", "public-web") == "ssh"
+            if not is_ssh or all_sources:
+                geo.add(str(net))
             if r["scope"] == "source-exempt":
-                exempt.add(str(net))
+                (ssh if is_ssh else exempt).add(str(net))
+    if split:
+        return sorted(geo), sorted(exempt), sorted(ssh), fresh
     return sorted(geo), sorted(exempt), fresh
 
 

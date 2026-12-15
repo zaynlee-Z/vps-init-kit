@@ -5,7 +5,11 @@
 
 # Independent component entry points, including pre-install render previews.
 edge_cli() {
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/edge_cli.py" "$@"
+    local -a root_args=()
+    if [[ -n "${VPSKIT_HOST_ROOT:-}" && " $* " != *" --root "* && " $* " != *" --root="* ]]; then
+        root_args+=(--root "$VPSKIT_HOST_ROOT")
+    fi
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/edge_cli.py" "$@" "${root_args[@]}"
 }
 
 _edge_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
@@ -15,8 +19,9 @@ shield_cli() {
 }
 
 edge_managed() {
-    ! declare -F cap_enabled >/dev/null || cap_enabled web_edge || return 1
-    [[ -e /srv/ops/edge-runtime/state/enabled ]]
+    ! declare -F cap_enabled >/dev/null || cap_enabled host_guard || [[ "$VPSKIT_HOST_MODE" == orphaned-guard ]] || return 1
+    [[ -e "${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}/state/enabled" ]] ||
+        [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only && "${VPSKIT_HOST_ROOT:-/}" != / && -f "$GUARD_RUNTIME_DIR/state/migration.json" ]]
 }
 
 # 安全执行边缘子命令（交互菜单专用：捕获非零退出码，不中断主菜单循环）
@@ -63,7 +68,18 @@ _edge_format_ttl() {
 
 # 单行状态摘要（供 99-status.sh 全景看板复用）
 edge_status_summary_line() {
-    if ! edge_managed && [[ ! -d /srv/ops/edge-runtime ]]; then
+    local source_dir="${GUARD_CONFIG_DIR:-/srv/ops}" runtime_dir="${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}"
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+        _main_menu_edge_brief
+        if nft list table inet vpskit_edge >/dev/null 2>&1; then printf ' | nft 在线'; else printf ' | nft 离线'; fi
+        printf ' | %s' "$(LC_ALL=C ufw status verbose 2>/dev/null | grep '^Logging:' || true)"
+        local timer
+        for timer in whitelist-sync drop-sync blacklist-auto; do
+            printf ' | %s=%s' "$timer" "$(systemctl is-active "vpskit-$timer.timer" 2>/dev/null || true)"
+        done
+        return 0
+    fi
+    if ! edge_managed && [[ ! -d $runtime_dir ]]; then
         printf '%b未启用%b (可通过 vpskit 菜单 [e] 渲染或接入)' "$C_DIM" "$C_RESET"
         return 0
     fi
@@ -91,25 +107,25 @@ edge_status_summary_line() {
     fi
 
     local wl_cnt=0 bl_cnt=0
-    if [[ -f /srv/ops/source-whitelist.conf ]]; then
-        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    if [[ -f $source_dir/source-whitelist.conf ]]; then
+        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$source_dir/source-whitelist.conf" 2>/dev/null || echo 0)"
     fi
-    if [[ -f /srv/ops/source-blacklist.conf ]]; then
-        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
+    if [[ -f $source_dir/source-blacklist.conf ]]; then
+        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$source_dir/source-blacklist.conf" 2>/dev/null || echo 0)"
     fi
 
     local drop_desc=""
-    if [[ -f /srv/ops/edge-runtime/state/drop-status.json ]]; then
+    if [[ -f $runtime_dir/state/drop-status.json ]]; then
         drop_desc="$(python3 -c '
-import json
+import json,sys
 try:
-    d = json.load(open("/srv/ops/edge-runtime/state/drop-status.json"))
+    d = json.load(open(sys.argv[1]))
     v4 = d.get("families", {}).get("4", {}).get("distinct_cidrs", "-")
     v6 = d.get("families", {}).get("6", {}).get("distinct_cidrs", "-")
     print(f" | DROP: v4={v4}/v6={v6}")
 except Exception:
     pass
-' 2>/dev/null || true)"
+' "$runtime_dir/state/drop-status.json" 2>/dev/null || true)"
     fi
 
     printf '%b | 地区=%s | 白名单=%s条 | 黑名单=%s条%s' "$nft_state" "$geo_desc" "$wl_cnt" "$bl_cnt" "$drop_desc"
@@ -182,20 +198,21 @@ edge_show_bans_pretty() {
 
 # 顶部状态卡片
 _edge_print_dashboard() {
+    local source_dir="${GUARD_CONFIG_DIR:-/srv/ops}" runtime_dir="${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}"
     local phase_str="未渲染"
-    if [[ -f /srv/ops/edge-runtime/state/rollback.json ]]; then
+    if [[ -f $runtime_dir/state/rollback.json ]]; then
         phase_str="${C_YELLOW}回滚中${C_RESET}"
     elif edge_managed; then
         local mig_phase="unknown"
-        if [[ -f /srv/ops/edge-runtime/state/migration.json ]]; then
-            mig_phase="$(python3 -c 'import json; print(json.load(open("/srv/ops/edge-runtime/state/migration.json")).get("phase","unknown"))' 2>/dev/null || echo "unknown")"
+        if [[ -f $runtime_dir/state/migration.json ]]; then
+            mig_phase="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("phase","unknown"))' "$runtime_dir/state/migration.json" 2>/dev/null || echo "unknown")"
         fi
         if command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1; then
             phase_str="${C_GREEN}运行中 (${mig_phase})${C_RESET}"
         else
             phase_str="${C_YELLOW}已启用但内核表未加载 (${mig_phase})${C_RESET}"
         fi
-    elif [[ -d /srv/ops/edge-runtime ]]; then
+    elif [[ -d $runtime_dir ]]; then
         phase_str="${C_YELLOW}已渲染待启用${C_RESET}"
     fi
 
@@ -205,11 +222,11 @@ _edge_print_dashboard() {
     fi
 
     local wl_cnt=0 bl_cnt=0
-    if [[ -f /srv/ops/source-whitelist.conf ]]; then
-        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    if [[ -f $source_dir/source-whitelist.conf ]]; then
+        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$source_dir/source-whitelist.conf" 2>/dev/null || echo 0)"
     fi
-    if [[ -f /srv/ops/source-blacklist.conf ]]; then
-        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
+    if [[ -f $source_dir/source-blacklist.conf ]]; then
+        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$source_dir/source-blacklist.conf" 2>/dev/null || echo 0)"
     fi
 
     local auto_bl_desc="定时关"
@@ -231,8 +248,8 @@ _edge_print_dashboard() {
         fi
         printf '  VPSKit Shield : %s\n' "$shield_status"
     fi
-    if [[ -f /srv/ops/edge-runtime/state/upgrade.json ]] &&
-        grep -Eq '"status": "(failed|running)"' /srv/ops/edge-runtime/state/upgrade.json; then
+    if [[ -f $runtime_dir/state/upgrade.json ]] &&
+        grep -Eq '"status": "(failed|running)"' $runtime_dir/state/upgrade.json; then
         echo "  边缘升级 : 待续跑，可通过 [4] 重试或查看 --edge-audit。"
     fi
     if _edge_shield_enabled && [[ -f /etc/vpskit-shield/proxy.env ]]; then
@@ -315,10 +332,13 @@ _edge_menu_geo() {
 
 # 子面板 [2]: 白名单管理
 _edge_menu_wl() {
-    local w_choice="" target=""
+    local w_choice="" target="" scope_help="手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。"
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+        scope_help="白名单保护来源免于自动封禁。SSH 豁免仅覆盖发往本机 SSH 端口的新连接。"
+    fi
     while true; do
         ui_screen_header "主菜单 > 访问控制 > 白名单管理" \
-            "手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。" \
+            "$scope_help" \
             "vpskit --wl <list|add|edit|del>  |  vpskit --sync-whitelist"
         _edge_run_ui --wl list || true
         echo ""
@@ -366,8 +386,11 @@ _edge_menu_wl_add() {
 
     echo ""
     echo "  请选择白名单豁免范围："
-    echo "  [1] 仅豁免地区 451 限制 (scope=geo，推荐日常使用)"
-    echo "  [2] 同时豁免地区 451 + 公网 Web 新连接 Spamhaus DROP 情报拦截 (--exempt)"
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+        echo "  [1] 加入防误封名单    [2] 同时豁免 SSH 新连接 DROP"
+    else
+        echo "  [1] 仅地区 451    [2] 地区与 Web DROP    [3] 仅 SSH DROP"
+    fi
     prompt_input "选择豁免范围" "1" scope_choice
 
     prompt_input "有效天数（直接回车表示永久有效，输入正整数如 7 表示 7 天后自动撤权）" "" days_str
@@ -375,6 +398,7 @@ _edge_menu_wl_add() {
 
     local args=(--wl add "$src")
     [[ "$scope_choice" == "2" ]] && args+=(--exempt)
+    [[ "$scope_choice" == "3" ]] && args+=(--exempt --target ssh)
     if [[ -n "$days_str" ]]; then
         if ! [[ "$days_str" =~ ^[0-9]+$ ]] || (( days_str <= 0 )); then
             log_warn "有效天数必须为正整数，已取消添加。"
@@ -444,7 +468,10 @@ _edge_menu_wl_edit() {
     local src="" scope_choice="" duration="" note="" default_scope="1"
     [[ "$scope" == "scope=source-exempt" ]] && default_scope="2"
     prompt_input "新的 IP / CIDR / DDNS" "$old" src
-    prompt_input "豁免范围（1 仅地区 451，2 同时豁免 Web DROP）" "$default_scope" scope_choice
+    local scope_label="Web"
+    if [[ "$comment" == target=ssh* || "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then scope_label=SSH; fi
+    if [[ "$comment" == target=* ]]; then comment="${comment#target=* }"; [[ "$comment" != target=* ]] || comment=""; fi
+    prompt_input "豁免范围（1 普通，2 同时豁免 $scope_label DROP）" "$default_scope" scope_choice
     prompt_input "有效期（keep 保持当前，permanent 永久，或输入 1–365 天）" "keep" duration
     prompt_input "备注（回车保留，输入 - 清空）" "${comment#\# }" note
 
@@ -479,7 +506,7 @@ _edge_menu_upgrade_and_sync() {
             "在线无损升级 Fail2ban/nftables 规则，或手动同步白名单与 Spamhaus DROP 情报。" \
             "vpskit --edge-upgrade  |  vpskit --sync-whitelist  |  vpskit --sync-drop"
         echo "  [1] 在线升级边缘规则"
-        echo "  [2] 同步白名单与地区策略"
+        echo "  [2] 同步白名单与访问策略"
         echo "  [3] 更新 Spamhaus DROP 情报"
         echo "  [4] 一键全部同步"
         echo "  [0] 返回上级"
@@ -488,6 +515,9 @@ _edge_menu_upgrade_and_sync() {
         prompt_input "请选择操作" "0" s_choice
         case "$s_choice" in
             1)
+                if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+                    prompt_confirm_yes "确认更新现有 Guard 防护规则" || continue
+                fi
                 if _edge_run_ui --edge-upgrade; then
                     if _edge_shield_enabled; then
                         log_ok "边缘规则、Shield 与同步定时器已通过升级验证。"
@@ -795,6 +825,13 @@ edge_init_from_srv_wizard() {
 
     require_root
 
+    if [[ "${VPSKIT_GUARD_LAYOUT:-}" == standalone ]] && edge_managed; then
+        log_info "已检测到独立 Guard，保留原表。已有 Web 配置可使用 --upgrade。"
+        if [[ ! -f /srv/ops/edge.json ]] && prompt_confirm_yes "确认增量接入 Web-Edge"; then
+            edge_cli --edge-init "${pass_args[@]}"
+        fi
+        return
+    fi
     log_step "08-edge 新机初始化向导：自动探测 /srv、公网网卡与 IP 生成 edge.json"
 
     if edge_managed || (command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1); then
@@ -1187,6 +1224,10 @@ _edge_menu_bl() {
                         systemctl disable --now vpskit-blacklist-auto.timer && log_ok "已关闭 vpskit-blacklist-auto.timer。"
                     fi
                 elif prompt_confirm_yes "确认开启自动拉黑（每 10 分钟检查，7 天内累计 3 次封禁可永久拉黑单 IP）"; then
+                    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+                        _edge_enable_sync_timer vpskit-blacklist-auto.timer
+                        continue
+                    fi
                     install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.service" /etc/systemd/system/ &&
                         install -m 0644 "${VPSKIT_ROOT}/templates/edge/systemd/vpskit-blacklist-auto.timer" /etc/systemd/system/ &&
                         systemctl daemon-reload &&
@@ -1269,6 +1310,10 @@ _edge_menu_shield() {
 # 模块 08 交互式总入口（主菜单 [4] 访问控制）
 run_module_edge_menu() {
     require_root
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] || { host_is_uninitialized && ! edge_managed; }; then
+        guard_only_menu
+        return
+    fi
     while true; do
         _edge_print_dashboard
         printf '  %b[1]%b 黑名单管理\n' "$C_RED" "$C_RESET"
@@ -1290,9 +1335,101 @@ run_module_edge_menu() {
             4) _edge_menu_upgrade_and_sync ;;
             5) _edge_menu_diagnostics ;;
             6) _edge_menu_lifecycle ;;
-            7) _edge_menu_shield ;;
+            7) if _edge_shield_enabled; then _edge_menu_shield; else log_warn "未启用 Shield"; fi ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${e_choice}" ;;
+        esac
+    done
+}
+
+guard_backup_menu() {
+    local op="" archive=""
+    echo "  [1] 宿主机配置备份    [2] 恢复策略配置"
+    if cap_enabled host_guard; then
+        echo "  [3] 受控回滚防护    [4] 核验旧侧接管后收尾卸表    [5] 重新探测并初始化"
+    fi
+    prompt_input "请选择（0 返回）" 0 op
+    case "$op" in
+        1) prompt_input "归档路径" "vpskit-host-$(date +%Y%m%d-%H%M%S).tar.gz" archive
+           _edge_run_ui --backup-host "$archive" ;;
+        2) prompt_input "待恢复的 0600 归档路径" "" archive
+           if [[ -n "$archive" ]] && prompt_confirm_yes "确认覆盖主机策略"; then
+               _edge_run_ui --restore-host "$archive" && vpskit_load_capabilities
+           fi ;;
+        3|4|5)
+           cap_enabled host_guard || return 1
+           if prompt_confirm_yes "确认执行所选防护变更"; then
+               case "$op" in
+                   3) _edge_run_ui --edge-rollback ;;
+                   4) _edge_run_ui --edge-rollback --finish ;;
+                   5) _edge_run_ui --edge-init ;;
+               esac
+           fi ;;
+    esac
+}
+
+guard_only_menu() {
+    local state="${VPSKIT_HOST_ROOT:-/}" choice="" operation=""
+    state="${state%/}/var/lib/vpskit/guard/state"
+    if [[ -f "$state/rollback.json" ]] || grep -qsE '"phase"[[:space:]]*:[[:space:]]*"(installing|pending)"' "$state/migration.json" ||
+        grep -qsE '"status"[[:space:]]*:[[:space:]]*"(running|failed)"' "$state/upgrade.json"; then
+        log_warn "检测到未完成 Guard 事务。请核验 SSH 和当前防护状态。"
+        if [[ "$(host_profile)" != guard-only ]]; then
+            log_info "仅允许诊断或救援，请从原有防护入口恢复。"
+            return
+        fi
+        if [[ -f "$state/rollback.json" ]]; then
+            guard_backup_menu
+        elif prompt_confirm_yes "确认续跑迁移"; then
+            _edge_run_ui --edge-migrate --commit
+        fi
+        return
+    fi
+    case "$(host_profile)" in
+        guard-only) ;;
+        bootstrap-only|uninitialized) _profile_apply guard-only; return ;;
+        full|no-panel|legacy) log_info "本机已有完整边缘防护，保留原入口，不接管其他机器。"; return ;;
+        *) log_warn "安装冲突或 orphaned-guard，仅允许只读诊断与救援，请核验 host.json。"
+           echo "  [1] 诊断    [2] 解封当前 SSH 来源    [3] 从受信任归档恢复声明"
+           prompt_input "选择救援操作" 0 choice
+           case "$choice" in
+               1) _edge_run_ui --edge-diagnose ;;
+               2) firewall_unban_ip self ;;
+               3) prompt_input "归档路径" "" operation
+                  if [[ -n "$operation" ]] && prompt_confirm_yes "确认恢复主机声明"; then
+                      _edge_run_ui --restore-host "$operation" && vpskit_load_capabilities
+                  fi ;;
+           esac
+           return ;;
+    esac
+    while [[ "$(host_profile)" == guard-only ]]; do
+        echo "  独立 Host-Guard · $(_main_menu_edge_brief)"
+        echo "  [1] 新增防护能力"
+        echo "  [2] 更新现有防护规则"
+        echo "  [3] 检查与安全审计"
+        echo "  [4] 管理封禁与黑白名单"
+        echo "  [5] 宿主机配置备份与受控回滚"
+        echo "  [0] 返回"
+        prompt_input "请选择操作" 0 choice
+        case "$choice" in
+            1) echo "  [1] 业务节点 no-panel    [2] 全套 full    [3] 初始化或重探测 Host-Guard"
+               prompt_input "选择增量能力" 0 operation
+               case "$operation" in
+                   1) _profile_apply no-panel || true ;;
+                   2) _profile_apply full || true ;;
+                   3) if prompt_confirm_yes "确认重新探测 WAN 和 SSH 并发布"; then _edge_run_ui --edge-init || true; fi ;;
+               esac ;;
+            2) _edge_menu_upgrade_and_sync ;;
+            3) run_module_security_audit || true ;;
+            4) echo "  [1] 动态封禁与解封    [2] 黑名单    [3] 白名单"
+               prompt_input "选择管理项" 0 operation
+               case "$operation" in
+                   1) firewall_bans_interactive_menu ;;
+                   2) _edge_menu_bl ;;
+                   3) _edge_menu_wl ;;
+               esac ;;
+            5) guard_backup_menu || true ;;
+            0|q|Q) return 0 ;;
         esac
     done
 }

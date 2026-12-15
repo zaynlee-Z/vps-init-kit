@@ -215,6 +215,13 @@ run_module_edge_menu <<< $'7\n0'
         self.assertIn("未启用 Shield", output)
 
     def test_srv_templates_and_runbook(self):
+        host_manifest.write_manifest(
+            self.root, host_manifest.expand_profile("no-panel", stacks=["01-npmplus", "02-s-ui"]))
+        self.ports()
+        ports = self.edge.ops / "ports.env"
+        ports.write_text(ports.read_text() + "SUI_PANEL_PORT=54002\nSUI_SUB_LOCAL_PORT=54003\n"
+                         "SUI_REALITY_PORT=54004\nSUI_HY2_PORT=54005\nSUI_ANYTLS_PORT=54006\n"
+                         "SUI_ADMIN_USER=owner\n")
         self.run_shell("-ec", r'''
 VPSKIT_ROOT=$PWD
 source lib/capabilities.sh
@@ -231,7 +238,6 @@ log_ok() { :; }
 detect_network() { :; }
 _write_env_once() { cat >/dev/null; }
 _ensure_env_key() { :; }
-_srv_state() { cat > "$SRV_ROOT/README.md"; }
 tailscale() { return 1; }
 _render_stack_files
 _srv_compose compare 01-npmplus

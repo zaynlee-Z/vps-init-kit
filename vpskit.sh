@@ -139,6 +139,13 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --capabilities                             显示主机模式和能力（等同 --profile show）
   --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / custom
   --profile apply full|no-panel [--stacks CSV]   首次开荒并初始化选中栈，full 降级 no-panel 需交互 YES
+  --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
+  --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
+  --edge-init [--root DIR] [--wan IFACE]     按 host.json 探测拓扑，初始化独立 Guard 或 Web-Edge
+  --upgrade                                  只升级已声明的防护、管理绑定与片段，不升级系统和 Docker
+  --backup-host [output.tar.gz]              备份主机声明与独立 Guard 策略（0600）
+  --restore-host <archive>                   校验并恢复策略，之后用 --edge-init 重探测
+  --wl add IP --exempt [--target ssh|public-web]  独立 Guard 默认为 SSH，Web 默认为 public-web
   --profile apply bootstrap-only             仅系统开荒，确认后执行并写入 /etc/vpskit/host.json
                                               新机非交互需 -y --skip-ssh-confirm 并保留现有 SSH 端口
   --with-docker                              计划或应用时追加 Docker 与转发防护
@@ -305,6 +312,9 @@ parse_args() {
                 fi
                 ;;
             --capabilities) ACTION_MODE=profile; PROFILE_ACTION=show; shift ;;
+            --guard-layout)
+                [[ -n "${2:-}" ]] || die "--guard-layout 缺少参数"
+                PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
             --with-docker|--with-komari-agent|--with-bootstrap)
                 PROFILE_OPTIONS+=("$1"); shift ;;
             --stacks)
@@ -799,6 +809,7 @@ backup_and_migration_menu() {
         else
             ui_screen_header "主菜单 > 配置快照与回滚" "查看配置快照，或恢复上一次配置。" "vpskit --list-backups | --rollback"
         fi
+        host_is_managed_manifest && echo "  [h] 宿主机配置备份、恢复和受控回滚"
         printf '  %b[3]%b 查看快照与留存配额\n' "$C_YELLOW" "$C_RESET"
         _menu_allowed backup 4 && printf '  %b[4]%b 扫描并选择清理冗余\n' "$C_YELLOW" "$C_RESET"
         _menu_allowed backup 5 && printf '  %b[5]%b 预览可清理清单\n' "$C_CYAN" "$C_RESET"
@@ -811,6 +822,7 @@ backup_and_migration_menu() {
         case "$b_choice" in
             1) srv_backup_archive || log_warn "/srv 备份未完成，请查看上方错误。" ;;
             2) srv_restore_archive || log_warn "/srv 恢复未完成，请查看上方错误。" ;;
+            h|H) if host_is_managed_manifest; then guard_backup_menu; fi ;;
             3) backup_list_snapshots ;;
             4) backup_prune ;;
             5) backup_prune "" "" "" true ;;
@@ -883,6 +895,7 @@ toolbox_update_menu() {
             "从远程仓库拉取最新稳定代码并刷新 /usr/local/bin/vpskit 全局命令。" \
             "vpskit --self-update  |  vpskit --install-cli"
         printf '  %b[1]%b 拉取最新代码并刷新命令\n' "$C_GREEN" "$C_RESET"
+        echo "  [3] 按已声明能力升级防护与业务配置"
         printf '  %b[2]%b 仅注册全局命令 vpskit\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
@@ -891,6 +904,7 @@ toolbox_update_menu() {
         case "$u_choice" in
             1) self_update_toolbox || true ;;
             2) install_global_cli || true ;;
+            3) if prompt_confirm_yes "确认升级受管配置"; then _edge_run_ui --upgrade || true; fi ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${u_choice}" ;;
         esac
@@ -900,18 +914,18 @@ toolbox_update_menu() {
 # 主菜单顶部边缘安全速览（轻量纯本地读取，不暴露任何端口或 IP）
 _main_menu_edge_brief() {
     local edge_st="未启用" bl_cnt=0 wl_cnt=0
-    if [[ -f /srv/ops/edge-runtime/state/rollback.json ]]; then
+    if [[ -f $GUARD_RUNTIME_DIR/state/rollback.json ]]; then
         edge_st="回滚中"
     elif edge_managed; then
         edge_st="运行中"
-    elif [[ -d /srv/ops/edge-runtime ]]; then
+    elif [[ -d $GUARD_RUNTIME_DIR ]]; then
         edge_st="待启用"
     fi
-    if [[ -f /srv/ops/source-blacklist.conf ]]; then
-        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-blacklist.conf 2>/dev/null || echo 0)"
+    if [[ -f $GUARD_CONFIG_DIR/source-blacklist.conf ]]; then
+        bl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$GUARD_CONFIG_DIR/source-blacklist.conf" 2>/dev/null || echo 0)"
     fi
-    if [[ -f /srv/ops/source-whitelist.conf ]]; then
-        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' /srv/ops/source-whitelist.conf 2>/dev/null || echo 0)"
+    if [[ -f $GUARD_CONFIG_DIR/source-whitelist.conf ]]; then
+        wl_cnt="$(awk '{sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0 != "") c++} END {print c+0}' "$GUARD_CONFIG_DIR/source-whitelist.conf" 2>/dev/null || echo 0)"
     fi
     printf '边缘防护: %-8s 黑名单: %-6s 白名单: %s 条' "$edge_st" "${bl_cnt} 条" "$wl_cnt"
 }
@@ -928,7 +942,7 @@ run_interactive_menu() {
     while true; do
         local edge_brief
         edge_brief="防火墙: ${FIREWALL_BACKEND:-ufw}"
-        if cap_enabled web_edge; then edge_brief="$(_main_menu_edge_brief)"; fi
+        if cap_enabled host_guard; then edge_brief="$(_main_menu_edge_brief)"; fi
         echo ""
         printf '%b╔══════════════════════════════════════════════════════════════════╗%b\n' "$C_CYAN" "$C_RESET"
         printf '%b║     vps-init-kit v%-6s | %s 运维与安全工具箱   ║%b\n' "$C_CYAN" "$VPSKIT_VERSION" "$(_host_label)" "$C_RESET"
@@ -948,7 +962,7 @@ run_interactive_menu() {
         fi
         _menu_allowed main 2 && printf '  %b[2]%b 异常处置         %b24h 异常排行、强拉黑、解封与加白%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[3]%b 实时监控         %b实时追踪入站请求与拦截事件%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        _menu_allowed main 4 && printf '  %b[4]%b 访问控制         %b黑名单、白名单、地区策略与边缘规则%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        _menu_allowed main 4 && printf '  %b[4]%b 访问控制         %b黑白名单与防护规则%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""
         printf '  %b主机与业务%b\n' "$C_BOLD" "$C_RESET"
         if _menu_allowed main 5; then
@@ -1036,7 +1050,7 @@ main() {
     os_detect_platform
     [[ "$OS_ID:$OS_MAJOR_VERSION" != centos:7 ]] || die "$(os_tier_reason)"
     # Offline Edge previews must use the same root for the shell gate and Python.
-    if [[ "${1:-}" == --edge-render || "${1:-}" == --edge-init-from-srv ]]; then
+    if [[ "${1:-}" == --edge-* || "${1:-}" =~ ^--(wl|bl|site|geo|upgrade|sync-drop|sync-whitelist|backup-host|restore-host)$ ]]; then
         local -a args=("$@")
         local i preview_root=""
         for ((i=1; i<${#args[@]}; i++)); do
@@ -1056,7 +1070,7 @@ main() {
     fi
     vpskit_load_capabilities || die "无法安全解析 host.json，已停止。"
     case "${1:-}" in
-        --shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
+        --upgrade|--backup-host|--restore-host|--shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
             _check_host_action "$1" ;;
     esac
     case "${1:-}" in
@@ -1091,7 +1105,7 @@ main() {
             edge_init_from_srv_wizard "$@"
             return
             ;;
-        --edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
+        --upgrade|--backup-host|--restore-host|--edge-init|--edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
             trap - ERR
             edge_cli "$@"
             return
