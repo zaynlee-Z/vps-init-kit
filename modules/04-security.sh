@@ -220,6 +220,9 @@ _ssh_apply_listener_config() {
     _render_sshd_hardening "$target_port" "$SSH_JUMP_USER" "$@" > "$SSH_TX_DIR/sshd.conf" || return 1
     write_file_idempotent /etc/ssh/sshd_config.d/00-vpskit-hardening.conf 0600 --ok-if-unchanged \
         < "$SSH_TX_DIR/sshd.conf" || return 1
+    if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
+        os_selinux_restorecon /etc/ssh/sshd_config.d/00-vpskit-hardening.conf || return 1
+    fi
     if ! sshd -t || ! _check_ssh_effective_policy "$target_port" "$SSH_JUMP_USER"; then
         log_err "sshd 语法或有效策略预检未通过。"
         return 1
@@ -680,8 +683,8 @@ _setup_ssh_jump_user() {
     fi
     _setup_ssh_root_rescue "$target_user" "$user_home/.ssh/authorized_keys" || return 1
     if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
-        restorecon -RF "$user_home/.ssh" || return 1
-        [[ ! -d /root/.ssh ]] || restorecon -RF /root/.ssh || return 1
+        os_selinux_restorecon "$user_home/.ssh" || return 1
+        [[ ! -d /root/.ssh ]] || os_selinux_restorecon /root/.ssh || return 1
     fi
     SSH_PREVIOUS_JUMP_USER="$old_user"
     SSH_JUMP_USER="$target_user"
@@ -766,6 +769,9 @@ ssh_rename_jump_user() (
     config_tmp="$(mktemp)"
     _render_sshd_hardening "$port" "$new_name" > "$config_tmp"
     install -m 0600 "$config_tmp" /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
+    if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
+        os_selinux_restorecon /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
+    fi
     sshd -t
     _check_ssh_effective_policy "$port" "$new_name"
     systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}"

@@ -47,7 +47,13 @@ run_module_status() {
     if ! _status_cap firewall; then
         ufw_status="$disabled"
     elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
-        if os_firewall_is_active; then ufw_status=已激活; else ufw_status=未激活; fi
+        if os_firewall_is_active; then
+            local log_denied
+            log_denied="$(firewall-cmd --get-log-denied 2>/dev/null)" || log_denied=未知
+            ufw_status="已激活 (LogDenied=${log_denied})"
+        else
+            ufw_status=未激活
+        fi
     elif command -v ufw >/dev/null 2>&1; then
         if ! LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
             ufw_status="${C_RED}未激活${C_RESET}"
@@ -67,8 +73,10 @@ run_module_status() {
     elif command -v fail2ban-client >/dev/null 2>&1; then
         if systemctl is-active --quiet fail2ban 2>/dev/null; then
             local jail count active_jails=0 total_banned=0 jail_summary=""
+            local scan_backend="${FIREWALL_BACKEND:-ufw}"
             for jail in sshd sshd-intrusion npmplus-scan npmplus-guard npmplus-tls-scan npmplus-auth-scan \
-                sui-reality-scan ufw-trap-scan ufw-port-scan ufw-udp-scan npmplus-slow-scan vpskit-recidive; do
+                sui-reality-scan "${scan_backend}-trap-scan" "${scan_backend}-port-scan" "${scan_backend}-udp-scan" \
+                npmplus-slow-scan vpskit-recidive; do
                 if [[ "$jail" == sui-reality-scan ]] && declare -F stack_enabled >/dev/null && ! stack_enabled 02-s-ui; then continue; fi
                 if ! _status_cap web_edge; then
                     if [[ "$jail" != sshd ]] && ! _status_cap host_guard; then continue; fi
@@ -210,6 +218,13 @@ run_module_security_audit() {
         if os_firewall_is_active; then
             _audit_pass "firewalld 防火墙处于激活状态"
             active=true
+            local denied
+            denied="$(firewall-cmd --get-log-denied 2>/dev/null)" || denied=未知
+            if [[ "$denied" == all || "$denied" == unicast ]]; then
+                _audit_pass "firewalld LogDenied=${denied}"
+            elif _status_cap host_guard; then
+                _audit_fail "firewalld LogDenied=${denied}，Host-Guard 需要 unicast 或 all（可通过防护升级恢复）"
+            fi
         else
             _audit_fail "firewalld 防火墙未启用！"
         fi
@@ -220,7 +235,30 @@ run_module_security_audit() {
     else
         _audit_fail "UFW 防火墙未启用！"
     fi
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] && ! _status_cap docker_firewall; then
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        local port
+        if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
+            _audit_pass "SELinux Enforcing"
+            for port in "${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}"; do
+                [[ "$port" != 22 ]] || continue
+                if os_selinux_check_ssh_port "$port"; then
+                    _audit_pass "SELinux ssh_port_t 已覆盖 ${port}/tcp"
+                else
+                    _audit_fail "无法确认 SELinux ssh_port_t 已覆盖 ${port}/tcp（semanage port -l）"
+                fi
+            done
+        else
+            _audit_warn "SELinux 当前模式为 ${SELINUX_MODE:-disabled}"
+        fi
+    fi
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]] && ! _status_cap docker_firewall; then
+        if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
+            { command -v docker >/dev/null && docker info >/dev/null 2>&1; }; then
+            _audit_warn "检测到运行中的未纳管 Docker，请核验 firewalld + Docker 转发隔离与公网端口。"
+        elif [[ "${VPSKIT_HOST_PROFILE:-}" != guard-only ]]; then
+            _audit_skip "DOCKER-USER 未启用（按当前模式）"
+        fi
+    elif [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] && ! _status_cap docker_firewall; then
         _audit_skip "DOCKER-USER 未纳管"
     elif ! _status_cap docker_firewall; then
         if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
@@ -679,7 +717,7 @@ _audit_ssh_fail2ban_whitelist() {
         return
     fi
     # Compare network coverage, accepting canonical host/CIDR and wider rescue nets.
-    missing="$(python3 - "$expected" "$actual" <<'PY'
+    missing="$("${VPSKIT_PYTHON:-python3}" - "$expected" "$actual" <<'PY'
 import ipaddress as ip
 import re
 import sys
@@ -711,11 +749,11 @@ PY
 # ==============================================================================
 # 实时入站请求与安全事件监控 (vpskit --live)
 # 仅从进入时刻起捕获新事件 (-n 0 / --tail 0)，覆盖 SSH / NPMplus / s-ui /
-# Fail2ban / UFW / CPA / DERP 及可选 Docker 容器，自动脱敏凭据。
+# Fail2ban / 防火墙 / CPA / DERP 及可选 Docker 容器，自动脱敏凭据。
 # ==============================================================================
 live_inbound_run() {
     require_root
-    command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
+    command -v "${VPSKIT_PYTHON:-python3}" >/dev/null 2>&1 || die "实时入站监控需要 Python 3.10+。"
     if ! _status_cap web_edge && [[ " $* " != *" --sources "* ]]; then
         set -- --sources ssh,f2b,fw "$@"
     fi
@@ -724,7 +762,7 @@ live_inbound_run() {
 
 live_inbound_menu() {
     require_root
-    command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
+    command -v "${VPSKIT_PYTHON:-python3}" >/dev/null 2>&1 || die "实时入站监控需要 Python 3.10+。"
     if ! _status_cap web_edge; then
         live_inbound_run --sources ssh,f2b,fw || true
         return 0

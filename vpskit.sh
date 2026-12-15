@@ -142,6 +142,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
   --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
   --edge-init [--root DIR] [--wan IFACE]     按 host.json 探测拓扑，初始化独立 Guard 或 Web-Edge
+                                              EL 9/10 独立 Guard 使用 firewalld 与内核拒绝日志
+                                              可设置 VPSKIT_PYTHON 指向 Python 3.10+ 解释器
   --upgrade                                  只升级已声明的防护、管理绑定与片段，不升级系统和 Docker
   --backup-host [output.tar.gz]              备份主机声明与独立 Guard 策略（0600）
   --restore-host <archive>                   校验并恢复策略，之后用 --edge-init 重探测
@@ -237,6 +239,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --ssh-user-manage                        SSH 用户与密码管理菜单
   --ssh-rollback                           立即回滚当前待确认的 SSH 加固事务（默认 180 秒自动回滚）
   --audit                                   运行深度安全与 /srv 架构合规审计（检测野生监听进程、双栈防绕过、权限与内网 IP）
+                                            EL 检查 firewalld、LogDenied 和 SELinux
                                             审计出现 FAIL 时退出码为 1
   --allow-docker-port <port[/tcp|/udp]>     通过 UFW 放行 Docker 容器内部目标端口公网访问 (如 80/tcp)
   --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行

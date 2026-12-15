@@ -614,15 +614,22 @@ def validate_feed(raw, v, protected, previous=None, floor=None):
     )
 
 
-def parse_bans(raw, jail):
+def parse_bans(raw, jail, *, allow_permanent=False):
     records = []
     stamp = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
     for line in raw.splitlines():
         if not line.strip():
             continue
-        m = re.fullmatch(rf"\s*(\S+)\s+({stamp})\s+\+\s+(\d+)\s+=\s+({stamp})\s*", line)
+        duration = r"(?:\d+|-1)" if allow_permanent else r"\d+"
+        end = rf"(?:{stamp}|-1|never)" if allow_permanent else stamp
+        m = re.fullmatch(rf"\s*(\S+)\s+({stamp})\s+\+\s+({duration})\s+=\s+({end})\s*", line)
         require(m, f"{jail}: unrecognized/permanent ticket; keep old action")
         addr, start, duration, end = m.groups()
+        addr = str(ip.ip_address(addr))
+        if duration == "-1":
+            records.append(dict(jail=jail, ip=addr, start=start, end=end, expiry=-1))
+            continue
+        require(re.fullmatch(stamp, end), f"{jail}: missing ticket expiry")
         # Fail2ban formats in the daemon's local timezone. Resolve DST folds
         # against the reported duration; reject an ambiguous wall clock.
         a, b = map(parse_iso_utc, (start, end))
@@ -634,7 +641,7 @@ def parse_bans(raw, jail):
         }
         require(len(ends) == 1, "ambiguous ban expiry; check fail2ban TZ")
         records.append(
-            dict(jail=jail, ip=str(ip.ip_address(addr)), start=start, end=end, expiry=int(ends.pop()))
+            dict(jail=jail, ip=addr, start=start, end=end, expiry=int(ends.pop()))
         )
     return records
 

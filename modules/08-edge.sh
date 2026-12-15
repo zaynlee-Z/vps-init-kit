@@ -566,10 +566,12 @@ edge_menu_troubleshoot() {
         caller_ip="$(firewall_detect_caller_ip)"
     fi
     local hours="24"
+    local firewall="UFW"
+    [[ "${FIREWALL_BACKEND:-ufw}" != firewalld ]] || firewall=firewalld
     local t_choice="" pick="" days="" target_ip="" hours_in=""
     while true; do
         ui_screen_header "主菜单 > 异常处置" \
-            "汇总 SSH / NPM / TLS / UFW / Reality 异常来源，支持按编号强制拉黑、一键解封或加入白名单。" \
+            "汇总 SSH / NPM / TLS / ${firewall} / Reality 异常来源，支持按编号强制拉黑、一键解封或加入白名单。" \
             "vpskit --anomalies --hours ${hours}  |  vpskit --diagnose <IP>"
 
         local anom_json=""
@@ -577,7 +579,7 @@ edge_menu_troubleshoot() {
         anom_json="$(edge_cli --edge-anomalies --hours "$hours" --json 2>&1 || true)"
         if [[ "$anom_json" == \{* ]]; then
             # 原子化渲染本次快照并提取编号索引，确保展示编号与处置目标 100% 一致
-            python3 - "$anom_json" <<'PY'
+            "${VPSKIT_PYTHON:-python3}" - "$anom_json" "$firewall" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
 hours = data.get("hours", 24)
@@ -585,8 +587,8 @@ cats = data.get("categories") or {}
 ip_rows = data.get("ip_rows") or []
 subnets = data.get("subnets") or []
 cat_labels = {
-    "fw": "UFW 随机端口扫段",
-    "fw_trap": "UFW 高危诱饵端口",
+    "fw": f"{sys.argv[2]} 随机端口扫段",
+    "fw_trap": f"{sys.argv[2]} 高危诱饵端口",
     "tls": "NPM 443 TLS 拒绝",
     "npm444": "NPM 444 护栏断连",
     "npm400": "NPM 400 畸形协议",

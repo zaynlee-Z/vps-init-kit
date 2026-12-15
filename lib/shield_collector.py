@@ -17,10 +17,8 @@ import time
 import zlib
 
 from edge_access_log import log_rotations, parse_access_log, safe_npm_files
-from edge_runtime import (
-    NPM_PROTOCOL_LOG, SSH_INTRUSION_LOG, SSH_PEER_LOG, SSH_PROBE_LOG, SUI_PEER_LOG,
-    UFW_SCAN_LOG,
-)
+from edge_runtime import NPM_PROTOCOL_LOG, SSH_INTRUSION_LOG, SSH_PEER_LOG, SSH_PROBE_LOG, SUI_PEER_LOG
+from guard_engine import parse_firewall_log
 from py_compat import async_timeout, parse_iso_utc
 from shield_store import Cursor, Event, address
 
@@ -135,10 +133,10 @@ def parse_event(source, line, ts=None, *, zone=timezone.utc, country_lookup=None
                     ts = int((parsed.replace(year=current.year - 1) if parsed > current else parsed).timestamp())
                 line = m["message"]
             if source == "ufw":
-                m = UFW_SCAN_LOG.search(line)
-                if not m or not 1 <= int(m["port"]) <= 65535 or int(m["port"]) in (80, 443, 123, 41641):
+                firewall = parse_firewall_log(line)
+                if not firewall or firewall.backend != "ufw" or not firewall.scan:
                     return None
-                event = Event(ts, m["ip"], source, "firewall", reason="port_scan", blocked=True)
+                event = Event(ts, firewall.source, source, "firewall", reason="port_scan", blocked=True)
             elif source == "sshd":
                 if m := SSH_ACCEPTED.match(line):
                     event = Event(ts, m[1], source, "ssh", reason="accepted")

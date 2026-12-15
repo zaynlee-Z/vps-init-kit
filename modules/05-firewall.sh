@@ -357,6 +357,9 @@ bantime.increment = true
 bantime.factor = 2
 bantime.maxtime = ${F2B_BANTIME_MAX:-4w}
 EOF
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        os_selinux_restorecon /etc/fail2ban/jail.d/00-vpskit-sshd.local || return 1
+    fi
 
     systemctl enable fail2ban >/dev/null 2>&1 || true
     systemctl restart fail2ban || return 1

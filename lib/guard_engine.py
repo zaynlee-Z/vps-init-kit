@@ -26,13 +26,61 @@ JAILS = {
     "vpskit-recidive": "recidive",
     "sshd": "ssh",
     "sshd-intrusion": "recidive",
+    "firewalld-port-scan": "portscan",
+    "firewalld-udp-scan": "portscan",
+    "firewalld-trap-scan": "recidive",
 }
 HOST_JAILS = ("sshd", "sshd-intrusion", "ufw-port-scan", "ufw-udp-scan", "ufw-trap-scan", "vpskit-recidive")
+FIREWALLD_JAILS = tuple(name.replace("ufw-", "firewalld-") for name in HOST_JAILS)
+UFW_JAILS = {name: kind for name, kind in JAILS.items() if not name.startswith("firewalld-")}
 HOST_KINDS = ("ssh", "portscan", "recidive")
 TIMERS = ("vpskit-whitelist-sync.timer", "vpskit-drop-sync.timer", "vpskit-blacklist-auto.timer")
 FEATURES = ("drop", "blacklist", "whitelist", "portscan", "recidive", "auto_blacklist")
 POLICIES = ("guard.json", "source-whitelist.conf", "source-blacklist.conf")
 SERVICE = "vpskit-edge-nft.service"
+TRAP_PORTS = {21, 22, 23, 25, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017}
+FIREWALL_LOG = re.compile(
+    r"^\s*(?:(?:\d{4}-\d\d-\d\dT\S+|[A-Z][a-z]{2}\s+\d+\s+\d\d:\d\d:\d\d)\s+)?"
+    r"(?:(?:[\w.-]+\s+)?kernel:\s+)?(?:\[\s*\d+(?:\.\d+)?\]\s+)?"
+    r"(?:(?P<ufw>\[UFW(?:6?\s+DOCKER)?\s+BLOCK\])|"
+    r"(?P<firewalld>FINAL_REJECT:|STATE_INVALID_DROP:|filter_[\w.-]+_(?:REJECT|DROP):))"
+    r"\s+IN=(?P<interface>\S+)\s+(?:\S+\s+)*?SRC=(?P<source>[\da-fA-F:.]+)\s+"
+    r"(?:\S+\s+)*?PROTO=(?P<protocol>TCP|UDP)\s+(?:\S+\s+)*?DPT=(?P<port>[0-9]{1,5})(?=\s|$)"
+)
+
+
+@dataclass(frozen=True)
+class FirewallEvent:
+    backend: str
+    prefix: str
+    interface: str
+    source: str
+    protocol: str
+    port: int
+
+    @property
+    def scan(self):
+        return self.port not in (80, 443, 123) and (
+            self.port != 41641 or self.protocol == "TCP" and self.backend == "firewalld")
+
+    @property
+    def trap(self):
+        return self.protocol == "TCP" and self.port in TRAP_PORTS
+
+
+def parse_firewall_log(line):
+    match = FIREWALL_LOG.match(line)
+    if not match:
+        return None
+    port = int(match["port"])
+    if not 1 <= port <= 65535:
+        return None
+    try:
+        source = str(ip.ip_address(match["source"]))
+    except ValueError:
+        return None
+    backend = "ufw" if match["ufw"] else "firewalld"
+    return FirewallEvent(backend, match[backend], match["interface"], source, match["protocol"], port)
 
 
 class Evidence(str, Enum):
@@ -103,23 +151,34 @@ class GuardPlan:
         geoip = web and caps.get("geoip", True)
         stacks, shield = host_manifest.runtime_selection(root) if web else ([], False)
         sui = web and (stacks is None or "02-s-ui" in stacks)
-        names = tuple(n for n in JAILS if sui or JAILS[n] != "proxy") if web else HOST_JAILS
-        kinds = tuple(dict.fromkeys(JAILS[n] for n in names)) if web else HOST_KINDS
-        timers = TIMERS + (("vpskit-npmplus-logrotate.timer",) if web else ())
         backend = "ufw"
         release = root / "etc/os-release"
         if not web and release.is_file() and re.search(
-                r'(?m)^ID="?((alma|rocky|centos|rhel|oracle|fedora)\w*|ol)"?$', release.read_text()):
+                r"""(?m)^ID=["']?(?:almalinux|rocky|centos)["']?$""", release.read_text()):
             backend = "firewalld"
+        host_jails = FIREWALLD_JAILS if backend == "firewalld" else HOST_JAILS
+        names = tuple(n for n in UFW_JAILS if sui or JAILS[n] != "proxy") if web else host_jails
+        kinds = tuple(dict.fromkeys(JAILS[n] for n in names)) if web else HOST_KINDS
+        timers = TIMERS + (("vpskit-npmplus-logrotate.timer",) if web else ())
         return cls(layout, web, geoip, sui, shield, backend, names, kinds, timers,
                    GuardPaths.build(root, layout, web, geoip))
 
     def host_only(self, root):
         require(self.layout == "standalone", "only standalone layout can retain the host plan")
-        return replace(self, web=False, geoip=False, sui=False, shield=False, jails=HOST_JAILS,
+        jails = FIREWALLD_JAILS if self.firewall_backend == "firewalld" else HOST_JAILS
+        return replace(self, web=False, geoip=False, sui=False, shield=False, jails=jails,
                        ban_kinds=HOST_KINDS, timers=TIMERS, paths=GuardPaths.build(root, self.layout, False, False))
 
     def units(self, etc):
+        python = os.environ.get("VPSKIT_PYTHON")
+        environment = b""
+        if python and python != "/usr/bin/python3":
+            require(Path(python).is_absolute() and not re.search(r"[\x00-\x1f\x7f]", python),
+                    "invalid VPSKIT_PYTHON path")
+            value = "VPSKIT_PYTHON=" + python
+            if not re.fullmatch(r"[A-Za-z0-9_./+=-]+", value):
+                value = '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+            environment = f"Environment={value}\n".encode()
         units = [SERVICE]
         for timer in self.timers:
             units.extend((timer, timer.replace(".timer", ".service")))
@@ -128,6 +187,10 @@ class GuardPlan:
             data = (TPL / "systemd" / name).read_bytes()
             if not self.web:
                 data = data.replace(b" docker.service", b"")
+            if self.firewall_backend == "firewalld":
+                data = data.replace(b" ufw.service", b" firewalld.service")
+            if environment and name.endswith(".service"):
+                data = data.replace(b"[Service]\n", b"[Service]\n" + environment, 1)
             result[etc / "systemd/system" / name] = data
         return result
 
@@ -196,12 +259,20 @@ def probe_nft_features(run_fn):
     return result
 
 
+def firewalld_log_denied(command):
+    require(command("firewall-cmd", "--state").strip() == "running", "firewalld inactive")
+    mode = command("firewall-cmd", "--get-log-denied").strip()
+    require(mode in ("all", "unicast", "off", "broadcast", "multicast"), "unknown firewalld LogDenied")
+    return mode
+
+
 def check_logging(plan, command, *, enable=False):
     if plan.firewall_backend == "firewalld":
-        if command("firewall-cmd", "--get-log-denied").strip() in ("all", "unicast"):
-            return
-        require(enable, "firewalld LogDenied is off")
-        command("firewall-cmd", "--set-log-denied=unicast")
+        mode = firewalld_log_denied(command)
+        if mode not in ("all", "unicast") and enable:
+            command("firewall-cmd", "--set-log-denied=unicast")
+            mode = firewalld_log_denied(command)
+        require(mode in ("all", "unicast"), f"firewalld LogDenied is {mode}; expected all or unicast")
         return
     status = command("ufw", "status", "verbose")
     require("Status: active" in status, "UFW inactive")

@@ -36,7 +36,7 @@ _os_read_release() {
 
 _os_find_python() {
     local candidate
-    for candidate in "${VPSKIT_PYTHON:-}" /usr/bin/python3.12 /usr/bin/python3.11 python3; do
+    for candidate in "${VPSKIT_PYTHON:-}" /usr/bin/python3 /usr/bin/python3.12 /usr/bin/python3.11 python3; do
         [[ -n "$candidate" ]] || continue
         if [[ "$candidate" != */* ]]; then
             candidate="$(command -v -- "$candidate" 2>/dev/null)" || continue
@@ -205,14 +205,17 @@ pkg_cleanup() {
 
 _os_valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 
-os_selinux_register_ssh_port() {
-    local port="$1" inventory label
-    [[ "${SELINUX_MODE:-disabled}" == enforcing ]] || return 0
-    _os_valid_port "$port" || return 1
-    command -v semanage >/dev/null || pkg_install policycoreutils-python-utils || return 1
+os_selinux_restorecon() {
+    [[ "${OS_FAMILY:-}" != debian && "${SELINUX_MODE:-disabled}" == enforcing ]] || return 0
+    command -v restorecon >/dev/null || return 0
+    restorecon -RF "$@"
+}
+
+_os_selinux_tcp_port_type() {
+    local port="$1" inventory
     inventory="$(LC_ALL=C semanage port -l)" || return 1
     # Generic ranges are defaults, not service reservations. Never relabel a service.
-    label="$(awk -v port="$port" '
+    awk -v port="$port" '
         $2=="tcp" && $1 !~ /^(unreserved_port_t|reserved_port_t|port_t|ephemeral_port_t)$/ {
             for(i=3;i<=NF;i++) {
                 gsub(/,/, "", $i)
@@ -224,7 +227,24 @@ os_selinux_register_ssh_port() {
             }
         }
         END {if (ssh) print "ssh_port_t"}
-    ' <<< "$inventory")" || return 1
+    ' <<< "$inventory"
+}
+
+os_selinux_check_ssh_port() {
+    local port="$1" label
+    _os_valid_port "$port" || return 1
+    [[ "$port" != 22 ]] || return 0
+    command -v semanage >/dev/null || return 1
+    label="$(_os_selinux_tcp_port_type "$port")" || return 1
+    [[ "$label" == ssh_port_t ]]
+}
+
+os_selinux_register_ssh_port() {
+    local port="$1" label
+    [[ "${SELINUX_MODE:-disabled}" == enforcing ]] || return 0
+    _os_valid_port "$port" || return 1
+    command -v semanage >/dev/null || pkg_install policycoreutils-python-utils || return 1
+    label="$(_os_selinux_tcp_port_type "$port")" || return 1
     case "$label" in
         ssh_port_t) return 0 ;;
         "") ;;

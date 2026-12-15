@@ -28,6 +28,7 @@ import time
 
 from py_compat import async_timeout
 from edge_access_log import NPM_LOG_DIR, discover_npm_logs, parse_access_log
+from guard_engine import GuardPlan, parse_firewall_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 REDACT_PATTERNS = (
@@ -78,6 +79,7 @@ SSH_DENY_RE = re.compile(
 F2B_KEEP_RE = re.compile(r"\b(?:Found|Ban|Unban|Restore Ban|Already banned|WARNING|ERROR)\b")
 F2B_DENY_RE = re.compile(r"\b(?:Ban|Restore Ban|ERROR)\b")
 FW_KEEP_RE = re.compile(r"(?:\[UFW\s+|\bIN=\S+.*\bSRC=|\bVPSKIT)")
+FW_DENY_RE = re.compile(r"(?:\[UFW(?:6?\s+DOCKER)?\s+BLOCK\]|\bVPSKIT\b.*\b(?:DROP|BLOCK)\b)")
 SUI_DENY_RE = re.compile(
     r"(?:ERROR|REALITY:\s+processed invalid connection|\breject(?:ed)?\b|handshake.*(?:fail|invalid|eof)|unauthorized|forbidden)",
     re.IGNORECASE,
@@ -244,7 +246,10 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
         return None
 
     if raw_mode:
-        is_deny = bool(GENERIC_DENY_RE.search(text))
+        if source == "fw":
+            is_deny = bool(parse_firewall_log(text) or FW_DENY_RE.search(text))
+        else:
+            is_deny = bool(GENERIC_DENY_RE.search(text))
         return FormattedEvent(
             source=source,
             severity="deny" if is_deny else "info",
@@ -299,14 +304,19 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
         return FormattedEvent("f2b", "deny" if is_deny else "warn", "F2B ", peer, text, is_deny)
 
     if source == "fw":
+        event = parse_firewall_log(text)
+        if event:
+            summary = f"in={event.interface} proto={event.protocol} dpt={event.port}"
+            if event.backend == "firewalld":
+                summary += f" {event.prefix.rstrip(':')}"
+            return FormattedEvent("fw", "deny", "DROP", event.source, summary, True)
         if not FW_KEEP_RE.search(text):
             return None
         src = _extract_kv(text, "SRC") or extract_ip(text)
         proto = _extract_kv(text, "PROTO") or "?"
         dpt = _extract_kv(text, "DPT") or "?"
         iface = _extract_kv(text, "IN") or "?"
-        action = "BLOCK" if "BLOCK" in text or "DROP" in text else "FW"
-        is_deny = action in ("BLOCK", "DROP") or "BLOCK" in text
+        is_deny = bool(FW_DENY_RE.search(text))
         summary = f"in={iface} proto={proto} dpt={dpt}"
         if "UFW AUDIT" in text:
             summary = f"{summary} (audit)"
@@ -397,6 +407,7 @@ def parse_source_selection(raw: str | None, *, root=Path("/")) -> list[str]:
         "s-ui": "sui",
         "fail2ban": "f2b",
         "ufw": "fw",
+        "firewalld": "fw",
         "firewall": "fw",
         "nft": "fw",
         "derper": "derp",
@@ -469,7 +480,8 @@ def discover_sources(
                 skipped.append("f2b(未检测到日志)")
         elif name == "fw":
             if has_journalctl:
-                active.append(SourceSpec("fw", ("journalctl", "-k", "-f", "-n", "0", "-o", "short-iso"), "kernel/UFW 日志"))
+                backend = "firewalld" if host_only and GuardPlan.resolve(root).firewall_backend == "firewalld" else "UFW"
+                active.append(SourceSpec("fw", ("journalctl", "-k", "-f", "-n", "0", "-o", "short-iso"), f"kernel/{backend} 日志"))
             else:
                 skipped.append("fw(无 journalctl)")
         elif name == "cpa":

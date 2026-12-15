@@ -87,7 +87,7 @@ ACTIVE_SOCK = "/run/vpskit-edge-active.sock"
 NPM_MAIN_CONF = "/usr/local/nginx/conf/nginx.conf"
 LEGACY_ACTIVE_SOCK = "/tmp/vpskit-edge-active.sock"
 CANDIDATE_SOCK = "/tmp/vpskit-edge-candidate.sock"
-JAILS = guard.JAILS
+JAILS = guard.UFW_JAILS
 BAN_KINDS = tuple(dict.fromkeys(JAILS.values()))
 BOOT = "observation"
 PROBE_POOL = (
@@ -132,12 +132,7 @@ FILES.update(
 )
 
 
-TRAP_PORTS = {21, 22, 23, 25, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017}
 MALICIOUS_TAGS = {"fw", "fw_trap", "tls", "npm444", "npm400", "ssh", "ssh_intrusion", "reality", "f2b"}
-UFW_SCAN_LOG = re.compile(
-    r"\[UFW(?:6?\s+DOCKER)?\s+BLOCK\]\s+.*\bSRC=(?P<ip>\S+)"
-    r"\s+.*\bPROTO=(?P<protocol>TCP|UDP)\b.*\bDPT=(?P<port>\d+)\b"
-)
 SSH_INTRUSION_LOG = re.compile(
     r"Invalid user|not allowed|ROOT LOGIN REFUSED|Failed (?:password|keyboard-interactive)|authentication failure",
     re.I,
@@ -163,6 +158,10 @@ REPEAT_BAN_NOTE = "auto:repeat-ban("
 
 def in_networks(addr, nets):
     return any(addr in net for net in nets)
+
+
+def ticket_covers(actual, expected):
+    return actual == -1 or expected != -1 and actual >= expected - 2
 
 
 def run(*args, data=None, timeout=90):
@@ -433,7 +432,7 @@ def whitelist_source(source):
 
 def managed_jails(root):
     if host_manifest.resolve_host(root).get("profile") == "guard-only":
-        return {name: JAILS[name] for name in guard.HOST_JAILS}
+        return {name: guard.JAILS[name] for name in guard.GuardPlan.resolve(root).jails}
     ids, _ = host_manifest.runtime_selection(root)
     if ids is None or "02-s-ui" in ids:
         return JAILS
@@ -468,7 +467,7 @@ class Edge:
         return self.plan.shield if self.standalone else host_manifest.runtime_selection(self.root)[1]
 
     def jails(self):
-        return {name: JAILS[name] for name in self.plan.jails} if self.standalone else managed_jails(self.root)
+        return {name: guard.JAILS[name] for name in self.plan.jails} if self.standalone else managed_jails(self.root)
 
     def _nft(self, batch, check=False):
         if self.offline:
@@ -619,7 +618,11 @@ class Edge:
     def host_overlay(self):
         jail = (FB / "jail-vpskit-edge.local").read_text()
         sections = {m[1]: m[0] for m in re.finditer(r"(?ms)^\[([^\]]+)\].*?(?=^\[|\Z)", jail)}
-        data = sections["DEFAULT"] + "".join(sections[name] for name in self.plan.jails)
+        # Reuse the scan thresholds and protection settings with the backend's native filters.
+        data = sections["DEFAULT"]
+        for name in self.plan.jails:
+            template = name.replace("firewalld-", "ufw-", 1)
+            data += sections[template].replace(template, name)
         fb = self.etc / "fail2ban"
         files = {
             fb / "jail.d/99-vpskit-edge.local": data.encode(),
@@ -630,11 +633,17 @@ class Edge:
         }
         for name in self.plan.jails:
             if name != "sshd":
-                raw = (FB / f"filter-{name}.conf").read_bytes()
-                if self.plan.firewall_backend == "firewalld" and name.startswith("ufw-"):
-                    raw = raw.replace(rb"\[UFW(?:6?\s+DOCKER)?\s+BLOCK\]", rb"\S*(?:REJECT|DROP):")
-                files[fb / f"filter.d/{name}.conf"] = raw
+                files[fb / f"filter.d/{name}.conf"] = (FB / f"filter-{name}.conf").read_bytes()
         return files
+
+    def _restore_contexts(self, paths):
+        if self.offline or self.plan.firewall_backend != "firewalld" or not shutil.which("restorecon"):
+            return
+        mode = os.environ.get("SELINUX_MODE")
+        if mode is None and shutil.which("getenforce"):
+            mode = run("getenforce").strip()
+        if mode and mode.lower() == "enforcing" and paths:
+            run("restorecon", "-F", *map(str, paths))
 
     def publish_guard(self, *, preview=False, allow_staging=False, candidate=None):
         """Called under publish.lock. Upgrade without flushing or replacing the live table."""
@@ -665,7 +674,8 @@ class Edge:
         if preview:
             print("Host-Guard 预检通过，使用 --edge-migrate --commit 发布。")
             return
-        if not self.offline and self.features()["portscan"]:
+        firewalld = not self.offline and self.plan.firewall_backend == "firewalld"
+        if not self.offline and not firewalld and self.features()["portscan"]:
             guard.check_logging(self.plan, run, enable=True)
         guard.save_originals(self.state, self.root, {**overlay, **units})
         phase = self.state / "migration.json"
@@ -686,14 +696,19 @@ class Edge:
                 raise
             if not existing and not self.offline:
                 self.restore()
+            if firewalld:
+                self._handoff_firewalld(cfg)
             for p, raw in {**units, **overlay}.items():
                 if p not in fb or self.offline:
                     p.parent.mkdir(parents=True, exist_ok=True)
                     atomic(p, raw, 0o644)
             if not self.offline:
+                self._restore_contexts([p for p in (*units, *overlay) if p not in fb])
                 run("systemctl", "daemon-reload")
                 run("systemctl", "enable", guard.SERVICE)
-                publisher._sync_fail2ban_overlay(upgrade=True, overlay=fb)
+                publisher.install_jails(overlay=fb)
+                if firewalld:
+                    guard.check_logging(self.plan, run, enable=True)
                 for timer in self.plan.timers:
                     run("systemctl", "enable", "--now", timer)
                     run("systemctl", "is-active", "--quiet", timer)
@@ -715,13 +730,19 @@ class Edge:
             require(not finish or force, "先执行 --edge-rollback")
             atomic(path, {"bans": [] if self.offline or not table_exists() else self.bans()})
         inventory = read_json(path)
+        firewalld = self.plan.firewall_backend == "firewalld"
         if not inventory.get("restored"):
             allowed = set(self.plan.units(self.etc)) | set(self.overlay()) | {self.etc / WHITELIST_DEFAULTS}
             if self.plan.web:
                 allowed.update(self.etc / rel for rel, _, _ in EXTRA_FILTERS)
                 allowed.add(self.etc / "fail2ban/filter.d/sui-reality-scan.conf")
+            if firewalld:
+                # Earlier EL releases used these filenames in their v2 manifests.
+                allowed.update(self.etc / rel for rel, _, name in EXTRA_FILTERS if name.startswith("ufw-"))
             originals = guard.checked_originals(self.state, self.root, allowed)
             if not self.offline:
+                if firewalld:
+                    guard.firewalld_log_denied(run)
                 if self.plan.web:
                     link = self.ng / "current"
                     if link.is_symlink() and link.resolve().name != BOOT:
@@ -739,10 +760,15 @@ class Edge:
                     run("systemctl", "disable", guard.SERVICE)
             guard.restore_originals(originals)
             if not self.offline:
+                self._restore_contexts([p for p, entry, _ in originals if entry["exists"]])
                 run("systemctl", "daemon-reload")
                 run("fail2ban-client", "-t")
-                run("fail2ban-client", "reload")
-                run("fail2ban-client", "status", "sshd")
+                if firewalld:
+                    run("systemctl", "restart", "fail2ban")
+                    run("fail2ban-client", "status")
+                else:
+                    run("fail2ban-client", "reload")
+                    run("fail2ban-client", "status", "sshd")
             atomic(path, dict(inventory, restored=True))
         if not (finish or force):
             print("已还原原始配置。核验 SSH 接管后执行 --edge-rollback --finish。")
@@ -750,13 +776,24 @@ class Edge:
         if not self.offline and table_exists():
             require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
                     "refusing to remove unowned table")
-            require(force or not self.bans(), "存在活动封禁，请先核验并解封")
+            if not force:
+                pending = self.bans()
+                if pending and firewalld:
+                    old = {(r["kind"], r["ip"]): r["expiry"] for r in self.legacy()}
+                    pending = [r for r in pending if not ticket_covers(old.get((r["kind"], r["ip"]), 0), r["expiry"])]
+                require(not pending, "存在尚未接管的活动封禁，请先核验并解封" if firewalld
+                        else "存在活动封禁，请先核验并解封")
+            if firewalld and run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
+                run("systemctl", "stop", guard.SERVICE)
             self._nft("delete table " + TABLE)
         for name in ("enabled", "restoring", "migration.json", "upgrade.json", "rollback.json"):
             (self.state / name).unlink(missing_ok=True)
         manifest.unlink()
         for p in self.state.glob("original-*"):
             p.unlink()
+        if firewalld:
+            for name in ("handoff.json", "tickets.json"):
+                (self.state / name).unlink(missing_ok=True)
 
     def audit_guard(self):
         for p in (self.sources, self.paths.runtime, self.state, self.nftdir):
@@ -779,7 +816,7 @@ class Edge:
             return
         require((self.state / "enabled").exists() and table_exists(), "inet vpskit_edge inactive")
         require(read_json(self.state / "migration.json", {}).get("phase") == "active", "Guard 迁移尚未完成")
-        if self.features()["portscan"]:
+        if self.plan.firewall_backend == "firewalld" or self.features()["portscan"]:
             guard.check_logging(self.plan, run)
             run("journalctl", "-k", "-n", "1", "--no-pager")
         require(set(re.findall(r"(?m)^    set (\w+)", rules)) <= self.kernel_sets(), "missing Guard nft sets")
@@ -2221,16 +2258,9 @@ http {
                         raise ValueError("cannot verify access logs for automatic blacklist") from None
 
         for line in journal("-k", required=require_access_logs and not self.plan.web):
-            if self.plan.firewall_backend == "firewalld":
-                line = re.sub(r"\S*(?:REJECT|DROP):\s+IN=", "[UFW BLOCK] IN=", line)
-            match = UFW_SCAN_LOG.search(line)
-            if not match:
-                continue
-            port = int(match["port"])
-            if port in {80, 443, 123, 41641}:
-                continue
-            trap = match["protocol"] == "TCP" and port in TRAP_PORTS
-            record(match["ip"], "fw_trap" if trap else "fw")
+            event = guard.parse_firewall_log(line)
+            if event and event.backend == self.plan.firewall_backend and event.scan:
+                record(event.source, "fw_trap" if event.trap else "fw")
 
         ssh_logs = ("-t", "sshd", "-t", "sshd-session")
         events = journal(*ssh_logs, required=require_access_logs)
@@ -2471,9 +2501,10 @@ http {
             for r in self.bans():
                 banned_kinds.setdefault(r["ip"], set()).add(r["kind"])
 
+        backend = "firewalld" if self.plan.firewall_backend == "firewalld" else "UFW"
         cat_labels = {
-            "fw": "UFW 随机端口扫段",
-            "fw_trap": "UFW 高危诱饵端口",
+            "fw": f"{backend} 随机端口扫段",
+            "fw_trap": f"{backend} 高危诱饵端口",
             "tls": "NPM 443 TLS 拒绝",
             "npm444": "NPM 444 护栏断连",
             "npm400": "NPM 400 畸形协议",
@@ -2715,7 +2746,7 @@ http {
     def ticket(self, op, kind, addr, seconds=0, start=None, *, source="fail2ban", jail=None):
         require((kind in self.jails().values() or (kind == "proxy" and op == "unban")) and op in ("ban", "unban"), "invalid action")
         require(source in ("fail2ban", "shield"), "invalid ticket source")
-        require(jail is None or (source == "fail2ban" and JAILS.get(jail) == kind),
+        require(jail is None or (source == "fail2ban" and guard.JAILS.get(jail) == kind),
                 "invalid jail for ticket kind")
         if self.standalone:
             require(source != "shield" or self.plan.shield, "unmanaged ticket source")
@@ -2723,7 +2754,7 @@ http {
         if self.standalone and op == "ban":
             features = self.features()
             if (kind in ("portscan", "recidive") and not features[kind]
-                    or jail and jail.startswith("ufw-") and not features["portscan"]):
+                    or jail and jail.startswith(("ufw-", "firewalld-")) and not features["portscan"]):
                 return
             require(jail is None or jail in self.plan.jails, "unmanaged jail")
             c = self.conf()
@@ -2920,7 +2951,27 @@ http {
                 require(not any(addr is None or r["ip"] == addr for r in self.bans()),
                         "rollback unban: kernel readback still contains the released address")
 
-    def legacy(self):
+    def legacy(self, *, include_retired=False):
+        if self.plan.firewall_backend == "firewalld":
+            listed = run("fail2ban-client", "status").partition("Jail list:")
+            require(listed[1], "unrecognized jail list")
+            active = listed[2].replace(",", " ").split()
+            records = []
+            retired = [name for name in guard.HOST_JAILS if name.startswith("ufw-")]
+            for jail in ("sshd", *(retired if include_retired else ())):
+                if jail not in active:
+                    continue
+                raw_actions = run("fail2ban-client", "get", jail, "actions").splitlines()
+                actions = [s.strip() for s in raw_actions if s.strip() and not s.rstrip().endswith(":")]
+                if jail == "sshd" and actions == ["vpskit-edge"]:
+                    continue
+                expected = (("firewallcmd-rich-rules", "firewallcmd-ipset", "nftables-multiport")
+                            if jail == "sshd" else ("vpskit-edge",))
+                require(len(actions) == 1 and actions[0] in expected, f"{jail}: unexpected legacy actions")
+                raw = run("fail2ban-client", "get", jail, "banip", "--with-time")
+                for r in parse_bans(raw, jail, allow_permanent=True):
+                    records.append(dict(r, kind=JAILS[jail], action=actions[0], origin="legacy:" + jail))
+            return records
         records = []
         for jail, kind, action in [
             ("npmplus-scan", "guard", "vpskit-ufw-docker"),
@@ -2943,6 +2994,29 @@ http {
                 records.append(dict(r, kind=kind, action=action, origin="legacy:" + jail))
         return records
 
+    def _handoff_firewalld(self, cfg):
+        path = self.state / "handoff.json"
+        old = read_json(path, [])
+        records = [*old, *self.legacy(include_retired=True)]
+        if not records:
+            return
+        protected = {*PROTECTED, *self.protected(cfg),
+                     *map(ip.ip_network, self._active_whitelist_nets(cfg, strict=True))}
+        now = time.time()
+        retained = {}
+        for record in records:
+            expiry = record["expiry"]
+            if (expiry != -1 and expiry <= now) or in_networks(peer_address(record["ip"]), protected):
+                continue
+            key = (record["kind"], record["ip"])
+            previous = retained.get(key)
+            if previous is None or previous["expiry"] != -1 and (expiry == -1 or expiry > previous["expiry"]):
+                retained[key] = record
+        records = list(retained.values())
+        atomic(path, records)
+        self.replay_legacy(old)
+        self.verify_handoff(records)
+
     def snapshot(self):
         old = read_json(self.state / "handoff.json", [])
         records = self.legacy()
@@ -2952,11 +3026,13 @@ http {
         return records
 
     def verify_handoff(self, records):
+        if not records:
+            return
         current = {(r["kind"], r["ip"]): r["expiry"] for r in self.bans()}
         for r in records:
-            if r["expiry"] > time.time() + 2:
+            if r["expiry"] == -1 or r["expiry"] > time.time() + 2:
                 expires = current.get((r["kind"], r["ip"]), 0)
-                require(expires == -1 or expires >= r["expiry"] - 2, "handoff TTL mismatch")
+                require(ticket_covers(expires, r["expiry"]), "handoff TTL mismatch")
 
     def overlay(self, *, numbered=False):
         if not self.plan.web:
@@ -3118,6 +3194,7 @@ http {
         atomic(path, raw, 0o644)
         reloading = False
         try:
+            self._restore_contexts([path])
             run("fail2ban-client", "-t")
             reloading = True
             run("fail2ban-client", "reload")
@@ -3126,13 +3203,14 @@ http {
                 path.unlink(missing_ok=True)
             else:
                 atomic(path, previous, 0o644)
+                self._restore_contexts([path])
             if reloading:
                 run("fail2ban-client", "reload")
             raise
 
     def _fail2ban_overlay(self, *, upgrade=False, update_cache=True, candidate=None):
         overlay = self.overlay()
-        if upgrade:
+        if upgrade and self.plan.web:
             changed = {self.etc / RESCUE_DEFAULTS}
             for name in ("action.d/vpskit-edge.conf", "filter.d/npmplus-guard.conf", "filter.d/npmplus-auth-scan.conf",
                          "filter.d/sui-reality-scan.conf", "jail.d/99-vpskit-edge.local"):
@@ -3158,6 +3236,7 @@ http {
                     previous[p] = p.read_bytes() if p.exists() else None
                 p.parent.mkdir(parents=True, exist_ok=True)
                 atomic(p, raw, 0o644)
+            self._restore_contexts(overlay)
             run("fail2ban-client", "-t")
             if upgrade:
                 reloading = True
@@ -3168,6 +3247,8 @@ http {
             for i in range(25):
                 try:
                     for jail in self.jails():
+                        if self.plan.firewall_backend == "firewalld":
+                            run("fail2ban-client", "status", jail)
                         require(
                             "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
                             f"{jail} did not switch",
@@ -3183,6 +3264,7 @@ http {
                     p.unlink(missing_ok=True)
                 else:
                     atomic(p, raw, 0o644)
+            self._restore_contexts([p for p, raw in previous.items() if raw is not None])
             if reloading:
                 run("fail2ban-client", "reload")
             raise
@@ -3213,7 +3295,11 @@ http {
             finally:
                 run("docker", "exec", "npmplus", "rm", "-f", staged)
 
-    def _preflight_upgrade(self, rules, delta, site, overlay, units, npm_files, active, guard):
+    def _preflight_upgrade(self, rules, delta, site, overlay, units, npm_files, active, nginx_guard):
+        if not self.offline and self.plan.firewall_backend == "firewalld":
+            guard.firewalld_log_denied(run)
+            run("journalctl", "-k", "-n", "1", "--no-pager")
+            run("fail2ban-client", "ping")
         if site is not None:
             require(rules.strip() and site.strip() and not re.search(r"__[A-Z_]+__", rules + site),
                     "incomplete nft or Nginx template")
@@ -3267,7 +3353,7 @@ http {
                 run("fail2ban-client", "-c", str(fb), "-t")
                 run("systemd-analyze", "verify", *(str(tmp / name) for name in units))
                 if site is not None:
-                    self._preflight_nginx_upgrade(site, active, guard)
+                    self._preflight_nginx_upgrade(site, active, nginx_guard)
 
     def upgrade_runtime(self, *, preflight=None, finish=None, shield_generation=None):
         """Validate every candidate, then publish under the CLI's publication lock."""
@@ -3465,7 +3551,12 @@ http {
                 if "vpskit-edge-active.sock" not in launch_sh:
                     print("提示：检测到当前 npmplus 镜像尚未内置 socket 防残留补丁，建议执行 sudo vpskit --npm-repair --rebuild。")
 
-    def install_jails(self):
+    def install_jails(self, *, overlay=None):
+        if self.standalone:
+            self._sync_fail2ban_overlay(upgrade=True, overlay=overlay)
+            if self.plan.firewall_backend == "firewalld":
+                self.verify_handoff(read_json(self.state / "handoff.json", []))
+            return
         migration = read_json(self.state / "migration.json", {})
         if not migration.get("rescue_backup"):
             self.backup_rescue_default(migration)
