@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import edge_cli
 import edge_policy
 import edge_runtime as edge_runtime
+import host_manifest
 import live_inbound
 import shield_cli
 import shield_lifecycle as lifecycle
@@ -1395,12 +1396,41 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             }, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             self.assertEqual(edge_policy.whitelist(edge.whitelist_text()), [
-                {"source": "home.example.net", "scope": "geo", "expiry": None, "note": ""},
+                {"source": "home.example.net", "scope": "geo", "expiry": None, "note": "", "target": "public-web"},
             ])
         self.assertEqual(publish.call_count, 3)
         self.assertEqual([row["action"] for row in self.ledger.audit_list() if row["result"] == "applied"],
                          ["whitelist.edit", "whitelist.edit", "whitelist.add"])
         self.assertTrue(self.ledger.verify_audit_chain())
+
+    async def test_whitelist_http_edits_and_removes_only_web_entry_for_shared_source(self):
+        host_manifest.write_manifest(self.root, host_manifest.expand_profile("full", guard_layout="standalone"))
+        edge = self.broker.edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "enabled").touch()
+        rescue = f"{PEER}/32 scope=source-exempt target=ssh # SSH rescue\n"
+        edge._write_whitelist(rescue)
+        headers = await self.session()
+        prefix = "/api/operations/whitelist."
+
+        with patch.object(edge, "policy") as publish:
+            status, _, reply = await self.request("POST", prefix + "add", {"source": PEER, "note": "Web"}, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            self.assertEqual(len(edge_policy.whitelist(edge.whitelist_text())), 2)
+            edit = {"old_source": PEER, "source": PEER, "note": "Web edited"}
+            status, _, reply = await self.request("POST", prefix + "edit", edit, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            status, _, reply = await self.request("GET", "/api/whitelist", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual([(row["source"], row["note"]) for row in reply["data"]], [(f"{PEER}/32", "Web edited")])
+            self.assertTrue(edge.whitelist_text().startswith(rescue))
+
+            status, _, _ = await self.request("POST", prefix + "del", {"source": PEER, "target": "ssh"}, headers)
+            self.assertEqual(status, 400)
+            status, _, reply = await self.request("POST", prefix + "del", {"source": PEER}, headers)
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            self.assertEqual(edge.whitelist_text(), rescue)
+        self.assertEqual(publish.call_count, 3)
 
     async def test_sites_only_show_registered_npm_hosts_and_eligible_stacks(self):
         edge = self.broker.edge = edge_runtime.Edge(self.root)

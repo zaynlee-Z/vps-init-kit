@@ -475,6 +475,53 @@ firewall_cleanup_old_ssh_port 22 22222
                     self.assertIn(f"{scope} add port=22/tcp {zone}", undo)
                     self.assertIn(f"{scope} add service=ssh {zone}", undo)
 
+    def test_offline_firewalld_resolves_networkmanager_zones_before_default(self):
+        script = r"""
+source lib/os_compat.sh
+ip() {
+    case "$*" in
+        '-4 route show default') printf 'default dev bound\ndefault dev profile\n' ;;
+        '-6 route show default') printf 'default dev profile\ndefault dev direct\ndefault dev unbound\n' ;;
+        *) return 1 ;;
+    esac
+}
+firewall-offline-cmd() {
+    echo "firewalld $*" >&2
+    case "$*" in
+        --get-zone-of-interface=bound) echo external ;;
+        --get-zone-of-interface=profile) echo 'no zone'; return 2 ;;
+        --get-zone-of-interface=direct) return 0 ;;
+        --get-zone-of-interface=unbound) return 1 ;;
+        --get-default-zone) echo public ;;
+        *) return 97 ;;
+    esac
+}
+nmcli() {
+    echo "nmcli $*" >&2
+    case "$*" in
+        '-g connection.zone dev show direct') echo dmz ;;
+        '-g connection.zone dev show profile') return 2 ;;
+        '-g GENERAL.CONNECTION dev show profile') echo 'WAN uplink' ;;
+        '-g connection.zone connection show WAN uplink') [[ "$#" == 5 ]] || return 97; echo trusted ;;
+        '-g connection.zone dev show unbound') echo -- ;;
+        '-g GENERAL.CONNECTION dev show unbound') echo -- ;;
+        *) return 97 ;;
+    esac
+}
+os_firewalld_wan_zones firewall-offline-cmd
+"""
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["external", "trusted", "dmz", "public"])
+        self.assertEqual(result.stderr.splitlines(), [
+            "firewalld --get-zone-of-interface=bound",
+            "firewalld --get-zone-of-interface=profile",
+            "firewalld --get-zone-of-interface=direct",
+            "firewalld --get-zone-of-interface=unbound",
+            "firewalld --get-default-zone",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

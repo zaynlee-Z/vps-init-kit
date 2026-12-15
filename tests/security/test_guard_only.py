@@ -266,6 +266,44 @@ main "$@"
                 if line.startswith("add element")]
         self.assertEqual(adds, ["add element inet vpskit_edge f2b_ssh_v4 { 45.44.42.8 }"])
 
+    def test_restore_replays_tickets_without_dns_on_new_and_existing_tables(self):
+        self.init()
+        self.logs()
+        edge = self.edge
+        self.cli("--wl", "add", "45.44.40.0/24", "--exempt")
+        for name in ("fresh.example.net", "stale.example.net", "uncached.example.net"):
+            self.cli("--wl", "add", name)
+        now = time.time()
+        valid_cache = {
+            "fresh.example.net": {"time": now - 10, "answers": ["45.44.41.8/32", "malformed"]},
+            "stale.example.net": {"time": now - 86400, "answers": ["45.44.42.8/32"]},
+        }
+        handoff = ["45.44.40.8", "45.44.41.8", "45.44.42.8", "9.9.9.9"]
+        policy.atomic(edge.state / "handoff.json", [dict(kind="ssh", ip=addr, expiry=-1) for addr in handoff])
+        policy.atomic(edge.state / "tickets.json", {"ssh/45.44.43.8": {"fail2ban": -1}, "ssh/100.64.0.1": -1})
+        for exists, cache in ((False, valid_cache), (True, valid_cache), (False, "{invalid")):
+            with self.subTest(existing_table=exists, valid_cache=isinstance(cache, dict)):
+                policy.atomic(edge.state / "ddns.json", cache)
+                marker = edge.state / "enabled"
+                marker.unlink(missing_ok=True)
+                if exists:
+                    marker.touch()
+                with (patch.object(runtime, "table_exists", return_value=exists),
+                      patch.object(runtime, "run", side_effect=lambda *args: "[]" if args[0] == "ip" else ""),
+                      patch.object(runtime, "nft") as nft,
+                      patch.object(policy.subprocess, "run", side_effect=AssertionError("DNS query during restore")) as external):
+                    edge.restore()
+                external.assert_not_called()
+                self.assertTrue(marker.is_file())
+                self.assertFalse((edge.state / "restoring").exists())
+                adds = {addr for call in nft.call_args_list
+                        for addr in re.findall(r"^add element inet vpskit_edge f2b_ssh_v4 \{ (\S+) \}",
+                                               call.args[0], re.MULTILINE)}
+                expected = {"45.44.42.8", "45.44.43.8"}
+                if cache != valid_cache:
+                    expected.add("45.44.41.8")
+                self.assertEqual(adds, expected)
+
     def test_logging_and_kernel_audit(self):
         self.init()
         e = self.edge
@@ -542,7 +580,7 @@ _edge_menu_upgrade_and_sync
             container_status = "running healthy"
             with self.assertRaisesRegex(ValueError, "Country.mmdb"):
                 self.edge.migrate(True)
-            (self.edge.ops / "Country.mmdb").write_bytes(b"fixture")
+            (self.edge.ops / "Country.mmdb").write_bytes(policy.MMDB_METADATA_MARKER + b"fixture")
             container_status = "exited"
             with self.assertRaisesRegex(ValueError, "npmplus"):
                 self.edge.migrate(True)
@@ -554,6 +592,68 @@ _edge_menu_upgrade_and_sync
             self.edge.upgrade_runtime()
             self.assertFalse((e.state / "legacy-overlay").exists())
             self.assertEqual(policy.read_json(e.state / "backup-manifest.json")["schema_version"], 2)
+
+    def test_bans_unban_and_controlled_rollback_during_web_attachment(self):
+        self.init()
+        host_edge = self.edge
+        sets = set(re.findall(r"(?m)^    set (\w+)", host_edge.paths.nft.read_text()))
+        self.declare("no-panel", stacks=["01-npmplus"], guard_layout="standalone")
+        edge = self.edge
+        (edge.state / "enabled").touch()
+        policy.atomic(edge.state / "migration.json", {"phase": "active", "web_pending": True})
+        active = {"f2b_ssh_v4": "45.44.40.8", "f2b_portscan_v6": "2606:4700:44::8"}
+        policy.atomic(edge.state / "tickets.json", {"ssh/45.44.40.8": -1, "portscan/2606:4700:44::8": -1})
+
+        def command(*args):
+            if args == ("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"):
+                return json.dumps({"nftables": [{"set": {"name": name}} for name in sets]})
+            if args[:3] == ("nft", "list", "set"):
+                self.assertIn(args[-1], sets)
+                return f"elements = {{ {active[args[-1]]} }}" if args[-1] in active else ""
+            if args[:2] == ("fail2ban-client", "unban"):
+                raise RuntimeError("Fail2ban stopped")
+            return ""
+
+        def nft(batch, **_kwargs):
+            for name, addr in re.findall(r"destroy element inet vpskit_edge (\w+) \{ (\S+) \}", batch):
+                self.assertEqual(active.pop(name), addr)
+
+        with (patch.object(runtime, "run", side_effect=command), patch.object(runtime, "nft", side_effect=nft) as apply,
+              patch.object(runtime, "table_exists", return_value=True), patch("builtins.print")):
+            self.assertTrue(edge._web_policy_pending())
+            self.assertEqual({(row["kind"], row["ip"]) for row in edge.bans()},
+                             {("ssh", "45.44.40.8"), ("portscan", "2606:4700:44::8")})
+            edge.unban("45.44.40.8")
+            self.assertEqual(policy.read_json(edge.state / "tickets.json"), {"portscan/2606:4700:44::8": -1})
+            edge.rollback(finish=False, force=False)
+            transfer = edge.state / "rollback.json"
+            self.assertEqual([row["ip"] for row in policy.read_json(transfer)["bans"]], ["2606:4700:44::8"])
+            with self.assertRaisesRegex(ValueError, "存在活动封禁"):
+                edge.rollback(finish=True, force=False)
+            edge.unban("2606:4700:44::8")
+            self.assertEqual(policy.read_json(transfer)["bans"], [])
+            edge.rollback(finish=True, force=False)
+            self.assertEqual(apply.call_args.args, ("delete table inet vpskit_edge",))
+        self.assertFalse(active)
+        self.assertFalse(transfer.exists())
+        self.assertFalse((edge.state / "enabled").exists())
+
+    def test_web_readiness_requires_mmdb_metadata_in_last_128_kib(self):
+        self.declare("no-panel", stacks=["01-npmplus"], guard_layout="standalone")
+        srv_restore.bind_directories(self.root / "srv", ["01-npmplus"])
+        edge = self.edge
+        edge.ops.mkdir(parents=True, exist_ok=True)
+        database = edge.ops / "Country.mmdb"
+        marker = b"\xab\xcd\xefMaxMind.com"
+        with patch.object(runtime, "run", return_value="running healthy") as docker:
+            for invalid in (b"", b"placeholder MaxMind.com", marker + b"\0" * (128 * 1024)):
+                with self.subTest(size=len(invalid)):
+                    database.write_bytes(invalid)
+                    self.assertFalse(edge.web_ready())
+            docker.assert_not_called()
+            database.write_bytes(b"fixture data" + marker + b"\0" * (128 * 1024 - len(marker)))
+            self.assertTrue(edge.web_ready())
+            docker.assert_called_once()
 
     def test_mixed_whitelist_targets_share_canonical_source_and_edit_independently(self):
         self.init()

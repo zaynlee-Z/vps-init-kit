@@ -275,15 +275,28 @@ os_firewall_is_active() {
 }
 
 os_firewalld_wan_zones() {
-    local cmd="${1:-firewall-cmd}" routes4 routes6 interfaces iface zone default_zone=""
+    local cmd="${1:-firewall-cmd}" routes4 routes6 interfaces iface zone connection default_zone=""
     local -A seen=()
     routes4="$(ip -4 route show default)" || return 1
     routes6="$(ip -6 route show default)" || return 1
     interfaces="$(awk '{for (i=1; i<NF; ++i) if ($i=="dev" && !seen[$(i+1)]++) print $(i+1)}' <<< "$routes4"$'\n'"$routes6")"
     [[ -n "$interfaces" ]] || return 1
     while read -r iface; do
-        if ! zone="$(LC_ALL=C "$cmd" "--get-zone-of-interface=$iface")" && [[ "$zone" != "no zone" ]]; then
+        if ! zone="$(LC_ALL=C "$cmd" "--get-zone-of-interface=$iface")" && [[ "$zone" != "no zone" ]] &&
+            [[ "$cmd" != firewall-offline-cmd || -n "$zone" ]]; then
             return 1
+        fi
+        if [[ "$cmd" == firewall-offline-cmd && ( -z "$zone" || "$zone" == "no zone" ) ]] &&
+            command -v nmcli >/dev/null 2>&1; then
+            zone="$(nmcli -g connection.zone dev show "$iface" 2>/dev/null)" || zone=""
+            if [[ -z "$zone" || "$zone" == "--" ]]; then
+                zone=""
+                connection="$(nmcli -g GENERAL.CONNECTION dev show "$iface" 2>/dev/null)" || connection=""
+                if [[ -n "$connection" && "$connection" != "--" ]]; then
+                    zone="$(nmcli -g connection.zone connection show "$connection" 2>/dev/null)" || zone=""
+                    [[ "$zone" != "--" ]] || zone=""
+                fi
+            fi
         fi
         if [[ -z "$zone" || "$zone" == "no zone" ]]; then
             if [[ -z "$default_zone" ]]; then

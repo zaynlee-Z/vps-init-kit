@@ -739,7 +739,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_t10_publication_failure_restricts_previous_policy(self):
         e = self.edge
-        (e.ops / "Country.mmdb").write_bytes(b"fake DB for transaction tests only")
+        (e.ops / "Country.mmdb").write_bytes(p.MMDB_METADATA_MARKER + b"fixture DB for transaction tests")
         (e.ops / "geo-deny-countries.conf").write_text("US\n")
         src = e.ops / "source-whitelist.conf"
         src.write_text("11.1.0.1 scope=source-exempt\n")
@@ -765,7 +765,7 @@ class PolicyTests(unittest.TestCase):
         e = self.edge
         path = e.etc / rt.WHITELIST_DEFAULTS
         self.assertNotIn(path, e.overlay())
-        (e.ops / "Country.mmdb").write_bytes(b"fixture DB")
+        (e.ops / "Country.mmdb").write_bytes(p.MMDB_METADATA_MARKER + b"fixture DB")
         (e.ops / "source-whitelist.conf").write_text(
             "203.0.113.0/24\n2001:db8::8 scope=source-exempt\nhome.example\n"
             "stale.example\n198.51.100.7 expires=2000-01-01T00:00:00Z\n"
@@ -826,7 +826,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_fail2ban_whitelist_add_unbans_only_active_single_hosts(self):
         e = self.edge
-        (e.ops / "Country.mmdb").write_bytes(b"fixture DB")
+        (e.ops / "Country.mmdb").write_bytes(p.MMDB_METADATA_MARKER + b"fixture DB")
         with (
             patch.object(rt, "nft"),
             patch.object(rt, "read_static", return_value=([], {})),

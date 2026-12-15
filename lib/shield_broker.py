@@ -463,7 +463,7 @@ class Broker:
             return [row for row in edge.bans() if target is None or address(row["ip"]) in target][:300]
         if method == "edge.whitelist":
             fields(params)
-            return whitelist(edge.whitelist_text())[:300]
+            return [row for row in whitelist(edge.whitelist_text()) if row.get("target", "public-web") == "public-web"][:300]
         if method == "edge.blacklist":
             fields(params)
             sources = edge.sources if edge.standalone is True else edge.ops
@@ -588,7 +588,12 @@ class Broker:
         if method.startswith("whitelist."):
             operation = method.split(".")[1]
             required = ("old_source", "source") if operation == "edit" else ("source",)
-            fields(params, required, () if operation == "del" else ("days", "exempt", "note"))
+            optional = ("target",) if operation == "del" else ("target", "days", "exempt", "note")
+            fields(params, required, (*optional, "old_target") if operation == "edit" else optional)
+            target_scope = params.get("target", "public-web")
+            old_target = params.get("old_target", "public-web")
+            if target_scope != "public-web" or old_target != "public-web":
+                raise ValueError("invalid Web whitelist target")
             source = whitelist_source(string(params["source"], 253))
             old_source = whitelist_source(string(params["old_source"], 253)) if operation == "edit" else None
             days = integer(params["days"], 1, 365) if "days" in params else None
@@ -599,6 +604,7 @@ class Broker:
             return old_source or source, lambda: edge.shield_policy_change(
                 "source-whitelist.conf", lambda: edge.wl(
                     operation, source, exempt=exempt, days=days, note=note, old_source=old_source,
+                    target_scope=target_scope, old_target=old_target if operation == "edit" else None,
                 )
             )
         if method.startswith("blacklist."):

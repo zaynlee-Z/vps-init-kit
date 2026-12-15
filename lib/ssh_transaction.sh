@@ -134,6 +134,22 @@ _ssh_tx_rollback_locked() {
             systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}" || status=1
         fi
     fi
+    if (( status == 0 )) && [[ -f "$state/ssh-changed" || -f "$state/firewalld-undo" ||
+        -f "$state/offline-added" || -f "$state/selinux-added" ]] && command -v ss >/dev/null 2>&1; then
+        local listeners
+        if ! listeners="$(ss -Hltnp 2>/dev/null)" || ! awk -v old_ports="$(<"$state/ports")" \
+            -v socket_active="$socket_active" '
+            BEGIN { count=split(old_ports, ports); for (i=1; i<=count; i++) old[ports[i]]=1 }
+            $1 == "LISTEN" {
+                port=$4; sub(/^.*:/, "", port)
+                if (port in old && (NF == 5 || /"sshd(-session)?"/ ||
+                    (socket_active == "true" && /"systemd"/))) found=1
+            }
+            END { exit !found }
+        ' <<< "$listeners"; then
+            status=1
+        fi
+    fi
     if (( status != 0 )); then
         log_err "未能恢复原 SSH 监听，已保留救援端口及 SELinux 标签。快照 ${snapshot}，事务状态 ${state}。"
         return "$status"
@@ -164,7 +180,7 @@ _ssh_tx_rollback_locked() {
     if [[ -f "$state/firewalld-enabled" ]]; then
         systemctl disable firewalld || status=1
     fi
-    if [[ -f "$state/selinux-added" ]]; then
+    if (( status == 0 )) && [[ -f "$state/selinux-added" ]]; then
         if os_selinux_remove_ssh_port "$(<"$state/selinux-added")"; then
             rm -f "$state/selinux-added"
         else

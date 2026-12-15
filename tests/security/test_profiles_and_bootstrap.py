@@ -324,8 +324,10 @@ backup_register_target() { echo "backup $1"; }
 firewall_setup_ufw 22222 22
 backup_restore_snapshot() { :; }
 sshd() { :; }
+ss() { echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=42,fd=4))'; }
 _ssh_tx_restore_unit_enabled() { :; }
-touch "$SSH_TX_DIR"/{armed,ssh-changed,directories,ports}
+touch "$SSH_TX_DIR"/{armed,ssh-changed,directories}
+printf '22\n' > "$SSH_TX_DIR/ports"
 printf '%s\n' snap root false disabled true enabled active sshd.service sshd.socket enforcing > "$SSH_TX_DIR/original"
 _ssh_tx_rollback_locked "$SSH_TX_DIR"
 """)
@@ -343,9 +345,10 @@ _ssh_tx_rollback_locked "$SSH_TX_DIR"
         script = r"""
 SSH_TX_DIR="$VPSKIT_HOST_ROOT/tx-$FAIL_AT"
 mkdir "$SSH_TX_DIR"
-touch "$SSH_TX_DIR"/{armed,ssh-changed,directories,firewalld-started,firewalld-enabled}
-printf '%s\n' snap root false disabled true enabled active sshd.service sshd.socket enforcing > "$SSH_TX_DIR/original"
-printf '22\n' > "$SSH_TX_DIR/ports"
+touch "$SSH_TX_DIR"/{armed,directories,firewalld-started,firewalld-enabled}
+if [[ "$FAIL_AT" != before-reload ]]; then touch "$SSH_TX_DIR/ssh-changed"; fi
+printf '%s\n' snap root "${SOCKET_ACTIVE:-false}" disabled true enabled active sshd.service sshd.socket enforcing > "$SSH_TX_DIR/original"
+printf '22 2200\n' > "$SSH_TX_DIR/ports"
 printf '22222\n' > "$SSH_TX_DIR/selinux-added"
 printf 'runtime remove port=22222/tcp external\n' > "$SSH_TX_DIR/firewalld-undo"
 printf '22222 external\n' > "$SSH_TX_DIR/offline-added"
@@ -353,12 +356,26 @@ backup_restore_snapshot() { echo "snapshot $*"; [[ "$FAIL_AT" != snapshot ]]; }
 sshd() { echo "sshd $*"; [[ "$FAIL_AT" != syntax ]]; }
 _ssh_tx_restore_unit_enabled() { :; }
 systemctl() { echo "systemctl $*"; [[ "$FAIL_AT:$*" != 'reload:reload-or-restart sshd.service' ]]; }
-firewall-cmd() { echo "runtime $*"; }
-firewall-offline-cmd() { echo "offline $*"; }
+ss() {
+    [[ "$*" == -Hltnp ]] || return 2
+    case "$FAIL_AT" in
+        no-listen|before-reload) echo 'ESTAB 0 0 192.0.2.1:22 192.0.2.2:51022'; return ;;
+        wrong-port) echo 'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=42,fd=4))'; return ;;
+        wrong-owner) echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("other",pid=42,fd=4))'; return ;;
+        ss) return 1 ;;
+    esac
+    if [[ "${SOCKET_ACTIVE:-false}" == true ]]; then
+        echo 'LISTEN 0 128 [::]:2200 [::]:* users:(("systemd",pid=1,fd=4))'
+    else
+        echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=42,fd=4))'
+    fi
+}
+firewall-cmd() { echo "runtime $*"; [[ "$FAIL_AT" != runtime-undo ]]; }
+firewall-offline-cmd() { echo "offline $*"; [[ "$FAIL_AT" != offline-undo ]]; }
 semanage() { echo "label $*"; }
 _ssh_tx_rollback_locked "$SSH_TX_DIR"
 """
-        for failure in ("snapshot", "syntax", "reload"):
+        for failure in ("snapshot", "syntax", "reload", "before-reload", "no-listen", "wrong-port", "wrong-owner", "ss"):
             with self.subTest(failure=failure):
                 out = self.shell(script, FAIL_AT=failure, ok=False)
                 self.assertIn("--files-only --keep-firewalld-zones", out)
@@ -367,11 +384,22 @@ _ssh_tx_rollback_locked "$SSH_TX_DIR"
                 self.assertNotIn("label port -d", out)
                 self.assertNotIn("systemctl stop firewalld", out)
                 self.assertEqual((self.root / f"tx-{failure}/selinux-added").read_text(), "22222\n")
+        for failure in ("runtime-undo", "offline-undo"):
+            with self.subTest(failure=failure):
+                out = self.shell(script, FAIL_AT=failure, ok=False)
+                self.assertIn("runtime --zone=external --remove-port=22222/tcp", out)
+                self.assertIn("offline --zone=external --remove-port=22222/tcp", out)
+                self.assertIn("SSH 事务部分恢复失败", out)
+                self.assertNotIn("label port -d", out)
+                self.assertEqual((self.root / f"tx-{failure}/selinux-added").read_text(), "22222\n")
         out = self.shell(script, FAIL_AT="none")
         self.assertIn("runtime --zone=external --remove-port=22222/tcp", out)
         self.assertIn("offline --zone=external --remove-port=22222/tcp", out)
         self.assertIn("label port -d -p tcp 22222", out)
         self.assertFalse((self.root / "tx-none").exists())
+        out = self.shell(script, FAIL_AT="none", SOCKET_ACTIVE="true")
+        self.assertIn("systemctl start sshd.socket", out)
+        self.assertIn("label port -d -p tcp 22222", out)
 
     def test_update_fast_forward_in_local_checkout(self):
         # Reuse existing history in an isolated local remote, without creating commits.

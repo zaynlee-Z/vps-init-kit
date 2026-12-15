@@ -32,13 +32,15 @@ from edge_access_log import (
 )
 from py_compat import parse_iso_utc
 from safe_paths import absolute_parts, directory, regular, replace_file
-from ssh_whitelist import host_networks, peer_address, ssh_peers
+from ssh_whitelist import host_networks, ignore_ips, peer_address, ssh_peers
 from srv_admin_bind import check_binding
 from edge_policy import (
     BASE,
     TPL,
     ISO,
     FAMILIES,
+    MMDB_METADATA_MARKER,
+    MMDB_METADATA_MAX_SIZE,
     DNS_NAME,
     PROTECTED,
     PUBLIC_ROLES,
@@ -604,7 +606,8 @@ class Edge:
             atomic(self.state / "ssh-rescue", "1\n")
         if boot:
             records = [r for r in records if "/" in r["source"]]
-        _, _, ssh, _ = memberships(records, read_json(self.state / "ddns.json", {}), time.time(),
+        cache = {} if boot else read_json(self.state / "ddns.json", {})
+        _, _, ssh, _ = memberships(records, cache, time.time(),
                                     c.get("bridge_gateway"), lookup=lambda _: ("temporary", []), split=True)
         if self.standalone and not self.features()["whitelist"]:
             ssh = []
@@ -702,8 +705,12 @@ class Edge:
             if not all((logs / name).is_file() for name in ("access.log", "error.log")):
                 return False
             database = self.ops / "Country.mmdb"
-            if not database.is_file() or not database.stat().st_size:
+            if not database.is_file():
                 return False
+            with database.open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - MMDB_METADATA_MAX_SIZE))
+                if MMDB_METADATA_MARKER not in stream.read(MMDB_METADATA_MAX_SIZE):
+                    return False
             status = run("docker", "inspect", "--type", "container", "--format",
                          "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}", "npmplus")
             return status.split() in (["running"], ["running", "healthy"])
@@ -1318,7 +1325,7 @@ class Edge:
                 marker.exists() or (self.state / "restoring").exists(),
                 "existing table without VPSKit ownership marker; inspect first",
             )
-            self.replay_legacy()
+            self.replay_legacy(resolve_ddns=False)
             atomic(marker, "1\n")
             (self.state / "restoring").unlink(missing_ok=True)
             return
@@ -1341,7 +1348,7 @@ class Edge:
         self._nft(boot_batch, check=True)
         atomic(self.state / "restoring", "1\n")
         self._nft(boot_batch)
-        self.replay_legacy()
+        self.replay_legacy(resolve_ddns=False)
         atomic(marker, "1\n")
         (self.state / "restoring").unlink(missing_ok=True)
 
@@ -2959,9 +2966,16 @@ http {
         value = live.get(key, {})
         return {"fail2ban": value} if isinstance(value, int) else value.copy()
 
-    def _ticket_protected(self, c):
+    def _ticket_protected(self, c, *, resolve_ddns=True):
         dynamic = self.protected(c) if not self.offline else map(ip.ip_network, c["protected"])
-        nets = {*PROTECTED, *dynamic, *map(ip.ip_network, self._active_whitelist_nets(c, strict=True))}
+        if resolve_ddns:
+            allowed = self._active_whitelist_nets(c, strict=True)
+        else:
+            cache = {}
+            with contextlib.suppress(OSError, ValueError):
+                cache = read_json(self.state / "ddns.json", {})
+            allowed = ignore_ips(self.whitelist_text(), cache if isinstance(cache, dict) else {}, time.time())
+        nets = {*PROTECTED, *dynamic, *map(ip.ip_network, allowed)}
         if not self.standalone or self.offline:
             nets.update(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=not self.offline)))
         if c.get("bridge_gateway"):
@@ -2989,7 +3003,7 @@ http {
                 batch += f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
         self._nft(batch)
 
-    def replay_legacy(self, previous=()):
+    def replay_legacy(self, previous=(), *, resolve_ddns=True):
         with lock(self.state / "tickets.lock"):
             records = read_json(self.state / "handoff.json", [])
             transfer = read_json(self.state / "rollback.json", {}).get("bans", [])
@@ -3000,7 +3014,7 @@ http {
             keys = {(kind, addr) for kind, addr in keys if kind in kinds}
             if not keys:
                 return
-            protected = self._ticket_protected(self.conf())
+            protected = self._ticket_protected(self.conf(), resolve_ddns=resolve_ddns)
             now = int(time.time())
             for kind, addr in sorted(keys):
                 self.write_ticket(kind, addr, live, now, protected=protected)
@@ -3015,10 +3029,15 @@ http {
                 if expiry == -1 or expiry > time.time():
                     result.append(dict(kind=kind, ip=addr, expiry=expiry))
             return result
+        # Mixed layouts can still be running the host-only table during Web attachment.
+        existing = self.kernel_sets() if self.standalone and self.plan.web else None
         for kind in dict.fromkeys(self.jails().values()):
             for v in FAMILIES:
+                name = f"f2b_{kind}_v{v}"
+                if existing is not None and name not in existing:
+                    continue
                 # Text expiry carries explicit units across nft versions.
-                out = run("nft", "list", "set", "inet", "vpskit_edge", f"f2b_{kind}_v{v}")
+                out = run("nft", "list", "set", "inet", "vpskit_edge", name)
                 match = re.search(r"elements\s*=\s*\{([^}]*)\}", out)
                 if not match:
                     continue

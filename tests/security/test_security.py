@@ -181,7 +181,13 @@ dpkg-query() { printf '%s' 'install ok installed'; }
 detect_network() { :; }
 _harden_sensitive_directories() { :; }
 _harden_security_kernel() { :; }
-ss() { :; }
+ss() {
+    [[ "$*" == -Hltnp ]] || return 2
+    if [[ -e "$T/socket-on" ]]; then
+        printf '%s\n' 'LISTEN 0 128 *:22222 *:* users:(("systemd",pid=1,fd=8))' \
+                      'LISTEN 0 128 *:2200 *:* users:(("systemd",pid=1,fd=9))'
+    fi
+}
 detect_ssh_state() {
     SSH_SOCKET_ENABLED=disabled
     SSH_SOCKET_ACTIVE=false
@@ -217,7 +223,7 @@ ufw() {
         'show added') cat "$T/etc/ufw/user.rules" ;;
     esac
 }
-export -f systemctl sshd ufw record
+export -f systemctl sshd ss ufw record
 systemd-run() { return 1; }  # Exercise the real setsid fallback including detached script execution.
 firewall_setup_ufw() {
     record "transition $*"

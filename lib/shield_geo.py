@@ -7,9 +7,8 @@ from pathlib import Path
 import re
 import time
 
+from edge_policy import MMDB_METADATA_MARKER as MARKER, MMDB_METADATA_MAX_SIZE
 from shield_store import address
-
-MARKER = b"\xab\xcd\xefMaxMind.com"
 
 
 class CountryDB:
@@ -18,7 +17,7 @@ class CountryDB:
             self.data = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             end = len(self.data)
-            marker = self.data.rfind(MARKER, max(0, end - 128 * 1024))
+            marker = self.data.rfind(MARKER, max(0, end - MMDB_METADATA_MAX_SIZE))
             if marker < 0:
                 raise ValueError("missing MaxMind metadata")
             meta, _ = self._decode(marker + len(MARKER), 0)
