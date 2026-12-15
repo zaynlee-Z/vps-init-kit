@@ -9,15 +9,42 @@
 #   5. 仅生成完整编排目录与配置，【绝不自动拉起容器】，确保管理员逐个审阅、逐个启动！
 # ==============================================================================
 
-readonly SRV_ROOT="/srv"
-readonly SRV_PORTS_FILE="/srv/ops/ports.env"
+if [[ -n "${VPSKIT_HOST_ROOT:-}" ]]; then
+    readonly SRV_ROOT="${VPSKIT_HOST_ROOT%/}/srv"
+else
+    readonly SRV_ROOT="/srv"
+fi
+readonly SRV_PORTS_FILE="$SRV_ROOT/ops/ports.env"
 
-readonly -a _SRV_PORT_VARS=(
-    DOCKGE_PORT NPM_ADMIN_PORT SUI_PANEL_PORT SUI_SUB_LOCAL_PORT SUI_REALITY_PORT
-    SUI_HY2_PORT SUI_ANYTLS_PORT CPA_ADMIN_PORT CPA_KEEPER_PORT CPA_OAUTH_LOCAL_PORT
-    KOMARI_LOCAL_PORT VW_LOCAL_PORT FB_PORT DERP_PORT DERP_STUN_PORT WARP_LOCAL_PORT
-    SUBBOOST_LOCAL_PORT
-)
+_srv_registry() {
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/stack_registry.py" "$@"
+}
+
+_srv_selected() {
+    if [[ -v SRV_SELECTION ]]; then
+        [[ ",$SRV_SELECTION," == *",$1,"* ]]
+    else
+        ! declare -F stack_enabled >/dev/null || stack_enabled "$1"
+    fi
+}
+
+_srv_ids() {
+    if [[ -v SRV_SELECTION ]]; then
+        printf '%s\n' "$SRV_SELECTION"
+    elif [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+        printf '%s\n' "$VPSKIT_HOST_STACKS"
+    else
+        _srv_registry list --csv
+    fi
+}
+
+_srv_write_manifest() {
+    local -a flags=()
+    _srv_shield_enabled && flags+=(--shield)
+    [[ "${SRV_LEGACY:-false}" == true ]] && flags+=(--legacy)
+    _srv_registry write-manifest --srv-root "$SRV_ROOT" --stacks "$SRV_SELECTION" "${flags[@]}"
+}
+
 _USED_PORTS_SESSION=()
 
 # 在调用方 shell 中预留端口，先随机起点再逐个检查，避免重复抽取和无限循环。
@@ -97,25 +124,6 @@ _ensure_service_uid() {
     fi
 }
 
-# 安全更新或追加 /srv/ops/ports.env 中的单个键值
-_upsert_ports_env_var() {
-    local key="$1"
-    local val="$2"
-    [[ ! -f "$SRV_PORTS_FILE" ]] && return 0
-    local tmp_f
-    tmp_f="$(mktemp -- "${SRV_PORTS_FILE%/*}/.ports.env.XXXXXXXX")" || return 1
-    if ! awk -v k="$key" -v v="$val" '
-        BEGIN { found=0 }
-        $0 ~ "^" k "=" { print k "=\"" v "\""; found=1; next }
-        { print }
-        END { if (!found) print k "=\"" v "\"" }
-    ' "$SRV_PORTS_FILE" > "$tmp_f" || ! chown root:root "$tmp_f" ||
-        ! mv -fT -- "$tmp_f" "$SRV_PORTS_FILE"; then
-        rm -f -- "$tmp_f"
-        return 1
-    fi
-}
-
 # 规范化订阅路径前缀（确保以 / 开头且以 / 结尾，如 /sub/）
 _normalize_sub_path() {
     local p="${1:-/sub/}"
@@ -137,163 +145,84 @@ _srv_load_ports() {
     done <<< "$entries"
 }
 
-# 初始化或读取持久化的随机高位端口与初始密钥
+# Reserve retained ports too, including resources of temporarily disabled stacks.
 _init_or_load_srv_ports() {
-    install -d -m 0700 "${SRV_ROOT}/ops"
-
+    install -d -m 0700 "${SRV_ROOT}/ops" || return 1
+    local ids keys key suffix secret first=true
+    local -a _SRV_PORT_VARS=() missing=() fields=()
+    ids="$(_srv_ids)" || return 1
+    keys="$(_srv_registry ports)" || return 1
+    mapfile -t _SRV_PORT_VARS <<< "$keys"
+    # Avoid reusing values left in the menu process by another operation.
+    local settings
+    settings="$(_srv_state keys)" || return 1
+    for key in $settings; do unset "$key"; done
     if [[ -f "$SRV_PORTS_FILE" ]]; then
-        log_info "检测到已有端口与密钥档案 (${SRV_PORTS_FILE})，保持既有分配不变。"
+        first=false
         _srv_load_ports || return 1
-
         _validate_srv_port_matrix true || return 1
-        local -a missing_ports=()
-        local key
-        for key in DERP_PORT DERP_STUN_PORT WARP_LOCAL_PORT CPA_KEEPER_PORT SUBBOOST_LOCAL_PORT; do
-            [[ -n "${!key:-}" ]] || missing_ports+=("$key")
-        done
-        if (( ${#missing_ports[@]} > 0 )); then
-            _allocate_srv_ports "${missing_ports[@]}" || return 1
-        fi
-        _validate_srv_port_matrix || return 1
-        for key in "${missing_ports[@]}"; do
-            _upsert_ports_env_var "$key" "${!key}" || return 1
-        done
-
-        # 平滑补齐旧档案缺失的固定内网 IP 和密钥。
-        for key in NPM_NET_IP SUI_NET_IP WARP_NET_IP; do
-            [[ -z "${!key:-}" ]] || continue
-            local suffix
-            case "$key" in NPM_NET_IP) suffix=10 ;; SUI_NET_IP) suffix=20 ;; WARP_NET_IP) suffix=80 ;; esac
-            printf -v "$key" '%s.%s' "${NET_CORE_PREFIX:-172.22.0}" "$suffix"
-            _upsert_ports_env_var "$key" "${!key}" || return 1
-        done
-        for key in PROM_SCRAPE_TOKEN KEEPER_LOGIN_PASSWORD SUBBOOST_DB_PASSWORD SUBBOOST_ENCRYPTION_KEY SUBBOOST_JWT_SECRET SUBBOOST_CRON_SECRET SUBBOOST_SETUP_TOKEN; do
-            if [[ "$key" == SUBBOOST_SETUP_TOKEN && -v SUBBOOST_SETUP_TOKEN ]] || [[ -n "${!key:-}" ]]; then
-                continue
-            fi
-            local secret
-            case "$key" in
-                PROM_SCRAPE_TOKEN) secret="prom-$(_gen_secret_hex 20)" ;;
-                KEEPER_LOGIN_PASSWORD) secret="$(_gen_secret_hex 16)" ;;
-                SUBBOOST_DB_PASSWORD) secret="$(_gen_secret_hex 24)" ;;
-                *) secret="$(_gen_secret_hex 32)" ;;
-            esac
-            printf -v "$key" '%s' "$secret"
-            _upsert_ports_env_var "$key" "$secret" || return 1
-        done
-
-        # 处理可选域名 / s-ui 管理员账号 / 订阅路径前缀 / N100 TS IP 的持久化与 CLI 覆盖
-        [[ -n "${CLI_SRV_DOMAIN:-}" ]] && SRV_DOMAIN="$CLI_SRV_DOMAIN"
-        [[ -n "${CLI_SUI_ADMIN:-}" ]] && SUI_ADMIN_USER="$CLI_SUI_ADMIN"
-        [[ -n "${CLI_SUI_SUB_PATH:-}" ]] && SUI_SUB_PATH="$(_normalize_sub_path "$CLI_SUI_SUB_PATH")"
-        [[ -n "${CLI_N100_TS_IP:-}" ]] && N100_TS_IP="$CLI_N100_TS_IP"
-
-        SRV_DOMAIN="${SRV_DOMAIN:-example.com}"
-        SUI_ADMIN_USER="${SUI_ADMIN_USER:-YOUR_ADMIN_USER}"
-        SUI_SUB_PATH="$(_normalize_sub_path "${SUI_SUB_PATH:-/sub/}")"
-        N100_TS_IP="${N100_TS_IP:-100.64.0.254}"
-
-        _upsert_ports_env_var "SRV_DOMAIN" "$SRV_DOMAIN" || return 1
-        _upsert_ports_env_var "SUI_ADMIN_USER" "$SUI_ADMIN_USER" || return 1
-        _upsert_ports_env_var "SUI_SUB_PATH" "$SUI_SUB_PATH" || return 1
-        _upsert_ports_env_var "N100_TS_IP" "$N100_TS_IP" || return 1
-        return 0
     fi
-
-    local sys_tz
-    sys_tz="$(timedatectl show -p Timezone --value 2>/dev/null || echo "Etc/UTC")"
-
-    _allocate_srv_ports "${_SRV_PORT_VARS[@]}" || return 1
-    _validate_srv_port_matrix || return 1
-
-    NPM_NET_IP="${NET_CORE_PREFIX:-172.22.0}.10"
-    SUI_NET_IP="${NET_CORE_PREFIX:-172.22.0}.20"
-    WARP_NET_IP="${NET_CORE_PREFIX:-172.22.0}.80"
-
-    SRV_DOMAIN="${CLI_SRV_DOMAIN:-example.com}"
-    SUI_ADMIN_USER="${CLI_SUI_ADMIN:-YOUR_ADMIN_USER}"
-    SUI_SUB_PATH="$(_normalize_sub_path "${CLI_SUI_SUB_PATH:-/sub/}")"
-    N100_TS_IP="${CLI_N100_TS_IP:-100.64.0.254}"
-
-    if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
-        [[ -z "${CLI_SRV_DOMAIN:-}" ]] && prompt_input "请输入你的主域名以预渲染配置片段 (留空回车用 example.com)" "example.com" SRV_DOMAIN
-        [[ -z "${CLI_SUI_ADMIN:-}" ]] && prompt_input "请输入 s-ui 唯一管理员用户名以预渲染单账号规则" "YOUR_ADMIN_USER" SUI_ADMIN_USER
-        if [[ -z "${CLI_SUI_SUB_PATH:-}" ]]; then
-            local input_sub_path=""
-            prompt_input "请输入 s-ui 订阅路径前缀 (若打算在面板修改订阅路径请同步填写)" "/sub/" input_sub_path
-            SUI_SUB_PATH="$(_normalize_sub_path "$input_sub_path")"
-        fi
+    keys="$(_srv_registry ports --stacks "$ids")" || return 1
+    for key in $keys; do
+        [[ -n "${!key:-}" ]] || missing+=("$key")
+    done
+    if (( ${#missing[@]} )); then
+        _allocate_srv_ports "${missing[@]}" || return 1
+        fields+=("${missing[@]}")
     fi
+    _validate_srv_port_matrix true || return 1
 
-    CPA_API_KEY="sk-cpa-$(_gen_secret_hex 20)"
-    CPA_MGMT_SECRET="$(_gen_secret_hex 20)"
-    KEEPER_LOGIN_PASSWORD="$(_gen_secret_hex 16)"
-    PROM_SCRAPE_TOKEN="prom-$(_gen_secret_hex 20)"
-    VW_ADMIN_TOKEN="$(_gen_secret_hex 24)"
-    SUBBOOST_DB_PASSWORD="$(_gen_secret_hex 24)"
-    SUBBOOST_ENCRYPTION_KEY="$(_gen_secret_hex 32)"
-    SUBBOOST_JWT_SECRET="$(_gen_secret_hex 32)"
-    SUBBOOST_CRON_SECRET="$(_gen_secret_hex 32)"
-    SUBBOOST_SETUP_TOKEN="$(_gen_secret_hex 32)"
+    keys="$(_srv_registry static-ips --stacks "$ids")" || return 1
+    while read -r key suffix; do
+        [[ -n "$key" && -z "${!key:-}" ]] || continue
+        printf -v "$key" '%s.%s' "${NET_CORE_PREFIX:-172.22.0}" "$suffix"
+        fields+=("$key")
+    done <<< "$keys"
+    keys="$(_srv_registry secrets --stacks "$ids")" || return 1
+    for key in $keys; do
+        if [[ -n "${!key:-}" || ( "$key" == SUBBOOST_SETUP_TOKEN && -v SUBBOOST_SETUP_TOKEN ) ]]; then
+            continue
+        fi
+        case "$key" in
+            CPA_API_KEY) secret="sk-cpa-$(_gen_secret_hex 20)" ;;
+            CPA_MGMT_SECRET) secret="$(_gen_secret_hex 20)" ;;
+            PROM_SCRAPE_TOKEN) secret="prom-$(_gen_secret_hex 20)" ;;
+            KEEPER_LOGIN_PASSWORD) secret="$(_gen_secret_hex 16)" ;;
+            VW_ADMIN_TOKEN|SUBBOOST_DB_PASSWORD) secret="$(_gen_secret_hex 24)" ;;
+            *) secret="$(_gen_secret_hex 32)" ;;
+        esac || return 1
+        printf -v "$key" '%s' "$secret"
+        fields+=("$key")
+    done
 
-    (
-        umask 077
-        cat > "$SRV_PORTS_FILE" <<EOF
-# Auto-generated by vps-init-kit (chmod 0600)
-SRV_TZ="${sys_tz}"
-
-# [B级 Tailscale 私网管理端口]
-DOCKGE_PORT=${DOCKGE_PORT}
-NPM_ADMIN_PORT=${NPM_ADMIN_PORT}
-SUI_PANEL_PORT=${SUI_PANEL_PORT}
-CPA_ADMIN_PORT=${CPA_ADMIN_PORT}
-CPA_KEEPER_PORT=${CPA_KEEPER_PORT}
-FB_PORT=${FB_PORT}
-
-# [C级 公网代理入站随机高位端口 (s-ui)]
-SUI_REALITY_PORT=${SUI_REALITY_PORT}
-SUI_HY2_PORT=${SUI_HY2_PORT}
-SUI_ANYTLS_PORT=${SUI_ANYTLS_PORT}
-
-# [C级 Tailscale 私有防白嫖 DERP 中转高位端口 (07-derper)]
-DERP_PORT=${DERP_PORT}
-DERP_STUN_PORT=${DERP_STUN_PORT}
-
-# [A级 纯本地回环 127.0.0.1 内部端口]
-SUI_SUB_LOCAL_PORT=${SUI_SUB_LOCAL_PORT}
-CPA_OAUTH_LOCAL_PORT=${CPA_OAUTH_LOCAL_PORT}
-KOMARI_LOCAL_PORT=${KOMARI_LOCAL_PORT}
-VW_LOCAL_PORT=${VW_LOCAL_PORT}
-WARP_LOCAL_PORT=${WARP_LOCAL_PORT}
-SUBBOOST_LOCAL_PORT=${SUBBOOST_LOCAL_PORT}
-
-# [Docker net_core 固定内网 IP (双救援白名单与 WARP 内网解耦)]
-NPM_NET_IP=${NPM_NET_IP}
-SUI_NET_IP=${SUI_NET_IP}
-WARP_NET_IP=${WARP_NET_IP}
-
-# [业务域名、s-ui 路由与 N100 监控穿透边界参数]
-SRV_DOMAIN="${SRV_DOMAIN}"
-SUI_ADMIN_USER="${SUI_ADMIN_USER}"
-SUI_SUB_PATH="${SUI_SUB_PATH}"
-N100_TS_IP="${N100_TS_IP}"
-
-# [初始随机高强度密钥]
-CPA_API_KEY="${CPA_API_KEY}"
-CPA_MGMT_SECRET="${CPA_MGMT_SECRET}"
-KEEPER_LOGIN_PASSWORD="${KEEPER_LOGIN_PASSWORD}"
-PROM_SCRAPE_TOKEN="${PROM_SCRAPE_TOKEN}"
-VW_ADMIN_TOKEN="${VW_ADMIN_TOKEN}"
-SUBBOOST_DB_PASSWORD="${SUBBOOST_DB_PASSWORD}"
-SUBBOOST_ENCRYPTION_KEY="${SUBBOOST_ENCRYPTION_KEY}"
-SUBBOOST_JWT_SECRET="${SUBBOOST_JWT_SECRET}"
-SUBBOOST_CRON_SECRET="${SUBBOOST_CRON_SECRET}"
-SUBBOOST_SETUP_TOKEN="${SUBBOOST_SETUP_TOKEN}"
-EOF
-    )
-    chmod 0600 "$SRV_PORTS_FILE"
-    chown root:root "$SRV_PORTS_FILE"
-    log_ok "已生成全套随机高位端口与初始密钥档案: ${SRV_PORTS_FILE}"
+    if [[ -z "${SRV_TZ:-}" ]]; then
+        SRV_TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo Etc/UTC)"
+        fields+=(SRV_TZ)
+    fi
+    SRV_DOMAIN="${CLI_SRV_DOMAIN:-${SRV_DOMAIN:-example.com}}"
+    N100_TS_IP="${CLI_N100_TS_IP:-${N100_TS_IP:-100.64.0.254}}"
+    fields+=(SRV_DOMAIN N100_TS_IP)
+    if [[ "$first" == true && "${NON_INTERACTIVE:-false}" != true && -z "${CLI_SRV_DOMAIN:-}" ]]; then
+        prompt_input "请输入主域名" "example.com" SRV_DOMAIN
+    fi
+    if _srv_selected 02-s-ui; then
+        SUI_ADMIN_USER="${CLI_SUI_ADMIN:-${SUI_ADMIN_USER:-YOUR_ADMIN_USER}}"
+        SUI_SUB_PATH="${CLI_SUI_SUB_PATH:-${SUI_SUB_PATH:-/sub/}}"
+        if [[ "$first" == true && "${NON_INTERACTIVE:-false}" != true ]]; then
+            [[ -n "${CLI_SUI_ADMIN:-}" ]] || prompt_input "请输入 s-ui 唯一管理员用户名" "YOUR_ADMIN_USER" SUI_ADMIN_USER
+            [[ -n "${CLI_SUI_SUB_PATH:-}" ]] || prompt_input "请输入 s-ui 订阅路径前缀" "/sub/" SUI_SUB_PATH
+        fi
+        SUI_SUB_PATH="$(_normalize_sub_path "$SUI_SUB_PATH")"
+        fields+=(SUI_ADMIN_USER SUI_SUB_PATH)
+    fi
+    # Publish all additions atomically. Unknown legacy assignments remain opaque.
+    for key in "${fields[@]}"; do
+        [[ "${!key}" != *$'\n'* ]] || return 1
+    done
+    {
+        for key in "${fields[@]}"; do printf '%s=%s\n' "$key" "${!key}"; done
+    } | _srv_state update-ports "$SRV_ROOT" "$ids" || return 1
+    _srv_load_ports
 }
 
 # 构建 /srv 四层目录结构与最小权限控制
@@ -301,7 +230,13 @@ _setup_srv_directories_and_permissions() {
     log_info "正在构建 /srv/{stacks,data,logs,ops} 四层目录与最小权限边界..."
 
     _srv_ensure_service_users || return 1
-    _srv_state bind-dirs "$SRV_ROOT" || return 1
+    _srv_state bind-dirs "$SRV_ROOT" "$(_srv_ids)" || return 1
+    _srv_selected 03-cpa || return 0
+    local trusted_proxies="trusted-proxies: []"
+    if _srv_selected 01-npmplus; then
+        trusted_proxies="trusted-proxies:
+  - \"${NPM_NET_IP}/32\""
+    fi
 
     # 03-cpa (UID 20030 业务状态可写 + root:20030 插件二进制只读防篡改)
     local cpa_template_status
@@ -315,8 +250,7 @@ host: ""
 port: 8317
 auth-dir: "/CLIProxyAPI/auths"
 # 仅信任 NPMplus 固定内网 IP 透传真实客户端 IP（防客户端伪造 X-Forwarded-For）
-trusted-proxies:
-  - "${NPM_NET_IP:-172.22.0.10}/32"
+${trusted_proxies}
 
 remote-management:
   allow-remote: true
@@ -432,7 +366,8 @@ EOF
     fi
 
     # 注册 03-cpa 归档库每日自动 GC 与 15GiB 磁盘红线清理守护任务 (守护 20GB 预算上限)
-    write_file_idempotent "/etc/cron.daily/vpskit-cpa-archive-gc" 0755 <<'EOF' || true
+    local root="${VPSKIT_HOST_ROOT:-/}"
+    write_file_idempotent "${root%/}/etc/cron.daily/vpskit-cpa-archive-gc" 0755 <<'EOF' || true
 #!/usr/bin/env bash
 # Managed by vps-init-kit: CPA session archive online GC & 15GiB ceiling guard
 set -euo pipefail
@@ -492,48 +427,30 @@ _ensure_docker_net_core() {
     fi
 }
 
-# 将配置片段中的占位符安全渲染为本机实际参数
-_render_srv_snippet() {
-    local src="$1"
-    local dst="$2"
-    local safe_domain="${SRV_DOMAIN:-example.com}"
-    local safe_sub="${SUI_SUB_PATH:-/sub/}"
-    local safe_n100_ip="${N100_TS_IP:-100.64.0.254}"
-    local safe_prom_tok="${PROM_SCRAPE_TOKEN:-}"
-    local safe_cpa_mgmt="${CPA_MGMT_SECRET:-}"
-
-    # 剥离可能破坏 sed 分隔符的字符
-    safe_domain="${safe_domain//[|&\\]/}"
-    safe_domain="${safe_domain,,}"
-    safe_sub="${safe_sub//[|&\\]/}"
-    safe_n100_ip="${safe_n100_ip//[|&\\]/}"
-    safe_prom_tok="${safe_prom_tok//[|&\\]/}"
-    safe_cpa_mgmt="${safe_cpa_mgmt//[|&\\]/}"
-
-    (
-        umask 077
-        sed \
-            -e "s|__SUI_NET_IP__|${SUI_NET_IP}|g" \
-            -e "s|__NPM_NET_IP__|${NPM_NET_IP}|g" \
-            -e "s|__WARP_NET_IP__|${WARP_NET_IP}|g" \
-            -e "s|__SRV_DOMAIN__|${safe_domain}|g" \
-            -e "s|__SUI_SUB_PATH__|${safe_sub}|g" \
-            -e "s|__N100_TS_IP__|${safe_n100_ip}|g" \
-            -e "s|__PROM_SCRAPE_TOKEN__|${safe_prom_tok}|g" \
-            -e "s|__CPA_MGMT_SECRET__|${safe_cpa_mgmt}|g" \
-            "$src" > "$dst"
-    )
-    chmod 0600 "$dst"
-    chown root:root "$dst"
+_srv_shield_enabled() {
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then cap_enabled shield
+    elif [[ -v SRV_SHIELD ]]; then [[ "$SRV_SHIELD" == true ]]
+    else ! declare -F cap_enabled >/dev/null || cap_enabled shield
+    fi
 }
 
-_srv_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
+_srv_snippets() {
+    local shield=false ids
+    ids="$(_srv_ids)" || return 1
+    _srv_shield_enabled && shield=true
+    PYTHONDONTWRITEBYTECODE=1 python3 "$VPSKIT_ROOT/lib/srv_admin_bind.py" snippets "$SRV_ROOT" "$ids" "$shield" \
+        "$SRV_DOMAIN" "${SUI_NET_IP:-}" "${NPM_NET_IP:-}" "${SUI_SUB_PATH:-/sub/}"
+}
 
 # Compare, preview and install the same profile-specific Compose file.
 _srv_compose() {
     local action="$1" stack="$2" source_file="${VPSKIT_ROOT}/templates/srv/stacks/$2/compose.yaml"
     local target="${SRV_ROOT}/stacks/${stack}/compose.yaml"
-    if [[ "$stack" == 01-npmplus ]] && ! _srv_shield_enabled; then
+    if [[ "$stack" == 03-cpa ]] && ! _srv_selected 01-npmplus; then
+        local rendered
+        rendered="$(sed '/^ *- TRUSTED_PROXY_CIDRS=/d' "$source_file")" || return 1
+        _srv_compose_file "$action" /dev/stdin "$target" <<< "$rendered"
+    elif [[ "$stack" == 01-npmplus ]] && ! _srv_shield_enabled; then
         local rendered
         rendered="$(sed '\|^ *- /run/vpskit-shield-http:/run/vpskit-shield-http$|d' "$source_file")" || return 1
         _srv_compose_file "$action" /dev/stdin "$target" <<< "$rendered"
@@ -552,24 +469,14 @@ _srv_compose_file() {
 
 # 渲染各独立 Stack 的 compose.yaml（支持三态智能对比 + 快照备份升级）与 0600 .env 文件
 _render_stack_files() {
-    local tpl_base="${VPSKIT_ROOT}/templates/srv"
-    local stacks=(
-        "00-dockge"
-        "01-npmplus"
-        "02-s-ui"
-        "03-cpa"
-        "04-komari"
-        "05-vaultwarden"
-        "06-filebrowser"
-        "07-derper"
-        "08-warp"
-        "09-subboost"
-    )
-
+    local ids
+    local -a stacks=()
+    ids="$(_srv_ids)" || return 1
+    IFS=, read -ra stacks <<< "$ids"
     local s dst_dir outdated_stacks=()
     for s in "${stacks[@]}"; do
         dst_dir="${SRV_ROOT}/stacks/${s}"
-        install -d -m 0750 -o root -g root "$dst_dir"
+        install -d -m 0750 -o root -g root "$dst_dir" || return 1
         if [[ ! -f "${dst_dir}/compose.yaml" ]]; then
             _srv_compose install "$s" || return 1
         elif ! _srv_compose compare "$s"; then
@@ -606,35 +513,27 @@ _render_stack_files() {
         fi
     fi
 
-    python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$SRV_ROOT" || return 1
-
-    # 补齐 Nginx 边缘防护片段；--edge-render 已生成 s-ui 路由 JSON。
-    _render_srv_snippet "${tpl_base}/nginx-snippets/cpa-v1-guard.conf"        "${SRV_ROOT}/ops/nginx-snippets/cpa-v1-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/admin-rescue-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-rescue-guard.conf"
-    if _srv_shield_enabled; then
-        _render_srv_snippet "${tpl_base}/nginx-snippets/admin-shield-guard.conf"  "${SRV_ROOT}/ops/nginx-snippets/admin-shield-guard.conf"
-    fi
-    _render_srv_snippet "${tpl_base}/nginx-snippets/admin-sui-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-sui-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/admin-cpa-guard.conf"     "${SRV_ROOT}/ops/nginx-snippets/admin-cpa-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/sui-sub-guard.conf"       "${SRV_ROOT}/ops/nginx-snippets/sui-sub-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/subboost-guard.conf"      "${SRV_ROOT}/ops/nginx-snippets/subboost-guard.conf"
-    _render_srv_snippet "${tpl_base}/nginx-snippets/geoip-region-example.conf" "${SRV_ROOT}/ops/nginx-snippets/geoip-region-example.conf"
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$SRV_ROOT" "$ids" || return 1
+    _srv_snippets || return 1
 
     # 幂等写入各服务的 .env (已存在则绝不覆盖用户手改过的参数)
-    _write_env_once "${SRV_ROOT}/stacks/00-dockge/.env" <<EOF
+    if _srv_selected 00-dockge; then
+        _write_env_once "${SRV_ROOT}/stacks/00-dockge/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 DOCKGE_PORT=${DOCKGE_PORT}
 EOF
-
-    _write_env_once "${SRV_ROOT}/stacks/01-npmplus/.env" <<EOF
+    fi
+    if _srv_selected 01-npmplus; then
+        _write_env_once "${SRV_ROOT}/stacks/01-npmplus/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 NPM_ADMIN_PORT=${NPM_ADMIN_PORT}
 NPM_NET_IP=${NPM_NET_IP}
 ACME_EMAIL=admin@example.com
 EOF
-    _ensure_env_key "${SRV_ROOT}/stacks/01-npmplus/.env" "NPM_NET_IP" "${NPM_NET_IP}"
-
-    _write_env_once "${SRV_ROOT}/stacks/02-s-ui/.env" <<EOF
+        _ensure_env_key "${SRV_ROOT}/stacks/01-npmplus/.env" "NPM_NET_IP" "${NPM_NET_IP}" || return 1
+    fi
+    if _srv_selected 02-s-ui; then
+        _write_env_once "${SRV_ROOT}/stacks/02-s-ui/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 SUI_PANEL_PORT=${SUI_PANEL_PORT}
 SUI_SUB_LOCAL_PORT=${SUI_SUB_LOCAL_PORT}
@@ -643,31 +542,35 @@ SUI_HY2_PORT=${SUI_HY2_PORT}
 SUI_ANYTLS_PORT=${SUI_ANYTLS_PORT}
 SUI_NET_IP=${SUI_NET_IP}
 EOF
-    _ensure_env_key "${SRV_ROOT}/stacks/02-s-ui/.env" "SUI_NET_IP" "${SUI_NET_IP}"
-
-    _write_env_once "${SRV_ROOT}/stacks/03-cpa/.env" <<EOF
+        _ensure_env_key "${SRV_ROOT}/stacks/02-s-ui/.env" "SUI_NET_IP" "${SUI_NET_IP}" || return 1
+    fi
+    if _srv_selected 03-cpa; then
+        _write_env_once "${SRV_ROOT}/stacks/03-cpa/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 CLI_PROXY_IMAGE=docker.io/eceasy/cli-proxy-api:latest
 CPA_KEEPER_IMAGE=ghcr.io/willxup/cpa-usage-keeper:latest
 CPA_ADMIN_PORT=${CPA_ADMIN_PORT}
 CPA_KEEPER_PORT=${CPA_KEEPER_PORT}
 CPA_OAUTH_LOCAL_PORT=${CPA_OAUTH_LOCAL_PORT}
-NPM_NET_IP=${NPM_NET_IP}
 CPA_MGMT_SECRET=${CPA_MGMT_SECRET}
 KEEPER_LOGIN_PASSWORD=${KEEPER_LOGIN_PASSWORD}
 EOF
-    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_IMAGE" "ghcr.io/willxup/cpa-usage-keeper:latest"
-    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_PORT" "${CPA_KEEPER_PORT}"
-    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "NPM_NET_IP" "${NPM_NET_IP}"
-    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_MGMT_SECRET" "${CPA_MGMT_SECRET}"
-    _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "KEEPER_LOGIN_PASSWORD" "${KEEPER_LOGIN_PASSWORD}"
-
-    _write_env_once "${SRV_ROOT}/stacks/04-komari/.env" <<EOF
+        _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_IMAGE" "ghcr.io/willxup/cpa-usage-keeper:latest" || return 1
+        _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_KEEPER_PORT" "${CPA_KEEPER_PORT}" || return 1
+        if _srv_selected 01-npmplus; then
+            _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "NPM_NET_IP" "${NPM_NET_IP}" || return 1
+        fi
+        _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "CPA_MGMT_SECRET" "${CPA_MGMT_SECRET}" || return 1
+        _ensure_env_key "${SRV_ROOT}/stacks/03-cpa/.env" "KEEPER_LOGIN_PASSWORD" "${KEEPER_LOGIN_PASSWORD}" || return 1
+    fi
+    if _srv_selected 04-komari; then
+        _write_env_once "${SRV_ROOT}/stacks/04-komari/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 KOMARI_LOCAL_PORT=${KOMARI_LOCAL_PORT}
 EOF
-
-    _write_env_once "${SRV_ROOT}/stacks/05-vaultwarden/.env" <<EOF
+    fi
+    if _srv_selected 05-vaultwarden; then
+        _write_env_once "${SRV_ROOT}/stacks/05-vaultwarden/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 VW_LOCAL_PORT=${VW_LOCAL_PORT}
 ROCKET_PORT=8080
@@ -677,29 +580,33 @@ INVITATIONS_ALLOWED=true
 WEBSOCKET_ENABLED=true
 ADMIN_TOKEN=${VW_ADMIN_TOKEN}
 EOF
-
-    _write_env_once "${SRV_ROOT}/stacks/06-filebrowser/.env" <<EOF
+    fi
+    if _srv_selected 06-filebrowser; then
+        _write_env_once "${SRV_ROOT}/stacks/06-filebrowser/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 FB_PORT=${FB_PORT}
 EOF
-
-    detect_network
-    local derp_host_ip="${PUBLIC_IPV4:-127.0.0.1}"
-    _write_env_once "${SRV_ROOT}/stacks/07-derper/.env" <<EOF
+    fi
+    if _srv_selected 07-derper; then
+        detect_network
+        local derp_host_ip="${PUBLIC_IPV4:-127.0.0.1}"
+        _write_env_once "${SRV_ROOT}/stacks/07-derper/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 DERP_HOST=${derp_host_ip}
 DERP_PORT=${DERP_PORT}
 DERP_STUN_PORT=${DERP_STUN_PORT}
 EOF
-
-    _write_env_once "${SRV_ROOT}/stacks/08-warp/.env" <<EOF
+    fi
+    if _srv_selected 08-warp; then
+        _write_env_once "${SRV_ROOT}/stacks/08-warp/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 WARP_LOCAL_PORT=${WARP_LOCAL_PORT}
 WARP_NET_IP=${WARP_NET_IP}
 WARP_LICENSE_KEY=
 EOF
-
-    _write_env_once "${SRV_ROOT}/stacks/09-subboost/.env" <<EOF
+    fi
+    if _srv_selected 09-subboost; then
+        _write_env_once "${SRV_ROOT}/stacks/09-subboost/.env" <<EOF || return 1
 TZ=${SRV_TZ}
 SUBBOOST_IMAGE=ghcr.io/subboost/subboost:latest
 SUBBOOST_LOCAL_PORT=${SUBBOOST_LOCAL_PORT}
@@ -713,32 +620,31 @@ SUBBOOST_SETUP_TOKEN=${SUBBOOST_SETUP_TOKEN}
 TRUST_PROXY_HEADERS=true
 APP_URL=https://boost.${SRV_DOMAIN}
 EOF
-    if [[ "${SRV_DOMAIN}" != "example.com" ]] && grep -qx 'APP_URL=https://boost\.example\.com' "${SRV_ROOT}/stacks/09-subboost/.env" 2>/dev/null; then
-        sed -i "s|^APP_URL=https://boost\\.example\\.com$|APP_URL=https://boost.${SRV_DOMAIN}|" "${SRV_ROOT}/stacks/09-subboost/.env"
-        chmod 0600 "${SRV_ROOT}/stacks/09-subboost/.env"
+        if [[ "${SRV_DOMAIN}" != "example.com" ]] && grep -qx 'APP_URL=https://boost\.example\.com' "${SRV_ROOT}/stacks/09-subboost/.env" 2>/dev/null; then
+            sed -i "s|^APP_URL=https://boost\\.example\\.com$|APP_URL=https://boost.${SRV_DOMAIN}|" "${SRV_ROOT}/stacks/09-subboost/.env"
+            chmod 0600 "${SRV_ROOT}/stacks/09-subboost/.env"
+        fi
     fi
-
-    # 若旧机器已存在未绑定静态 IP 的 compose.yaml 且刚才未选择同步，给出明确提示
-    if ! grep -q "ipv4_address:" "${SRV_ROOT}/stacks/01-npmplus/compose.yaml" 2>/dev/null || \
-       ! grep -q "ipv4_address:" "${SRV_ROOT}/stacks/02-s-ui/compose.yaml" 2>/dev/null; then
-        log_warn "检测到已有 01-npmplus 或 02-s-ui 的 compose.yaml 尚未包含固定内网 IP（双救援白名单必需）。"
-        log_warn "可执行: sudo vpskit --init-srv --sync-srv-templates 自动备份旧文件并同步最新模板。"
-    fi
-
-    log_ok "10 个独立服务编排文件夹 (/srv/stacks/00~09) 与 0600 .env 已就绪。"
+    for s in 01-npmplus 02-s-ui; do
+        if _srv_selected "$s" && ! grep -q "ipv4_address:" "$SRV_ROOT/stacks/$s/compose.yaml"; then
+            log_warn "$s 未配置固定内网 IP，可用 --init-srv --sync-srv-templates 备份并同步。"
+        fi
+    done
+    log_ok "${#stacks[@]} 个服务编排目录与 0600 .env 已就绪。"
 }
 
 _write_env_once() {
     local env_path="$1"
+    if [[ -L "$env_path" ]]; then return 1; fi
     if [[ -f "$env_path" ]]; then
-        chmod 0600 "$env_path"
+        chmod 0600 "$env_path" || return 1
         return 0
     fi
     (
         umask 077
         cat > "$env_path"
-    )
-    chmod 0600 "$env_path"
+    ) || return 1
+    chmod 0600 "$env_path" || return 1
     chown root:root "$env_path"
 }
 
@@ -758,7 +664,8 @@ _tailscale_corp_dns() {
 }
 
 _setup_warp_maintenance_timer() {
-    local unit="/etc/systemd/system/vpskit-warp-restart" timer
+    local root="${VPSKIT_HOST_ROOT:-/}"
+    local unit="${root%/}/etc/systemd/system/vpskit-warp-restart" timer
     [[ ${WARP_RESTART_CALENDAR+x} ]] || return 0
     local calendar="${WARP_RESTART_CALENDAR-}"
     if [[ -z "$calendar" ]]; then
@@ -793,6 +700,19 @@ _setup_warp_maintenance_timer() {
     systemctl daemon-reload || return 1
     systemctl enable --now vpskit-warp-restart.timer || return 1
     log_ok "WARP 维护定时器已启用（${calendar}，随机延迟最多 10 分钟）。"
+}
+
+_srv_public_rules() {
+    local action="$1" rules port proto
+    rules="$(_srv_registry public --stacks "$2")" || return 1
+    while read -r port proto; do
+        [[ -n "$port" ]] || continue
+        # UFW route rules match the destination after Docker DNAT (STUN 3478).
+        [[ "$port" != DERP_STUN_PORT ]] || continue
+        if [[ ! "$port" =~ ^[0-9]+$ ]]; then port="${!port:-}"; fi
+        [[ -n "$port" ]] || continue
+        "firewall_${action}_docker_port" "$port/$proto" || return 1
+    done <<< "$rules"
 }
 
 # 安装配置 Tailscale 私网 + UFW 端口精确放行 + Fail2ban NPMplus 规则
@@ -838,19 +758,12 @@ _setup_tailscale_ufw_and_fail2ban() {
             _inject_ufw_docker_rules || return 1
             _inject_ufw_docker_ipv6_rules || return 1
         fi
-        log_info "正在配置 UFW：信任 tailscale0 内网管理流量，并精确放行 443 与 s-ui / derper 节点端口..."
+        log_info "正在配置 UFW，信任 tailscale0 并放行已选栈的公网端口。"
         ufw allow 41641/udp comment 'Tailscale P2P UDP' >/dev/null || return 1
         ufw allow in on tailscale0 comment 'Tailscale Host Admin' >/dev/null || return 1
         ufw route allow in on tailscale0 comment 'Tailscale Docker Admin' >/dev/null || return 1
 
-        firewall_allow_docker_port "443/tcp" || return 1
-        firewall_allow_docker_port "443/udp" || return 1
-        firewall_allow_docker_port "${SUI_REALITY_PORT}/tcp" || return 1
-        firewall_allow_docker_port "${SUI_HY2_PORT}/udp" || return 1
-        firewall_allow_docker_port "${SUI_ANYTLS_PORT}/tcp" || return 1
-        # 07-derper: DERP_PORT 映射同名容器内端口，STUN 高位端口映射到容器内部 3478/udp
-        firewall_allow_docker_port "${DERP_PORT}/tcp" || return 1
-        firewall_allow_docker_port "3478/udp" || return 1
+        _srv_public_rules allow "$(_srv_ids)" || return 1
         if ! ufw reload; then
             log_err "UFW 重载失败。请核查 IPv4/IPv6 的 DOCKER-USER 链，并运行 vpskit --audit 验证。"
             return 1
@@ -864,6 +777,12 @@ _setup_tailscale_ufw_and_fail2ban() {
 
 # 生成 /srv/README.md 本机专属速查档案 (0600)
 _generate_srv_runbook() {
+    if [[ "${SRV_LEGACY:-false}" != true && ( -v SRV_SELECTION || "${VPSKIT_HOST_MODE:-}" == managed ) ]]; then
+        local shield=false
+        _srv_shield_enabled && shield=true
+        (set -o pipefail; _srv_state runbook "$SRV_ROOT" "$(_srv_ids)" "$shield" | _srv_state write-runbook "$SRV_ROOT")
+        return
+    fi
     local ts_ip="<执行 tailscale up --accept-dns=false 后获取的 100.x.y.z>"
     if command -v tailscale >/dev/null 2>&1; then
         local detected_ts
@@ -1066,19 +985,47 @@ EOF
     )
 }
 
-run_module_srv_stacks() {
+_srv_render_edge() {
+    _srv_selected 01-npmplus || return 0
+    local -a options=()
+    if [[ -n "${VPSKIT_HOST_ROOT:-}" ]]; then options+=(--root "$VPSKIT_HOST_ROOT"); fi
+    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" "${options[@]}"
+}
+
+run_module_srv_stacks() (
     log_step "模块 [07]: 初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack"
     require_root
     detect_os
 
+    local SRV_SELECTION SRV_LEGACY=false
+    if [[ "${OS_TIER:-}" == 2 ]]; then
+        log_err "EL 9/10 暂不支持业务栈初始化。"
+        return 1
+    fi
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+        SRV_SELECTION="$(_srv_registry list --csv --stacks "$VPSKIT_HOST_STACKS")" || return 1
+    elif [[ -n "${CLI_SRV_STACKS:-}" ]]; then
+        SRV_SELECTION="$(_srv_registry list --csv --stacks "$CLI_SRV_STACKS")" || return 1
+        local SRV_SHIELD=false
+    else
+        SRV_SELECTION="$(_srv_registry list --csv)" || return 1
+        SRV_LEGACY=true
+    fi
     _ensure_docker_net_core || return 1
     _init_or_load_srv_ports || return 1
     _setup_srv_directories_and_permissions || return 1
-    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" || return 1
+    _srv_write_manifest || return 1
+    _srv_render_edge || return 1
     _render_stack_files || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
-    _setup_warp_maintenance_timer || return 1
-    _generate_srv_runbook
+    if _srv_selected 08-warp; then _setup_warp_maintenance_timer || return 1; fi
+    _generate_srv_runbook || return 1
+    if [[ "$SRV_LEGACY" != true ]]; then
+        log_ok "已初始化 $SRV_SELECTION，未启动业务容器。"
+        log_info "下一步请执行 tailscale up --accept-dns=false，检查 /srv/README.md 和各栈 .env 后按需执行 docker compose up -d。"
+        if _srv_selected 01-npmplus; then log_info "准备好公网域名和网卡后，执行 sudo vpskit --edge-init-from-srv。"; fi
+        return 0
+    fi
 
     echo ""
     printf '%b┌────────────────────────────────────────────────────────────────────┐%b\n' "$C_GREEN" "$C_RESET"
@@ -1100,7 +1047,7 @@ run_module_srv_stacks() {
     printf '  下一步：1) 运行 %btailscale up --accept-dns=false%b 登录内网，避免 MagicDNS 改写 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。\n' "$C_CYAN" "$C_RESET"
     printf '          2) 查看 %bcat /srv/README.md%b 获取初始密钥、双救援白名单与 WARP 分流指南；\n' "$C_CYAN" "$C_RESET"
     printf '          3) 按需启动 %b08-warp%b 及其他服务，绝不干扰宿主机路由！\n\n' "$C_CYAN" "$C_RESET"
-}
+)
 
 # ==============================================================================
 # NPMplus 管理员邮箱自检与安全无痕密码重置工具 (vpskit --npm-reset-pw)
@@ -1399,6 +1346,153 @@ srv_containers_control_menu() {
     done
 }
 
+_srv_list_stacks() {
+    local inventory rows id service category containers state enabled name
+    inventory="$(_srv_registry inventory)" || return 1
+    rows="$(docker ps -a --format '{{.Names}} {{.State}}' 2>/dev/null)" || rows=""
+    printf '%-20s %s    %s    %s\n' "栈 ID" "分类" "管理" "容器状态"
+    while read -r id service category containers; do
+        enabled=停用
+        if host_is_managed_manifest; then
+            stack_enabled "$id" && enabled=启用
+        elif [[ -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
+            [[ ",$SRV_SELECTION," == *",$id,"* ]] && enabled=启用
+        elif [[ -f "$SRV_ROOT/stacks/$id/compose.yaml" ]]; then
+            enabled=启用
+        fi
+        printf '%-20s %s    %s   ' "$id" "$category" "$enabled"
+        for name in $containers; do
+            state="$(awk -v n="$name" '$1==n {print $2}' <<< "$rows")"
+            printf ' %s=%s' "$name" "${state:-未发现}"
+        done
+        echo
+    done <<< "$inventory"
+}
+
+_srv_confirm_disable() {
+    if [[ "${NON_INTERACTIVE:-false}" == true || ( ! -t 0 && "${VPSKIT_TEST_TTY:-false}" != true ) ]]; then
+        log_err "停用或降级需要交互终端输入大写 YES。"
+        return 1
+    fi
+    prompt_confirm_yes "$1" || { log_info "已取消。"; return 1; }
+}
+
+_srv_removed() {
+    local id
+    local -a previous removed=()
+    IFS=, read -ra previous <<< "$1"
+    for id in "${previous[@]}"; do
+        [[ ",$2," == *",$id,"* ]] || removed+=("$id")
+    done
+    local IFS=,
+    echo "${removed[*]}"
+}
+
+_srv_retire() (
+    local SRV_SELECTION="$1" root="${VPSKIT_HOST_ROOT:-/}"
+    [[ -n "$SRV_SELECTION" ]] || return 0
+    local SRV_RETIRING=true
+    _srv_stop_running_containers || { _srv_resume_stopped_containers; return 1; }
+    if _srv_selected 08-warp; then
+        local WARP_RESTART_CALENDAR=""
+        _setup_warp_maintenance_timer || return 1
+    fi
+    if _srv_selected 03-cpa; then
+        rm -f -- "${root%/}/etc/cron.daily/vpskit-cpa-archive-gc" || return 1
+    fi
+    if [[ -f "$SRV_PORTS_FILE" ]] && command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+        _srv_load_ports || return 1
+        _srv_public_rules deny "$SRV_SELECTION" || return 1
+    fi
+    if _srv_selected 02-s-ui; then
+        log_warn "请清理 NPMplus Proxy Host 的 Advanced 中旧 SUI_NET_IP 放行，并执行 --edge-audit。"
+    fi
+)
+
+_srv_refresh_selection() (
+    local SRV_SELECTION="$VPSKIT_HOST_STACKS"
+    if [[ -f "$SRV_PORTS_FILE" ]]; then
+        _srv_load_ports || return 1
+        SRV_DOMAIN="${SRV_DOMAIN:-example.com}"
+        _srv_write_manifest || return 1
+        _srv_snippets || return 1
+        if edge_managed; then
+            edge_cli --edge-upgrade || return 1
+        else
+            _srv_render_edge || return 1
+        fi
+        _generate_srv_runbook || return 1
+    elif [[ -d "$SRV_ROOT/ops" ]]; then
+        SRV_DOMAIN=example.com
+        _srv_write_manifest || return 1
+        _srv_snippets || return 1
+    fi
+)
+
+srv_stacks_command() {
+    local action="$1" root="${VPSKIT_HOST_ROOT:-/}"
+    shift
+    local ids next removed previous="$VPSKIT_HOST_STACKS"
+    ids="$(IFS=,; echo "$*")"
+    if [[ "$action" == list ]]; then
+        (( $# == 0 )) || { log_err "list 不接受栈 ID"; return 1; }
+        local SRV_SELECTION
+        SRV_SELECTION="$(_srv_registry read-manifest --csv --srv-root "$SRV_ROOT")" || return 1
+        _srv_list_stacks
+        return
+    fi
+    [[ "$action" == plan || -n "$ids" ]] || { log_err "需要指定栈 ID"; return 1; }
+    next="$(_host_manifest stacks "$action" "$ids" --root "$root")" || return 1
+    removed="$(_srv_removed "$previous" "$next")"
+    echo "目标业务栈 $next"
+    if [[ "$action" == plan ]]; then
+        _srv_registry ports --stacks "$next"
+        _srv_registry secrets --stacks "$next"
+        _srv_registry uids --stacks "$next"
+        _srv_registry static-ips --stacks "$next"
+        return
+    fi
+    require_root
+    if [[ -n "$removed" ]]; then
+        echo "将停止受管容器、撤销相应放行与片段，保留 /srv/data/*、端口及密钥。停用 $removed"
+        _srv_confirm_disable "确认停用 $removed" || return 1
+        _srv_retire "$removed" || return 1
+    fi
+    _host_manifest stacks "$action" "$ids" --root "$root" --publish >/dev/null || return 1
+    vpskit_load_capabilities || return 1
+    if [[ "$action" == disable ]]; then
+        _srv_refresh_selection || return 1
+    elif ! run_module_srv_stacks; then
+        _host_manifest stacks replace "$previous" --root "$root" --publish >/dev/null || return 1
+        vpskit_load_capabilities || return 1
+        _srv_refresh_selection || log_warn "请检查业务栈片段与当前声明是否一致。"
+        return 1
+    elif edge_managed; then
+        edge_cli --edge-upgrade || return 1
+    fi
+}
+
+srv_stacks_menu() {
+    local op ids
+    local -a names
+    while true; do
+        srv_stacks_command list || return 1
+        echo "  [1] 预览  [2] 添加或重新启用  [3] 停用并保留数据  [0] 返回"
+        prompt_input "选择操作" 0 op
+        case "$op" in
+            1) op=plan ;;
+            2) op=enable ;;
+            3) op=disable ;;
+            0|q|Q) return 0 ;;
+            *) continue ;;
+        esac
+        prompt_input "栈 ID（可用逗号分隔）" "" ids
+        [[ -n "$ids" || "$op" == plan ]] || continue
+        IFS=, read -ra names <<< "$ids"
+        srv_stacks_command "$op" "${names[@]}" || log_warn "本次操作未完成。"
+    done
+}
+
 # 主菜单 [6]: 容器与服务
 srv_services_menu() {
     require_root
@@ -1414,6 +1508,7 @@ srv_services_menu() {
         printf '  %b[1]%b 容器总览与重启\n' "$C_GREEN" "$C_RESET"
         [[ "$npm" == true ]] && printf '  %b[2]%b NPMplus 维护与改密\n' "$C_CYAN" "$C_RESET"
         [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
+        if cap_enabled srv; then echo "  [5] 业务栈清单、预览、启用与停用"; fi
         [[ "$komari" == true ]] && printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
@@ -1428,6 +1523,7 @@ srv_services_menu() {
             2) srv_npmplus_menu || true ;;
             3) srv_cpa_sync_plugins || true ;;
             4) run_module_komari || true ;;
+            5) if cap_enabled srv; then srv_stacks_menu; return; fi ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${s_choice}" ;;
         esac
@@ -1455,6 +1551,7 @@ _srv_cpa_ensure_viewer_config() {
 
 # 仅信任 NPMplus 单 IP 透传真实调用方 IP，兼容 v8 与旧扁平布局。
 _srv_cpa_ensure_trusted_proxies() {
+    _srv_selected 01-npmplus || return 0
     local out
     out="$(_srv_cpa trusted-proxies "${NPM_NET_IP:-}")" || return 1
     log_info "CPA trusted-proxies: ${out}"
@@ -1477,7 +1574,7 @@ srv_cpa_sync_plugins() {
         apt_install_safe curl ca-certificates || return 1
     fi
 
-    _ensure_service_uid 20030 svc_cpa || return 1
+    SRV_SELECTION=03-cpa _srv_ensure_service_users || return 1
     GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}" _srv_cpa plugin-sync "$goarch" || return 1
     _srv_cpa_ensure_viewer_config || return 1
     _srv_cpa_ensure_trusted_proxies || return 1
@@ -1502,23 +1599,6 @@ srv_cpa_sync_plugins() {
 #   3. 排除临时日志与宿主机强绑定运行态 (edge-runtime/state, nft, README)，避免跨机污染。
 #   4. 恢复时校验归档路径安全性（防路径穿越），保留数值 UID/GID，自动适配新机公网 IP、网桥与 UFW 规则。
 # ==============================================================================
-readonly -a _SRV_CONTAINER_STOP_ORDER=(
-    cpa-session-collector
-    cpa-keeper
-    cpa
-    subboost-cron
-    subboost
-    subboost-db
-    npmplus
-    s-ui
-    dockge
-    komari
-    vaultwarden
-    filebrowser
-    derper
-    warp
-)
-
 _SRV_STOPPED_CONTAINERS=()
 _SRV_STOP_IN_PROGRESS=""
 
@@ -1531,8 +1611,14 @@ _srv_archive_lock() {
 _srv_stop_running_containers() {
     command -v docker >/dev/null 2>&1 || return 0
     local running_list cname id
-    running_list="$(docker ps --no-trunc --format '{{.ID}} {{.Names}}')" || return 1
-    for cname in "${_SRV_CONTAINER_STOP_ORDER[@]}"; do
+    local -a filters=()
+    if [[ "${SRV_RETIRING:-false}" == true ]]; then
+        filters+=(--filter label=com.docker.compose.project)
+    fi
+    running_list="$(docker ps --no-trunc "${filters[@]}" --format '{{.ID}} {{.Names}}')" || return 1
+    local order
+    order="$(_srv_registry stop-order --stacks "$(_srv_ids)")" || return 1
+    for cname in $order; do
         id="$(awk -v name="$cname" '$2 == name {print $1; exit}' <<< "$running_list")"
         [[ -n "$id" ]] || continue
         log_info "正在平滑停止容器以保证数据库一致性: ${cname}"
@@ -1575,11 +1661,12 @@ _srv_resume_stopped_containers() {
 }
 
 _srv_ensure_service_users() {
-    _ensure_service_uid 20010 svc_npmplus || return 1
-    _ensure_service_uid 20030 svc_cpa || return 1
-    _ensure_service_uid 20040 svc_komari || return 1
-    _ensure_service_uid 20050 svc_vaultwarden || return 1
-    _ensure_service_uid 20060 svc_filebrowser
+    local users name uid
+    users="$(_srv_registry uids --stacks "$(_srv_ids)")" || return 1
+    while read -r name uid; do
+        [[ -n "$name" ]] || continue
+        _ensure_service_uid "$uid" "svc_$name" || return 1
+    done <<< "$users"
 }
 
 _srv_restore_network_plan() {
@@ -1592,7 +1679,7 @@ _srv_restore_network_plan() {
     elif [[ "$ipam" == null ]]; then
         ipam='[]'
     fi
-    _srv_state "$action" "$tree" <<< "$ipam"
+    _srv_state "$action" "$tree" ${SRV_SELECTION+"$SRV_SELECTION"} <<< "$ipam"
 }
 
 # 跨机打包备份 /srv 业务数据与配置 (vpskit --backup-srv)
@@ -1656,6 +1743,29 @@ srv_backup_archive() (
         [[ -e "${SRV_ROOT}/${sub}" ]] && include_items+=("srv/${sub}")
     done
     [[ "${#include_items[@]}" -eq 0 ]] && die "/srv 下无可备份的数据或配置目录。"
+
+    local inventory id service rest
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed || -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
+        local SRV_SELECTION
+        SRV_SELECTION="$(_srv_registry read-manifest --csv --srv-root "$SRV_ROOT")" || return 1
+        if [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+            if [[ ! -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
+                SRV_SELECTION="$VPSKIT_HOST_STACKS"
+                _srv_write_manifest || return 1
+            fi
+        fi
+        _srv_state audit "$SRV_ROOT" "$SRV_SELECTION" || return 1
+        inventory="$(_srv_registry inventory --stacks "$SRV_SELECTION")" || return 1
+        include_items=(srv/ops)
+        while read -r id service rest; do
+            [[ -n "$id" ]] || continue
+            [[ ! -d "$SRV_ROOT/stacks/$id" ]] || include_items+=("srv/stacks/$id")
+            [[ ! -d "$SRV_ROOT/data/$service" ]] || include_items+=("srv/data/$service")
+        done <<< "$inventory"
+        if _srv_selected 01-npmplus && [[ -d "$SRV_ROOT/data/vpskit-geoip" ]]; then
+            include_items+=(srv/data/vpskit-geoip)
+        fi
+    fi
 
     local tar_excludes=(
         "--exclude=srv/logs"
@@ -1741,7 +1851,9 @@ PYTHON
     local arc_bytes arc_sha stacks_summary="无"
     arc_bytes="$(du -h "$out_path" 2>/dev/null | awk '{print $1}' || echo "未知")"
     arc_sha="$(sha256sum "$out_path" 2>/dev/null | awk '{print $1}' || echo "未知")"
-    if [[ -d "${SRV_ROOT}/stacks" ]]; then
+    if [[ -v SRV_SELECTION ]]; then
+        stacks_summary="$SRV_SELECTION"
+    elif [[ -d "${SRV_ROOT}/stacks" ]]; then
         stacks_summary="$(find "${SRV_ROOT}/stacks" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null | xargs || echo "无")"
     fi
 
@@ -1760,6 +1872,10 @@ PYTHON
 # 跨机无损恢复 /srv 业务数据与配置 (vpskit --restore-srv <archive>)
 srv_restore_archive() (
     require_root
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && ! cap_enabled srv; then
+        log_err "请先启用 SRV 能力再恢复归档。"
+        return 1
+    fi
     detect_os
     log_step "/srv 业务栈跨机恢复与新机环境适配"
 
@@ -1820,6 +1936,16 @@ srv_restore_archive() (
 
     log_info "正在校验全部归档成员，并解包至 root 私有暂存目录..."
     _srv_state stage "$plain_tar" "$stage" || return 1
+    local SRV_LEGACY=true
+    if [[ -f "$stage/srv/ops/stack-manifest.json" || "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+        local SRV_SELECTION
+        SRV_LEGACY=false
+        SRV_SELECTION="$(_srv_state restore-selection "$stage/srv" "${VPSKIT_HOST_MODE:-legacy}" "${VPSKIT_HOST_STACKS:-}")" || return 1
+        if [[ "${VPSKIT_HOST_MODE:-}" != managed ]]; then
+            local SRV_SHIELD=false
+            if [[ "$(_srv_state archive-shield "$stage/srv")" == true ]]; then SRV_SHIELD=true; fi
+        fi
+    fi
     _srv_state check-merge "$stage" "$SRV_ROOT" || return 1
     _srv_restore_network_plan "$stage/srv" net-core >/dev/null || return 1
 
@@ -1864,7 +1990,7 @@ srv_restore_archive() (
     fi
     work="$(mktemp -d -- "$SRV_ROOT/.vpskit-restore.XXXXXXXX")" || return 1
     log_info "正在准备恢复目录并保留现有 /srv 数据..."
-    _srv_state prepare-commit "$stage" "$SRV_ROOT" "$work" || return 1
+    _srv_state prepare-commit "$stage" "$SRV_ROOT" "$work" ${SRV_SELECTION+"$SRV_SELECTION"} || return 1
 
     # Recheck the merged candidate, including any .env retained from the target host.
     local plan subnet gateway
@@ -1879,9 +2005,9 @@ srv_restore_archive() (
 
     _srv_state clear-runtime "$work/srv" || return 1
     _srv_state migrate-edge "$work/srv" || return 1
-    python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$work/srv" || return 1
+    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$work/srv" "$(_srv_ids)" || return 1
     detect_network
-    if [[ -n "${PUBLIC_IPV4:-}" ]]; then
+    if _srv_selected 07-derper && [[ -n "${PUBLIC_IPV4:-}" ]]; then
         _srv_state derp-host "$work/srv" "$PUBLIC_IPV4" || return 1
     fi
 
@@ -1889,10 +2015,14 @@ srv_restore_archive() (
     _srv_state apply-commit "$SRV_ROOT" "$work" || return 1
     _srv_ensure_service_users || return 1
     _init_or_load_srv_ports || return 1
-    edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" >/dev/null || return 1
+    if [[ "$SRV_LEGACY" != true ]]; then
+        _srv_write_manifest || return 1
+        _srv_snippets || return 1
+    fi
+    _srv_render_edge >/dev/null || return 1
     _generate_srv_runbook || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
-    _setup_warp_maintenance_timer || return 1
+    if _srv_selected 08-warp; then _setup_warp_maintenance_timer || return 1; fi
 
     accepted=true
     if (( ${#_SRV_STOPPED_CONTAINERS[@]} > 0 )); then
@@ -1905,9 +2035,9 @@ srv_restore_archive() (
     printf '  %b下一步迁移收尾（按顺序执行）：%b\n' "$C_CYAN" "$C_RESET"
     echo "    1) 登录 Tailscale 私网:           sudo tailscale up --accept-dns=false"
     echo "       保留宿主机 /etc/resolv.conf，避免 MagicDNS 改写后导致容器 DNS 返回 SERVFAIL。"
-    echo "    2) 更新域名 DNS (A/AAAA) 指向本机新公网 IP，并在 Tailscale ACL 更新 derpMap IP"
-    echo "    3) 一键按新机网卡/IP 重建边缘防护: sudo vpskit --edge-init-from-srv"
-    echo "    4) 若需更新 CPA 原生 .so 插件:     sudo vpskit --cpa-plugins"
-    echo "    5) 按需拉起各容器栈 (例如 01-npmplus / 02-s-ui / 03-cpa --profile archive)"
+    if _srv_selected 07-derper; then echo "    在 Tailscale ACL 更新 derpMap IP"; fi
+    if _srv_selected 01-npmplus; then echo "    更新域名 DNS 后执行 sudo vpskit --edge-init-from-srv"; fi
+    if _srv_selected 03-cpa; then echo "    需要更新 CPA 插件时执行 sudo vpskit --cpa-plugins"; fi
+    echo "    核验 /srv/README.md 和各栈配置后按需启动容器。"
     echo "  --------------------------------------------------------------------"
 )

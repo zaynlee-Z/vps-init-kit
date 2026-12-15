@@ -69,6 +69,7 @@ run_module_status() {
             local jail count active_jails=0 total_banned=0 jail_summary=""
             for jail in sshd sshd-intrusion npmplus-scan npmplus-guard npmplus-tls-scan npmplus-auth-scan \
                 sui-reality-scan ufw-trap-scan ufw-port-scan ufw-udp-scan npmplus-slow-scan vpskit-recidive; do
+                if [[ "$jail" == sui-reality-scan ]] && declare -F stack_enabled >/dev/null && ! stack_enabled 02-s-ui; then continue; fi
                 if [[ "$jail" != sshd ]] && ! _status_cap web_edge; then continue; fi
                 if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')" &&
                     [[ "$count" =~ ^[0-9]+$ ]]; then
@@ -126,6 +127,9 @@ run_module_status() {
     printf '  %-18s : %b\n' "${FIREWALL_BACKEND:-ufw} 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
     printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && _status_cap srv; then
+        printf '  %-18s : %s\n' "受管业务栈" "${VPSKIT_HOST_STACKS:-无}"
+    fi
     printf '  %-18s : %b\n' "Docker 引擎" "$docker_status"
     printf '  %-18s : %b\n' "Komari 探针" "$komari_status"
     echo ""
@@ -247,6 +251,25 @@ run_module_security_audit() {
         fi
     fi
 
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && _status_cap srv; then
+        if _srv_state audit "$SRV_ROOT" "$VPSKIT_HOST_STACKS"; then
+            _audit_pass "受管栈、端口与 stack-manifest.json 声明一致"
+        else
+            _audit_warn "业务栈清单缺失或不一致，请核查 --stacks list 和 --init-srv。"
+        fi
+        if stack_enabled 01-npmplus && ! stack_enabled 02-s-ui && ! edge_managed &&
+            docker ps --format '{{.Names}}' 2>/dev/null | grep -qx npmplus; then
+            PYTHONPATH="$VPSKIT_ROOT/lib" python3 -B -c '
+from pathlib import Path
+from edge_runtime import Edge
+import sys
+try:
+    Edge(Path(sys.argv[1])).audit_sui_trust()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.exit(str(exc))' "${VPSKIT_HOST_ROOT:-/}" || _audit_fail "请检查 NPMplus Proxy Host 的 Advanced 残留放行。"
+        fi
+    fi
+
     # 4. /srv 架构边界、后台管理口隐身与固定内网 IP 核查
     if _status_srv && [[ -f "/srv/ops/ports.env" ]]; then
         _srv_load_ports "/srv/ops/ports.env" || _audit_warn "无法安全读取 /srv 端口档案。"
@@ -339,7 +362,7 @@ run_module_security_audit() {
         # 5. 机密文件 0600 最小权限与 CPA 只读插件防篡改核查
         local bad_perms=() f mode
         shopt -s nullglob
-        for f in /srv/ops/ports.env /srv/README.md /srv/ops/source-whitelist.conf /srv/ops/source-blacklist.conf /srv/ops/geo-deny-countries.conf /srv/ops/edge.json /srv/ops/Country.mmdb /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
+        for f in /srv/ops/stack-manifest.json /srv/ops/ports.env /srv/README.md /srv/ops/source-whitelist.conf /srv/ops/source-blacklist.conf /srv/ops/geo-deny-countries.conf /srv/ops/edge.json /srv/ops/Country.mmdb /srv/ops/nginx-snippets/*.conf /srv/ops/s-ui-snippets/*.json /srv/stacks/*/.env /srv/data/cpa/config.yaml; do
             [[ ! -e "$f" ]] && continue
             mode="$(stat -c '%a' "$f" 2>/dev/null || echo "")"
             [[ "$mode" != "600" ]] && bad_perms+=("${f}(${mode})")
@@ -431,7 +454,9 @@ _audit_dns_hostname_warp() {
     _status_cap docker || return 0
     local timer=vpskit-warp-restart.timer
     local unit=/etc/systemd/system/vpskit-warp-restart
-    if _status_srv && [[ ${WARP_RESTART_CALENDAR+x} && -z "$WARP_RESTART_CALENDAR" ]]; then
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && ! stack_enabled 08-warp; then
+        if [[ -e "$unit.timer" || -e "$unit.service" ]]; then _audit_warn "08-warp 已停用，仍存在维护单元。"; fi
+    elif _status_srv && [[ ${WARP_RESTART_CALENDAR+x} && -z "$WARP_RESTART_CALENDAR" ]]; then
         if [[ -e "${unit}.timer" || -L "${unit}.timer" || -e "${unit}.service" || -L "${unit}.service" ]] ||
             systemctl is-enabled --quiet "$timer" 2>/dev/null || systemctl is-active --quiet "$timer" 2>/dev/null; then
             _audit_fail "WARP_RESTART_CALENDAR 为空，但 WARP 维护单元仍存在或正在运行，请重新应用 srv 配置"
@@ -474,6 +499,7 @@ _audit_dns_hostname_warp() {
     fi
 
     _status_srv && [[ "$warp_running" == true ]] || return 0
+    if declare -F stack_enabled >/dev/null && ! stack_enabled 08-warp; then return 0; fi
     local memory
     memory="$(docker inspect --format '{{.HostConfig.Memory}}' warp 2>/dev/null)" || memory=""
     if [[ "$memory" =~ ^[0-9]+$ ]] && (( memory > 0 )); then
@@ -692,7 +718,7 @@ live_inbound_menu() {
     fi
     while true; do
         ui_screen_header "主菜单 > 实时监控" \
-            "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \
+            "从进入时刻起捕获新事件，不回放历史；核心来源按已启用业务栈筛选，按 q 或 Ctrl+C 返回。" \
             "vpskit --live [sources] [--deny-only] [--whitelist-only] [--ip <IP>]"
         if _status_cap shield; then
             printf '  %b[1]%b 核心入站实时流（Web 入口：Shield → 实时访问）\n' "$C_GREEN" "$C_RESET"

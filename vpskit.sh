@@ -87,6 +87,9 @@ SYNC_SRV_TEMPLATES="false"
 PROFILE_ACTION=""
 PROFILE_NAME=""
 PROFILE_OPTIONS=()
+STACK_ACTION=""
+STACK_IDS=()
+CLI_SRV_STACKS=""
 CLI_BRANCH=""
 CLI_SSH_PORT=""
 CLI_PUBKEY=""
@@ -135,12 +138,17 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile list | show | detect             列出预设、查看当前声明、只读探测安装模式
   --capabilities                             显示主机模式和能力（等同 --profile show）
   --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / custom
+  --profile apply full|no-panel [--stacks CSV]   首次开荒并初始化选中栈，full 降级 no-panel 需交互 YES
   --profile apply bootstrap-only             仅系统开荒，确认后执行并写入 /etc/vpskit/host.json
                                               新机非交互需 -y --skip-ssh-confirm 并保留现有 SSH 端口
   --with-docker                              计划或应用时追加 Docker 与转发防护
   --with-komari-agent                        追加 Zig Agent，使用 --komari-endpoint 和 --komari-token
   --with-bootstrap                           在 guard-only / custom 计划中追加系统开荒
-  --stacks <csv>                             计划中指定栈 ID（如 01-npmplus,02-s-ui）
+  --stacks <csv>                             配合 --init-srv 或 --profile plan/apply 指定栈（如 01-npmplus,03-cpa）
+  --stacks list                              查看全部栈、分类、启用状态与容器状态
+  --stacks plan [STACK_ID...]                预览当前选择或新增栈所需资源
+  --stacks add|enable STACK_ID...            在当前模式内补齐栈资源，不自动启动容器
+  --stacks disable STACK_ID...               交互输入 YES 后停用受管容器并保留数据，可用 enable 恢复管理
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --edge-render [--root DIR] [--config JSON]  渲染边缘组件，按目标目录的 host.json 决定是否安装 Shield
   --edge-restore | --sync-drop | --sync-whitelist
@@ -300,8 +308,16 @@ parse_args() {
             --with-docker|--with-komari-agent|--with-bootstrap)
                 PROFILE_OPTIONS+=("$1"); shift ;;
             --stacks)
-                [[ -n "${2:-}" && "$2" != -* ]] || die "--stacks 需要逗号分隔的栈 ID"
-                PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
+                [[ -n "${2:-}" && "$2" != -* && -z "$CLI_SRV_STACKS$STACK_ACTION" ]] || die "--stacks 需要唯一的操作或栈 ID 列表"
+                case "$2" in
+                    list|plan|add|enable|disable)
+                        ACTION_MODE=stacks
+                        action_count=$((action_count + 1))
+                        STACK_ACTION="$2"
+                        shift 2
+                        while [[ -n "${1:-}" && "$1" != -* ]]; do STACK_IDS+=("$1"); shift; done ;;
+                    *) CLI_SRV_STACKS="$2"; shift 2 ;;
+                esac ;;
             --branch)
                 [[ -n "${2:-}" && "$2" != -* ]] || die "--branch 需要分支名"
                 CLI_BRANCH="$2"; shift 2 ;;
@@ -600,6 +616,14 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ -n "$STACK_ACTION" && "$action_count" != 1 ]]; then die "--stacks 不可混用其他动作"; fi
+    if [[ -n "$CLI_SRV_STACKS" ]]; then
+        if [[ "$PROFILE_ACTION" == plan || "$PROFILE_ACTION" == apply ]]; then
+            PROFILE_OPTIONS+=(--stacks "$CLI_SRV_STACKS")
+        elif [[ "$ACTION_MODE:$TARGET_MODULE" != module:srv || "$action_count" != 1 ]]; then
+            die "--stacks CSV 仅用于 --init-srv 或 --profile plan/apply"
+        fi
+    fi
     if [[ -n "$PROFILE_ACTION" && "$action_count" != 1 ]]; then
         die "--profile 或 --capabilities 不可混用其他动作"
     fi
@@ -821,6 +845,7 @@ new_server_init_menu() {
         _menu_allowed init 4 && printf '  %b[4]%b 安装并配置 Docker\n' "$C_CYAN" "$C_RESET"
         _menu_allowed init 5 && printf '  %b[5]%b SSH 密钥与端口安全加固\n' "$C_CYAN" "$C_RESET"
         _menu_allowed init 6 && printf '  %b[6]%b %s 防火墙与 Fail2ban 底座\n' "$C_CYAN" "$C_RESET" "${FIREWALL_BACKEND:-ufw}"
+        _menu_allowed init 7 && echo "  [s] 业务栈清单与按需启停"
         _menu_allowed init 7 && printf '  %b[7]%b 部署 /srv 容器编排栈\n' "$C_GREEN" "$C_RESET"
         _menu_allowed init 8 && printf '  %b[8]%b 边缘防护新机初始化向导\n' "$C_GREEN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
@@ -837,7 +862,8 @@ new_server_init_menu() {
             4) _confirm_interactive_system_action "安装/重配 Docker" && run_module_docker ;;
             5) _confirm_interactive_system_action "SSH 密钥与端口安全加固" && run_module_security "true" ;;
             6) _confirm_interactive_system_action "${FIREWALL_BACKEND:-ufw} 防火墙与 Fail2ban" && run_module_firewall ;;
-            7) run_module_srv_stacks ;;
+            s|S) srv_stacks_menu ;;
+            7) _confirm_interactive_system_action "初始化业务栈与 UFW 放行" && run_module_srv_stacks ;;
             8)
                 if ! edge_init_from_srv_wizard; then
                     log_warn "边缘初始化未完成，请查看上方提示。"
@@ -1082,6 +1108,7 @@ main() {
             run_interactive_menu "$no_args"
             ;;
         profile) profile_command ;;
+        stacks) srv_stacks_command "$STACK_ACTION" "${STACK_IDS[@]}" ;;
         all)
             run_full_init
             ;;
@@ -1095,7 +1122,12 @@ main() {
                 security|04) run_module_security "true" ;;
                 firewall|05) run_module_firewall ;;
                 komari|06)   run_module_komari ;;
-                srv|07)      run_module_srv_stacks ;;
+                srv|07)
+                    if host_is_managed_manifest && [[ -n "$CLI_SRV_STACKS" ]]; then
+                        srv_stacks_command replace "$CLI_SRV_STACKS"
+                    else
+                        run_module_srv_stacks
+                    fi ;;
                 edge|08)     run_module_edge_menu ;;
                 status|99)   run_module_status ;;
                 audit)       trap - ERR; run_module_security_audit ;;

@@ -113,6 +113,28 @@ sudo ./vpskit.sh --all \
   --komari-token <你的节点Token>
 ```
 
+### 选择主机模式和业务栈
+
+首次运行向导可选 `[1] full` 或 `[2] no-panel`。Debian、Ubuntu 上的业务节点可只部署 NPMplus 与 CPA。
+
+```bash
+sudo vpskit --profile plan no-panel --stacks 01-npmplus,03-cpa
+sudo vpskit --profile apply no-panel --stacks 01-npmplus,03-cpa --srv-domain example.org
+sudo vpskit --stacks list
+sudo vpskit --stacks plan 06-filebrowser
+sudo vpskit --stacks add 06-filebrowser
+sudo vpskit --stacks disable 06-filebrowser
+sudo vpskit --stacks enable 06-filebrowser
+```
+
+`apply` 会先预览并确认系统开荒计划。`full` 包含 Shield，`no-panel` 排除 Shield、Dockge 和 Komari 主控。两种预设的 Web 防护都依赖 `01-npmplus`。已有 Docker 的主机也可单独运行 `sudo vpskit --init-srv --stacks 01-npmplus,03-cpa`。没有 `host.json` 且未指定栈时，`--init-srv` 沿用全量 10 栈。
+
+在已声明主机模式的机器上，可从 `[6] → [5]` 或 `[i] → [s]` 管理所选栈。初始化和启用只生成配置。请检查 `/srv/README.md` 与各栈 `.env`，再按需启动容器。停用需要输入大写 `YES`，保留数据、端口和密钥。备份按 `/srv/ops/stack-manifest.json` 收录启用栈，归档含密钥，请加密保管。
+
+`full` 降级前先用 `sudo vpskit --profile plan no-panel` 查看清单，再执行 `sudo vpskit --profile apply no-panel` 并输入 `YES`。降级保留 `/var/lib/vpskit-shield*` 和 `/srv/data/*`。请在 NPMplus 删除旧 Shield Proxy Host，维护窗口内重建 npmplus 以应用挂载变更。
+
+未选择 `02-s-ui` 时，管理域只允许 Tailscale 双栈和本机回环。已复制到 NPMplus 的 Advanced 配置需要手动更新，请用对应的新片段替换旧放行规则，再执行 `sudo vpskit --audit` 检查。
+
 ### 方式四：初始化 `/srv` 企业级容器编排栈（仅生成编排与防护片段，不自动拉起容器）
 
 ```bash

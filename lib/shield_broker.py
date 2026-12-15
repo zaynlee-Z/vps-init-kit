@@ -131,9 +131,9 @@ def boolean(value):
     return value
 
 
-def live_filters(values):
+def live_filters(values, root=Path("/")):
     fields(values, (), ("sources", "ip", "deny_only", "whitelist_only"))
-    sources = values.get("sources", list(live_inbound.CORE_SOURCES))
+    sources = values["sources"] if "sources" in values else live_inbound.core_sources(root)
     if (not isinstance(sources, list) or not 1 <= len(sources) <= len(live_inbound.ALL_KNOWN_SOURCES)
             or any(source not in live_inbound.ALL_KNOWN_SOURCES for source in sources)
             or len(set(sources)) != len(sources)):
@@ -273,7 +273,10 @@ def compliance(edge, *, enrolled, verify):
         snippets = edge.ops / "nginx-snippets"
         if not isinstance(config, dict) or not config.get("admin_sites"):
             return False
-        for name in ("admin-rescue-guard.conf", "admin-cpa-guard.conf", "admin-sui-guard.conf"):
+        for name, stack in (("admin-rescue-guard.conf", "01-npmplus"), ("admin-cpa-guard.conf", "03-cpa"),
+                            ("admin-sui-guard.conf", "02-s-ui")):
+            if stack not in edge.stacks():
+                continue
             contents = (snippets / name).read_text()
             if ("__SUI_NET_IP__" in contents or "return 444;" not in contents or
                     r'^100\.' not in contents or "set $admin_rescue_allowed 1;" not in contents):
@@ -295,7 +298,10 @@ def compliance(edge, *, enrolled, verify):
         addresses = {IPv4Address(peer) for peer in peers}
         sui_addresses = {address for address in addresses if not address.is_loopback}
         expected_sui = lifecycle.srv_ports(edge.root).get("SUI_NET_IP")
-        if not sui_addresses or (expected_sui and sui_addresses != {IPv4Address(expected_sui)}):
+        if "02-s-ui" not in edge.stacks():
+            if sui_addresses or "^fd7a:115c:a1e0:" not in rules:
+                return False
+        elif not sui_addresses or (expected_sui and sui_addresses != {IPv4Address(expected_sui)}):
             return False
         tailscale = r'^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.'
         return (
@@ -446,7 +452,8 @@ class Broker:
             policy = read_json(edge.state / "migration.json", {})
             return {"enabled": enabled, "phase": policy.get("phase", "observation"),
                     "rollback_pending": (edge.state / "rollback.json").exists(), "broker": True,
-                    "client_ip": context(ctx)[0], "pools": BAN_KINDS, "sui_net_ip": lifecycle.sui_net_ip(edge.root)}
+                    "client_ip": context(ctx)[0], "pools": tuple(dict.fromkeys(edge_runtime.managed_jails(edge.root).values())),
+                    "sui_net_ip": lifecycle.sui_net_ip(edge.root)}
         if method == "edge.whitelist_networks":
             fields(params)
             return edge.source_whitelist_networks()
@@ -568,7 +575,7 @@ class Broker:
             addr = str(address(string(params["ip"], 64)))
             duration = integer(params.get("seconds", 3600), 1, 86400)
             kind = string(params.get("kind", "guard"), 16)
-            if kind not in BAN_KINDS:
+            if kind not in edge_runtime.managed_jails(edge.root).values():
                 raise ValueError("invalid ban kind")
             target = network(addr)
 
@@ -627,7 +634,7 @@ class Broker:
         fields(params, ("context",), ("sources", "ip", "deny_only", "whitelist_only"))
         args = context(params["context"], session=True)
         selected, ip, deny_only, whitelist_only = live_filters(
-            {key: value for key, value in params.items() if key != "context"})
+            {key: value for key, value in params.items() if key != "context"}, self.edge.root)
         await asyncio.to_thread(self.auth.session, *args, touch=False)
         if self.live_streams >= MAX_LIVE_STREAMS:
             raise RPCError("stream_limit", "too many live inbound streams")

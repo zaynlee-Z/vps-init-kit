@@ -12,7 +12,9 @@ import sys
 from edge_policy import parse_ports_env
 from safe_paths import absolute_parts, directory, ensure_dir, regular, replace_file, trusted
 
-CPA_UID = 20030
+from stack_registry import STACKS
+
+CPA_UID = STACKS["03-cpa"].uid
 CONFIG = "config.yaml"
 
 

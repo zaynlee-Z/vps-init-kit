@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+from stack_registry import INTEGRATIONS, SRV_STACKS, default_site_roles, selection
 from py_compat import parse_iso_utc
 
 BASE = Path(__file__).resolve().parents[1]
@@ -134,6 +135,9 @@ def port_list(values):
 
 def config(data):
     require(DNS_NAME.fullmatch(data["domain"]), "invalid domain")
+    if "managed_stacks" in data:
+        require(isinstance(data["managed_stacks"], list), "invalid managed_stacks")
+        selection(data["managed_stacks"])
     version = data.get("site_defaults_version", 1)
     require(type(version) is int and version in (1, 2), "unsupported site defaults version")
     for key in ["admin_sites", "fallback_names", "api_sites", "sub_sites", "status_sites"]:
@@ -209,7 +213,9 @@ def manual_block_drop_rules(v):
     return (f"{addr} saddr @manual_block_v{v} counter drop",)
 
 
-def firewall(c, *, include_proxy=True, include_manual_block=True, include_extended_bans=True):
+def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True):
+    if include_proxy is None:
+        include_proxy = "02-s-ui" in selection(c.get("managed_stacks"))
     sets = [
         nft_set("policy_revision", "mark"),
         nft_set("wan_ifaces", "ifname", map(json.dumps, c["wan"])),
@@ -636,18 +642,37 @@ def srv_domain(root=Path("/")):
             srv_ports(root).get("SRV_DOMAIN"))
 
 
-def render_sui_routes(ops, ports, domain, *, include_shield=True):
+def render_guard(raw, domain, sui_ip):
+    raw = raw.replace("__SRV_DOMAIN__", domain.lower())
+    if "__SUI_NET_IP__" not in raw:
+        return raw
+    if sui_ip:
+        return raw.replace("__SUI_NET_IP__", str(ip.IPv4Address(sui_ip)))
+    # Replace the entire peer predicate. Never leave a comparison against "".
+    raw = re.sub(r'(?m)^#.*(?:s-ui|SUI_NET_IP|Tailscale IPv6).*?\n', '', raw)
+    raw = raw.replace('if ($vpskit_peer = "__SUI_NET_IP__") {',
+                      'if ($vpskit_peer ~* "^fd7a:115c:a1e0:") {')
+    require("__SUI_NET_IP__" not in raw, "unhandled s-ui peer directive")
+    return "# 仅允许 Tailscale 100.64.0.0/10、fd7a:115c:a1e0::/48 和回环救援\n" + raw
+
+
+def render_sui_routes(ops, ports, domain, *, include_shield=True, stacks=None):
+    if stacks is not None and not INTEGRATIONS["sui_warp"].issubset(stacks):
+        (ops / "s-ui-snippets/routing-and-warp.json").unlink(missing_ok=True)
+        return
     if all(ports.get(key) for key in ("SUI_ADMIN_USER", "NPM_NET_IP", "WARP_NET_IP")):
         routes = Path("s-ui-snippets/routing-and-warp.json")
         raw = (BASE / "templates/srv" / routes).read_text().replace("__SRV_DOMAIN__", domain.lower())
         for key in ("NPM_NET_IP", "WARP_NET_IP"):
             raw = raw.replace(f"__{key}__", str(ip.IPv4Address(ports[key])))
         raw = raw.replace('"__SUI_ADMIN_USER__"', json.dumps(ports["SUI_ADMIN_USER"], ensure_ascii=False))
-        if not include_shield:
+        if stacks is not None or not include_shield:
+            allowed = default_site_roles(stacks, include_shield)
+            excluded = {n for k, hosts in default_site_roles(None, True).items() for n in hosts if n not in allowed[k]}
             data = json.loads(raw)
             for rule in data["rules"]:
                 if "domain" in rule:
-                    rule["domain"] = [host for host in rule["domain"] if host != f"ops-kit.{domain.lower()}"]
+                    rule["domain"] = [host for host in rule["domain"] if host.split(".", 1)[0] not in excluded]
             raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         target = ops / routes
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -707,18 +732,6 @@ def parse_ip_addr_json(route4_raw, route6_raw, addr_raw, want_wans=None):
 
 
 PUBLIC_ROLES = ("api", "sub", "status")
-SRV_STACKS = (
-    ("00-dockge", "dockge", None, "ops-dg"),
-    ("01-npmplus", "npmplus", 20010, "ops-npm"),
-    ("02-s-ui", "s-ui", None, "ops-sui"),
-    ("03-cpa", "cpa", 20030, "ops-cpa"),
-    ("04-komari", "komari", 20040, None),
-    ("05-vaultwarden", "vaultwarden", 20050, None),
-    ("06-filebrowser", "filebrowser", 20060, None),
-    ("07-derper", "derper", None, None),
-    ("08-warp", "warp", None, None),
-    ("09-subboost", "subboost", None, None),
-)
 STACK_SERVICES = {stack: service for stack, service, _, _ in SRV_STACKS}
 STACK_SERVICES["vpskit-shield"] = "vpskit-shield"
 
@@ -737,6 +750,24 @@ def role_sites(c, role):
     if role == "sub" and c.get("site_defaults_version", 1) >= 2:
         return c.get("sub_sites", ["sub", "boost"])
     return c.get(f"{role}_sites", [role])
+
+
+def selected_sites(c, stacks, include_shield):
+    """Refresh stock hosts only when stacks change, retaining explicit operator registrations."""
+    if stacks is None:
+        return with_site_defaults(c, include_shield=include_shield)
+    ids = list(selection(stacks))
+    desired = default_site_roles(ids, include_shield)
+    previous = default_site_roles(c.get("managed_stacks", []))
+    updated = dict(c, managed_stacks=ids, site_defaults_version=2)
+    for key, stock in default_site_roles(None, True).items():
+        disabled = {site_host(n, c["domain"]).lower() for n in stock if n not in desired[key]}
+        names = [n for n in c.get(key, []) if site_host(n, c["domain"]).lower() not in disabled]
+        names.extend(n for n in desired[key] if n not in names and n not in previous[key] and n != "ops-kit")
+        updated[key] = names
+    if not include_shield and "site_stacks" in updated:
+        updated["site_stacks"] = {h: k for h, k in updated["site_stacks"].items() if k != "vpskit-shield"}
+    return with_site_defaults(updated, include_shield=include_shield)
 
 
 def with_site_defaults(c, *, include_shield=True):
@@ -779,6 +810,7 @@ def build_edge_config(
     inherited=None,
     *,
     include_shield=True,
+    stacks=None,
 ):
     """Build and validate an edge.json dict from discovered /srv and host topology."""
     base = inherited if isinstance(inherited, dict) else {}
@@ -819,4 +851,6 @@ def build_edge_config(
     }
     if "site_stacks" in base:
         data["site_stacks"] = base["site_stacks"]
-    return config(with_site_defaults(data, include_shield=include_shield))
+    if "managed_stacks" in base and stacks is not None:
+        data["managed_stacks"] = base["managed_stacks"]
+    return config(selected_sites(data, stacks, include_shield))

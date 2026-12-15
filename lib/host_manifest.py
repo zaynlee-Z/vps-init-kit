@@ -8,16 +8,13 @@ from pathlib import Path
 import stat
 import sys
 
+from stack_registry import STACK_IDS as STACKS, PANELS, read_stack_manifest, selection
 from safe_paths import absolute_parts, directory, regular, replace_file, trusted
 
 PROFILES = ("full", "no-panel", "guard-only", "bootstrap-only", "custom")
 CAPABILITIES = (
     "bootstrap", "ssh", "firewall", "fail2ban", "docker", "docker_firewall",
     "host_guard", "web_edge", "geoip", "shield", "srv", "komari_agent", "komari_server",
-)
-STACKS = (
-    "00-dockge", "01-npmplus", "02-s-ui", "03-cpa", "04-komari", "05-vaultwarden",
-    "06-filebrowser", "07-derper", "08-warp", "09-subboost",
 )
 DEPENDENCIES = {
     "fail2ban": ("firewall", "ssh"),
@@ -69,8 +66,8 @@ def validate_manifest(data):
         raise ValueError("isolated profiles cannot manage srv")
     if data["profile"] == "bootstrap-only" and caps["host_guard"]:
         raise ValueError("bootstrap-only cannot manage Guard")
-    if data["profile"] == "no-panel" and (caps["shield"] or any(s in stacks for s in ("00-dockge", "04-komari"))):
-        raise ValueError("no-panel excludes Shield, 00-dockge and 04-komari")
+    if data["profile"] == "no-panel" and (caps["shield"] or any(s in stacks for s in PANELS)):
+        raise ValueError("no-panel excludes Shield, 00-dockge and 04-komari. 请改用 custom 或 full")
     return data
 
 
@@ -81,7 +78,7 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
     if stacks is None:
         stacks = list(STACKS) if profile in ("full", "no-panel") else []
         if profile == "no-panel":
-            stacks = [s for s in stacks if s not in ("00-dockge", "04-komari")]
+            stacks = [s for s in stacks if s not in PANELS]
     elif isinstance(stacks, str):
         stacks = stacks.split(",") if stacks else []
     enabled = {"ssh", "firewall", "fail2ban"}
@@ -168,16 +165,30 @@ def resolve_host(root="/"):
             return detect_existing_installation(root)
 
 
-def _new_ssh_marker(root, snapshot):
+def runtime_selection(root):
+    """Use /srv selection for standalone init-srv, with host.json always taking precedence."""
+    host = resolve_host(root)
+    if host["mode"] == "managed":
+        return host["stacks"], host["capabilities"]["shield"]
+    manifest = read_stack_manifest(Path(root) / "srv")
+    if manifest and not manifest["integrations"].get("legacy"):
+        return manifest["stacks"], manifest["integrations"].get("shield", False)
+    return None, True
+
+
+def _new_ssh_marker(root, snapshot, *, srv=False):
     """The first bootstrap must prove its transaction created the SSH drop-in."""
-    if not snapshot or any(_exists(root, s) for s in LEGACY if s != SSH_MARKER):
+    if not snapshot or (not srv and any(_exists(root, s) for s in LEGACY if s != SSH_MARKER)):
         return False
     with directory(absolute_parts(snapshot)) as parent:
         trusted(os.fstat(parent))
         with os.fdopen(regular("manifest.tsv", parent), encoding="utf-8") as records:
             trusted(os.fstat(records.fileno()))
             target = str(Path(root).absolute() / SSH_MARKER)
-            return f"CREATED\t{target}\t-\n" in records
+            entries = set(records)
+            if srv and f"CREATED\t{Path(root).absolute() / 'srv/ops/ports.env'}\t-\n" not in entries:
+                return False
+            return f"CREATED\t{target}\t-\n" in entries
 
 
 def write_manifest(root, data, *, bootstrap_snapshot=None):
@@ -188,7 +199,8 @@ def write_manifest(root, data, *, bootstrap_snapshot=None):
         raise ValueError("orphaned-guard: restore host.json first")
     if current["mode"] == "legacy":
         # First bootstrap creates this marker before publishing its declaration.
-        if not (data["profile"] == "bootstrap-only" and _new_ssh_marker(root, bootstrap_snapshot)):
+        if data["profile"] not in ("bootstrap-only", "full", "no-panel") or not _new_ssh_marker(
+                root, bootstrap_snapshot, srv=data["capabilities"]["srv"]):
             raise ValueError("legacy installation is read-only")
     with directory(parts) as base, directory(("etc",), parent=base, create=True, check=trusted) as etc:
         try:
@@ -211,6 +223,31 @@ def write_manifest(root, data, *, bootstrap_snapshot=None):
             os.fsync(parent)
 
 
+def change_stacks(root, action, requested, publish):
+    host = resolve_host(root)
+    if action == "plan" and host["mode"] in ("uninitialized", "legacy"):
+        current, _ = runtime_selection(root)
+        return ",".join(selection(requested if requested else current))
+    if host.pop("mode") != "managed" or not host["capabilities"]["srv"]:
+        raise ValueError("请先通过主机模式启用 SRV 能力并写入 host.json")
+    ids = selection(requested)
+    current = set(host["stacks"])
+    if action == "disable":
+        if not set(ids) <= current:
+            raise ValueError("不能停用未启用的栈")
+        current.difference_update(ids)
+    elif action == "replace":
+        current = set(ids)
+    else:
+        current.update(ids)
+    host["stacks"] = list(selection(current))
+    host["capabilities"]["komari_server"] = "04-komari" in current
+    validate_manifest(host)
+    if publish:
+        write_manifest(root, host)
+    return ",".join(host["stacks"])
+
+
 def shell_env(host):
     print("HOST_MODE=" + host["mode"])
     print("HOST_PROFILE=" + host.get("profile", ""))
@@ -223,6 +260,11 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    change = commands.add_parser("stacks", allow_abbrev=False)
+    change.add_argument("action", choices=("enable", "add", "disable", "replace", "plan"))
+    change.add_argument("ids")
+    change.add_argument("--root", default="/")
+    change.add_argument("--publish", action="store_true")
     for command in ("show", "detect", "shell-env", "plan", "write"):
         sub = commands.add_parser(command, allow_abbrev=False)
         sub.add_argument("--root", default="/")
@@ -238,9 +280,14 @@ def main():
             else:
                 sub.add_argument("--bootstrap-snapshot", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.command == "stacks":
+        return print(change_stacks(args.root, args.action, args.ids, args.publish))
     if args.command == "list":
         result = PROFILES
     elif args.command in ("plan", "write"):
+        current = resolve_host(args.root)
+        if args.profile == "no-panel" and current.get("profile") == "full" and args.stacks is None:
+            args.stacks = [k for k in current["stacks"] if k not in PANELS]
         result = expand_profile(args.profile, with_docker=args.with_docker,
                                 with_komari_agent=args.with_komari_agent, with_bootstrap=args.with_bootstrap,
                                 stacks=args.stacks, os_tier=args.os_tier)

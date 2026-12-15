@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Profile plans are read-only. Only bootstrap-only has an installer in Phase 1.
+# Profile plans are read-only, including the full to no-panel transition.
 _profile_plan() {
     local profile="$1"
     shift
     os_profile_supported "$profile" || return 1
+    if [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
+        echo "降级 full -> no-panel。停止并移除 Shield 服务、网关配置和挂载，保留 /var/lib/vpskit-shield* 历史。" >&2
+        echo "停止并取消管理 00-dockge、04-komari，保留 /srv/data/*。请移除旧 NPMplus 网关 Proxy Host。" >&2
+    elif [[ "$profile" == full || "$profile" == no-panel ]]; then
+        echo "计划执行 clean → base → Docker → SSH 与防火墙 → 可选 Komari Agent → 初始化所选栈 → host.json → 状态检查。" >&2
+    fi
     _host_manifest plan "$profile" --root "${VPSKIT_HOST_ROOT:-/}" --os-tier "$OS_TIER" "$@"
 }
 
@@ -12,11 +18,20 @@ _profile_apply() {
     shift
     require_root
     _profile_plan "$profile" "$@" || return 1
-    [[ "$profile" == bootstrap-only ]] || { log_err "当前阶段仅支持应用 bootstrap-only，其他模式仅可预览。"; return 1; }
+    if [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
+        _profile_downgrade "$@" || return 1
+        vpskit_load_capabilities || return 1
+        run_module_status
+        return
+    fi
+    case "$profile" in
+        bootstrap-only|full|no-panel) ;;
+        *) log_err "当前模式仅可预览。"; return 1 ;;
+    esac
     local first_install=false
     if host_is_uninitialized; then
         first_install=true
-    elif ! host_is_managed_manifest || [[ "$(host_profile)" != bootstrap-only ]]; then
+    elif ! host_is_managed_manifest || [[ "$profile" != bootstrap-only || "$(host_profile)" != bootstrap-only ]]; then
         log_err "当前模式 $(host_profile) 不允许直接覆盖。请保留现有安装。"
         return 1
     fi
@@ -47,7 +62,7 @@ _profile_apply() {
         fi
         local -a finalize=()
         local CURRENT_BACKUP_DIR="" ENABLE_UFW=true ENABLE_FAIL2BAN=true ENABLE_UFW_DOCKER_PROTECTION=true
-        backup_init_session bootstrap-only
+        backup_init_session "$profile"
         if [[ "$first_install" == true ]]; then
             finalize+=(--bootstrap-snapshot "$CURRENT_BACKUP_DIR")
         fi
@@ -56,11 +71,39 @@ _profile_apply() {
         if cap_enabled docker; then run_module_docker; fi
         run_module_security true
         if cap_enabled komari_agent; then komari_install_zig_agent; fi
+        if cap_enabled srv; then
+            backup_register_target "${root%/}/srv/ops/ports.env"
+            run_module_srv_stacks
+        fi
         backup_register_target "${root%/}/etc/vpskit/host.json"
         _host_manifest write "$profile" --root "$root" --os-tier "$OS_TIER" "$@" "${finalize[@]}" >/dev/null
     )
     vpskit_load_capabilities
     run_module_status
+}
+
+_profile_downgrade() {
+    local root="${VPSKIT_HOST_ROOT:-/}" previous="$VPSKIT_HOST_STACKS" next removed
+    next="$(vpskit_load_capabilities no-panel --os-tier "$OS_TIER" "$@" && echo "$VPSKIT_HOST_STACKS")" || return 1
+    removed="$(_srv_removed "$previous" "$next")"
+    echo "本次停用 ${removed:-无}，保留 $next"
+    _srv_confirm_disable "确认降级为 no-panel 并移除 Shield" || return 1
+    _srv_retire "$removed" || return 1
+    if [[ "$root" == / ]]; then
+        shield_cli rollback --yes || return 1
+    else
+        PYTHONPATH="$VPSKIT_ROOT/lib" python3 -B -c '
+from pathlib import Path
+import sys
+from shield_lifecycle import stop
+stop(None, remove=True, root=Path(sys.argv[1]))' "$root" || return 1
+    fi
+    _host_manifest write no-panel --root "$root" --os-tier "$OS_TIER" "$@" >/dev/null || return 1
+    vpskit_load_capabilities || return 1
+    if [[ -n "$(_srv_removed "$next" "$previous")" ]]; then
+        run_module_srv_stacks || return 1
+    fi
+    _srv_refresh_selection
 }
 
 profile_command() {
@@ -107,13 +150,24 @@ _profile_select() {
             0|q|Q) [[ "$first" != true ]] || exit 0; return 0 ;;
             *) log_warn "无效选项"; continue ;;
         esac
-        if [[ "$profile" == custom || "$first" == false ]]; then
+        if [[ "$profile" == full || "$profile" == no-panel ]]; then
+            _srv_registry list
+            prompt_input "选择栈 ID（逗号分隔，留空使用预设，降级时保留已选业务栈）" "" stacks
+            [[ -z "$stacks" ]] || options+=(--stacks "$stacks")
+            if [[ "$profile" == no-panel && "$first" == true ]]; then
+                prompt_confirm "追加 Komari Zig Agent？" n && options+=(--with-komari-agent)
+            fi
+            if host_is_uninitialized || [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
+                _profile_apply "$profile" "${options[@]}"
+                return
+            fi
+        elif [[ "$profile" == custom || "$first" == false ]]; then
             if [[ "$profile" == guard-only || "$profile" == custom ]]; then
                 prompt_confirm "追加系统开荒？" n && options+=(--with-bootstrap)
             fi
             prompt_confirm "追加 Docker 和转发防护？" n && options+=(--with-docker)
             prompt_confirm "追加 Komari Zig Agent？" n && options+=(--with-komari-agent)
-            if [[ "$profile" == custom || "$profile" == full || "$profile" == no-panel ]]; then
+            if [[ "$profile" == custom ]]; then
                 prompt_input "选择栈 ID（逗号分隔，留空使用预设）" "" stacks
                 [[ -z "$stacks" ]] || options+=(--stacks "$stacks")
             fi
@@ -153,7 +207,8 @@ _check_host_action() {
         firewall|05) cap_enabled firewall ;;
         security|04|passwd-*|rename-ssh-user|ssh-user-manage) cap_enabled ssh ;;
         komari|06) cap_enabled komari_agent || cap_enabled komari_server ;;
-        srv|07|backup-srv|restore-srv) cap_enabled srv ;;
+        restore-srv) cap_enabled srv || die "当前模式未启用 SRV 能力，请先启用 SRV 再恢复归档。" ;;
+        srv|07|backup-srv) cap_enabled srv ;;
         npm-*) stack_enabled 01-npmplus ;;
         cpa-plugins) stack_enabled 03-cpa ;;
         allow-docker-port|deny-docker-port) cap_enabled docker_firewall ;;
@@ -172,7 +227,7 @@ _menu_allowed() {
         init:1) cap_enabled bootstrap && cap_enabled docker && cap_enabled komari_agent && cap_enabled srv ;;
         init:2|init:3) cap_enabled bootstrap ;;
         init:4) cap_enabled docker ;;
-        init:7|backup:[1245]) cap_enabled srv ;;
+        init:7|init:s|backup:[1245]) cap_enabled srv ;;
         *) return 0 ;;
     esac
 }

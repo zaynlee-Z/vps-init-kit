@@ -1040,8 +1040,9 @@ edge_menu_sites() {
                     0)        continue ;;
                     *) log_warn "无效的站点类型"; continue ;;
                 esac
-                echo "  00-dockge  01-npmplus  02-s-ui  03-cpa  04-komari  05-vaultwarden"
-                printf '  06-filebrowser  07-derper  08-warp  09-subboost'
+                if declare -F _srv_ids >/dev/null; then
+                    printf '  %s' "$(_srv_ids)"
+                fi
                 _edge_shield_enabled && printf '  vpskit-shield'
                 echo
                 prompt_input "关联栈 ID（可留空）" "" stack

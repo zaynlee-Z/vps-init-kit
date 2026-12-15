@@ -18,7 +18,9 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from edge_access_log import MANAGED_NPM_LOG
-from edge_policy import (BASE, DNS_NAME, TPL, atomic, parse_ports_env,
+from host_manifest import runtime_selection
+from stack_registry import STACKS
+from edge_policy import (render_guard, BASE, DNS_NAME, TPL, atomic, parse_ports_env,
                          render_sui_routes, require, srv_domain, srv_ports)
 from safe_paths import absolute_parts, apply_metadata, directory, regular
 
@@ -35,12 +37,12 @@ PROXY_ENV = Path("/etc/vpskit-shield/proxy.env")
 PROXY_GROUP = Path(f"{UNITS[2]}.d/10-proxy-group.conf")
 NPM_TIMEZONE_ENV = PROXY_ENV.with_name("npmplus-timezone.env")
 NPM_STACK_ENV = Path("srv/stacks/01-npmplus/.env")
-NPMPLUS_UID = 20010
+NPMPLUS_UID = STACKS["01-npmplus"].uid
 NPMPLUS_SOCKET_VOLUME = "      - /run/vpskit-shield-http:/run/vpskit-shield-http\n"
 PROXY_KEYS = ("SHIELD_ORIGIN", "SHIELD_PROXY_UID", "SHIELD_PROXY_GID", "SHIELD_PROXY_MANAGED")
 WEB_ROOT = Path("templates/shield/web")
 PYTHON_FILES = (
-    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "host_manifest.py",
+    "edge_access_log.py", "edge_policy.py", "edge_runtime.py", "host_manifest.py", "stack_registry.py",
     "live_inbound.py", "py_compat.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
@@ -84,6 +86,9 @@ def proxy_settings(origin=None, proxy_uids=None, proxy_gid=None, *, env=None):
 
 
 def sui_net_ip(root):
+    stacks, _ = runtime_selection(root)
+    if stacks is not None and "02-s-ui" not in stacks:
+        return None
     with suppress(OSError, ValueError):
         addr = ipaddress.IPv4Address(srv_ports(root).get("SUI_NET_IP", ""))
         if addr.is_private and not (addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified):
@@ -202,23 +207,23 @@ def npm_timezone_config(root):
     return f"SHIELD_NPM_TIMEZONE={name}\n" if name else None
 
 
-def render_gateway(root, domain):
+def render_gateway(root, domain, *, stacks=None):
     if not domain:
         return False
     changed = write_proxy_config(root, panel_origin(domain), NPMPLUS_UID, default=True)
     ports = srv_ports(root)
-    if not ports.get("SUI_NET_IP"):
+    if stacks is None:
+        stacks, _ = runtime_selection(root)
+    sui_ip = ports.get("SUI_NET_IP") if stacks is None or "02-s-ui" in stacks else None
+    if stacks is None and not sui_ip:
         return changed
-    sui_ip = str(ipaddress.IPv4Address(ports["SUI_NET_IP"]))
     srv_templates = BASE / "templates/srv"
     ops = root / "srv/ops"
     guard = Path("nginx-snippets/admin-shield-guard.conf")
     target = ops / guard
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    atomic(target, (srv_templates / guard).read_text().replace("__SUI_NET_IP__", sui_ip)
-           .replace("__SRV_DOMAIN__", domain.lower()))
-
-    render_sui_routes(ops, ports, domain)
+    atomic(target, render_guard((srv_templates / guard).read_text(), domain, sui_ip))
+    render_sui_routes(ops, ports, domain, stacks=stacks)
     return changed
 
 
@@ -298,7 +303,7 @@ def preflight_release(root, domain, run):
             if (root / rel).is_file():
                 (candidate / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(root / rel, candidate / rel)
-        render_gateway(candidate, domain)
+        render_gateway(candidate, domain, stacks=runtime_selection(root)[0])
         guard = candidate / "srv/ops/nginx-snippets/admin-shield-guard.conf"
         routes = candidate / "srv/ops/s-ui-snippets/routing-and-warp.json"
         if routes.is_file():

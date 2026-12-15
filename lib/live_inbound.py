@@ -375,9 +375,18 @@ def _running_docker_containers() -> set[str]:
         return set()
 
 
-def parse_source_selection(raw: str | None) -> list[str]:
+def core_sources(root=Path("/")):
+    from host_manifest import runtime_selection
+    from stack_registry import STACKS
+
+    stacks, _ = runtime_selection(root)
+    disabled = {s.live_source for k, s in STACKS.items() if stacks is not None and k not in stacks}
+    return [name for name in CORE_SOURCES if name not in disabled]
+
+
+def parse_source_selection(raw: str | None, *, root=Path("/")) -> list[str]:
     if not raw or raw.strip().lower() in ("default", "core"):
-        return list(CORE_SOURCES)
+        return core_sources(root)
     items = [item.strip().lower() for item in raw.split(",") if item.strip()]
     if "all" in items:
         return list(ALL_KNOWN_SOURCES)
@@ -792,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     use_color = (not args.no_color) and sys.stdout.isatty()
     return run_monitor(
-        sources=parse_source_selection(args.sources),
+        sources=parse_source_selection(args.sources, root=Path(os.environ.get("VPSKIT_HOST_ROOT", "/"))),
         ip_filter=args.ip.strip(),
         deny_only=args.deny_only,
         whitelist_only=args.whitelist_only,

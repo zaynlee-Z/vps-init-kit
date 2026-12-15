@@ -7,10 +7,10 @@ from pathlib import Path
 import sys
 import time
 
-from edge_policy import PUBLIC_ROLES, STACK_SERVICES, render_sui_routes, require, srv_domain, srv_ports
+from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require, srv_domain
 from edge_runtime import Edge, lock, run
 import shield_lifecycle
-from srv_admin_bind import stage as stage_admin_bindings
+from srv_admin_bind import refresh_snippets, stage as stage_admin_bindings
 
 
 def main(argv):
@@ -121,9 +121,10 @@ def main(argv):
     if action == "edge-render":
         domain = args.domain or srv_domain(root) or "example.com"
         edge.render(args.config, domain)
+        if (edge.ops / "edge.json").is_file():
+            domain = edge.conf()["domain"]
+        refresh_snippets(root, domain)
         if edge.shield_enabled():
-            if (edge.ops / "edge.json").is_file():
-                domain = edge.conf()["domain"]
             proxy_changed = shield_lifecycle.render_gateway(root, domain)
             changed = shield_lifecycle.install(root)
             if root == Path("/") and (changed or proxy_changed):
@@ -148,6 +149,7 @@ def main(argv):
             web_override=web_override or None,
             install_units=not args.no_units,
         )
+        refresh_snippets(root, cfg["domain"])
         if install_shield:
             changed = shield_lifecycle.install(root)
             if root == Path("/"):
@@ -229,8 +231,8 @@ def main(argv):
 
             def publish(candidate):
                 stage_admin_bindings(root / "srv")
+                refresh_snippets(root, candidate["domain"])
                 if not shield_enabled:
-                    render_sui_routes(edge.ops, srv_ports(root), candidate["domain"], include_shield=False)
                     return
                 shield_lifecycle.render_gateway(root, candidate["domain"])
                 shield_lifecycle.stage_npmplus_mount(root)

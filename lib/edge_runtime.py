@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit
 
 import host_manifest
+import stack_registry as registry
 from edge_access_log import (
     LEGACY_FORMAT, NPM_LOG_DIR, SERVICE_FORMAT, SERVICE_SLUG, access_log_time, discover_npm_logs,
     log_rotations, parse_access_log,
@@ -72,6 +73,7 @@ from edge_policy import (
     with_site_defaults,
     site_host,
     role_sites,
+    selected_sites,
     stack_service,
 )
 
@@ -348,7 +350,8 @@ def service_map(domain, sites):
     return services
 
 
-def base_http(domain, admins, fallbacks, business=None, *, status_guard=True, site_stacks=None, shield_host=None):
+def base_http(domain, admins, fallbacks, business=None, *, status_guard=True, site_stacks=None, shield_host=None,
+              managed_stacks=None):
     role_map = business or {}
     sites = {}
     for role in PUBLIC_ROLES:
@@ -359,6 +362,14 @@ def base_http(domain, admins, fallbacks, business=None, *, status_guard=True, si
         sites[site_host(name, domain)] = "admin"
     sites.update({n: "fallback" for n in fallbacks if n != "_"})
     services = service_map(domain, sites)
+    if managed_stacks is not None:
+        # Avoid labelling disabled stock hosts in the generated service map.
+        for k, spec in registry.STACKS.items():
+            if k not in managed_stacks:
+                for prefix in (spec.service, *spec.admin_hosts, *(host for host, _ in spec.public_hosts)):
+                    host = f"{prefix}.{domain.lower()}"
+                    if host not in sites:
+                        services.pop(host, None)
     roles = {host.lower(): role for host, role in sites.items()}
     for host, stack in (site_stacks or {}).items():
         role = roles.get(host, "other")
@@ -387,7 +398,7 @@ def site_http(c, shield_host=None):
         c["domain"], c["admin_sites"], c["fallback_names"],
         {role: role_sites(c, role) for role in PUBLIC_ROLES},
         status_guard=c.get("site_defaults_version", 1) >= 2,
-        site_stacks=c.get("site_stacks"), shield_host=shield_host,
+        site_stacks=c.get("site_stacks"), shield_host=shield_host, managed_stacks=c.get("managed_stacks"),
     )
 
 
@@ -431,6 +442,13 @@ def whitelist_source(source):
     return whitelist(source)[0]["source"]
 
 
+def managed_jails(root):
+    ids, _ = host_manifest.runtime_selection(root)
+    if ids is None or "02-s-ui" in ids:
+        return JAILS
+    return {name: kind for name, kind in JAILS.items() if kind != "proxy"}
+
+
 class Edge:
     def __init__(self, root):
         self.ops = root / "srv/ops"
@@ -442,9 +460,35 @@ class Edge:
         self.etc = root / "etc"
         self.root = root
 
+    def selected_stacks(self):
+        return host_manifest.runtime_selection(self.root)[0]
+
+    def stacks(self):
+        return registry.selection(self.selected_stacks())
+
     def shield_enabled(self):
-        host = host_manifest.resolve_host(self.root)
-        return host["capabilities"]["shield"] if host["mode"] == "managed" else True
+        return host_manifest.runtime_selection(self.root)[1]
+
+    def jails(self):
+        return managed_jails(self.root)
+
+    def stack_defaults(self, c):
+        ids = self.selected_stacks()
+        updated = selected_sites(c, ids, self.shield_enabled())
+        if ids is None:
+            return updated
+        ports = srv_ports(self.root)
+        # Preserve operator-defined protection while reconciling managed admin ports.
+        selected = set(registry.required_admin_ports(ids))
+        admin = set(c["admin_tcp"])
+        for key in registry.required_admin_ports(None):
+            value = ports.get(key, "")
+            if value.isdigit():
+                if key in selected and int(value) not in {80, 443, *c["ssh_tcp"]}:
+                    admin.add(int(value))
+                else:
+                    admin.discard(int(value))
+        return config(dict(updated, admin_tcp=sorted(admin)))
 
     def shield_origin(self):
         if not self.shield_enabled():
@@ -517,10 +561,10 @@ class Edge:
             if c is not None:
                 c = config(c)
                 if not active:
-                    c = with_site_defaults(c, include_shield=include_shield)
+                    c = self.stack_defaults(c)
                 elif supplied:
                     installed = self.conf()
-                    if c == with_site_defaults(installed, include_shield=include_shield):
+                    if c == self.stack_defaults(installed):
                         c = installed
                 site = site_http(c, self.shield_host())
             else:
@@ -528,7 +572,13 @@ class Edge:
                 admins = ["ops-cpa", "ops-sui", "ops-dg", "ops-npm"]
                 if include_shield:
                     admins.append("ops-kit")
-                site = base_http(domain, admins, ["_", "localhost"], shield_host=self.shield_host())
+                business = None
+                if self.selected_stacks() is not None:
+                    roles = registry.default_site_roles(self.stacks(), include_shield)
+                    admins = roles["admin_sites"]
+                    business = {key: roles[key + "_sites"] for key in PUBLIC_ROLES}
+                site = base_http(domain, admins, ["_", "localhost"], business, shield_host=self.shield_host(),
+                                 managed_stacks=self.selected_stacks())
             rules = firewall(c) if c else None
             if active:
                 previous = self.ng.joinpath("http-base.conf").read_text()
@@ -537,7 +587,7 @@ class Edge:
                 require(previous in (before, legacy_site_http(before)),
                         "active topology changed; coordinate C2/C3 reconfiguration")
                 snapshot = self.firewall_snapshot(c, rules)
-                if snapshot != rules or with_site_defaults(c, include_shield=include_shield) != c:
+                if snapshot != rules or self.stack_defaults(c) != c:
                     print("运行 sudo vpskit --edge-upgrade 更新域名分类与封禁规则。", file=sys.stderr)
                 rules = snapshot
                 if before != site:
@@ -560,7 +610,8 @@ class Edge:
                 atomic(self.nftdir / "edge.nft", rules)
                 atomic(self.ops / "edge.json", c)
             if not include_shield:
-                render_sui_routes(self.ops, srv_ports(self.root), c["domain"] if c else domain, include_shield=False)
+                render_sui_routes(self.ops, srv_ports(self.root), c["domain"] if c else domain,
+                                  include_shield=False, stacks=self.selected_stacks())
 
     def firewall_snapshot(self, c, rules):
         snapshot = (self.nftdir / "edge.nft").read_text()
@@ -635,6 +686,8 @@ class Edge:
                 updated = dict(updated, **{f"{role}_sites": [*roles[role], host]})
             if stack is not None:
                 require(stack in STACK_SERVICES, "invalid managed stack ID")
+                require(stack in self.stacks() or (stack == "vpskit-shield" and include_shield),
+                        "stack not enabled in current profile")
                 require(include_shield or stack != "vpskit-shield", "Shield is disabled")
                 bindings[host] = stack
         else:
@@ -707,7 +760,7 @@ class Edge:
             pass
 
         admin_ports = []
-        for k in ("DOCKGE_PORT", "NPM_ADMIN_PORT", "SUI_PANEL_PORT", "CPA_ADMIN_PORT", "CPA_KEEPER_PORT", "FB_PORT"):
+        for k in registry.required_admin_ports(self.stacks()):
             val = ports.get(k, "")
             if val.isdigit():
                 admin_ports.append(int(val))
@@ -736,7 +789,7 @@ class Edge:
             pass
 
         public_tcp = {80, 443}
-        for k in ("SUI_REALITY_PORT", "SUI_ANYTLS_PORT", "DERP_PORT"):
+        for k in (key for stack in self.stacks() for key in registry.STACKS[stack].public_tcp):
             val = ports.get(k, "")
             if val.isdigit():
                 public_tcp.add(int(val))
@@ -749,7 +802,7 @@ class Edge:
             admin_tcp=admin_ports,
             bridge_gateway=bridge_gw,
             inherited=inherited,
-            include_shield=self.shield_enabled(),
+            include_shield=self.shield_enabled(), stacks=self.selected_stacks(),
         )
 
     def init_from_srv(
@@ -1327,7 +1380,7 @@ http {
                 if net.num_addresses == 1 and target in geo:
                     # Limit unbans to managed edge jails, after ignoreip was applied.
                     addr = str(net.network_address)
-                    for jail in JAILS:
+                    for jail in self.jails():
                         try:
                             require(
                                 "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
@@ -1846,7 +1899,7 @@ http {
             if match:
                 record(match[1], "ssh_intrusion" if intrusion else "ssh")
 
-        for line in journal("CONTAINER_NAME=s-ui"):
+        for line in journal("CONTAINER_NAME=s-ui") if "02-s-ui" in self.stacks() else ():
             if "REALITY: processed invalid connection" in line:
                 match = SUI_PEER_LOG.search(line)
                 if match:
@@ -2281,7 +2334,7 @@ http {
         return removed
 
     def ticket(self, op, kind, addr, seconds=0, start=None, *, source="fail2ban", jail=None):
-        require(kind in BAN_KINDS and op in ("ban", "unban"), "invalid action")
+        require((kind in self.jails().values() or (kind == "proxy" and op == "unban")) and op in ("ban", "unban"), "invalid action")
         require(source in ("fail2ban", "shield"), "invalid ticket source")
         require(jail is None or (source == "fail2ban" and JAILS.get(jail) == kind),
                 "invalid jail for ticket kind")
@@ -2319,6 +2372,8 @@ http {
         return {"fail2ban": value} if isinstance(value, int) else value.copy()
 
     def write_ticket(self, kind, addr, live, now):
+        if kind == "proxy" and "02-s-ui" not in self.stacks():
+            return
         key = f"{kind}/{addr}"
         deadlines = [0, *self._ticket_slots(live, key).values()]
         for r in read_json(self.state / "handoff.json", []):
@@ -2349,7 +2404,7 @@ http {
 
     def bans(self):
         result = []
-        for kind in BAN_KINDS:
+        for kind in dict.fromkeys(self.jails().values()):
             for v in FAMILIES:
                 # Text expiry carries explicit units across nft versions.
                 out = run("nft", "list", "set", "inet", "vpskit_edge", f"f2b_{kind}_v{v}")
@@ -2504,11 +2559,15 @@ http {
                 expires = current.get((r["kind"], r["ip"]), 0)
                 require(expires == -1 or expires >= r["expiry"] - 2, "handoff TTL mismatch")
 
-    def overlay(self):
+    def overlay(self, *, numbered=False):
         result = {self.etc / "fail2ban" / path: source.read_bytes() for path, source in FILES.items()}
         result[self.etc / "systemd/system/fail2ban.service.d/70-vpskit-edge.conf"] = (
             TPL / "systemd/fail2ban-edge.conf"
         ).read_bytes()
+        if not numbered and "02-s-ui" not in self.stacks():
+            result.pop(self.etc / "fail2ban/filter.d/sui-reality-scan.conf")
+            jail = self.etc / "fail2ban/jail.d/99-vpskit-edge.local"
+            result[jail] = re.sub(rb"(?ms)^\[sui-reality-scan\].*?(?=^\[|\Z)", b"", result[jail])
         # Append new paths after the numbered legacy backup slots.
         result[self.etc / RESCUE_DEFAULTS] = (FB / "edge-rescue-defaults.conf").read_bytes()
         return result
@@ -2577,12 +2636,16 @@ http {
         atomic(self.state / "ufw-handoff.json", rules)
         backup = self.state / "legacy-overlay"
         backup.mkdir(mode=0o700, exist_ok=True)
-        for i, p in enumerate(self.overlay()):
+        managed = self.overlay()
+        for i, p in enumerate(self.overlay(numbered=True)):
+            if p not in managed:
+                continue
             if p.exists():
                 atomic(backup / str(i), p.read_bytes())
             else:
                 (backup / str(i)).unlink(missing_ok=True)
-        atomic(self.state / "migration.json", {"phase": "installing", "rescue_backup": True})
+        atomic(self.state / "migration.json", {"phase": "installing", "rescue_backup": True,
+                                               "numbered_proxy": True, "skip_proxy": "02-s-ui" not in self.stacks()})
         self.backup_extra_filters(read_json(self.state / "migration.json"))
 
     def backup_extra_filters(self, migration):
@@ -2607,7 +2670,7 @@ http {
 
     def backup_rescue_default(self, migration):
         path = self.etc / RESCUE_DEFAULTS
-        slot = len(self.overlay()) - 1 - int(bool(migration.get("pre_proxy_backup")))
+        slot = len(self.overlay(numbered=True)) - 1 - int(bool(migration.get("pre_proxy_backup")))
         backup = self.state / "legacy-overlay" / str(slot)
         if path.exists():
             backup.parent.mkdir(mode=0o700, exist_ok=True)
@@ -2693,7 +2756,7 @@ http {
                 run("systemctl", "restart", "fail2ban")
             for i in range(25):
                 try:
-                    for jail in JAILS:
+                    for jail in self.jails():
                         require(
                             "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
                             f"{jail} did not switch",
@@ -2768,7 +2831,7 @@ http {
                     require(all(jail in ini
                                 and ini.getboolean(jail, "enabled", fallback=False)
                                 and ini.get(jail, "action", fallback="").startswith("vpskit-edge[")
-                                for jail in JAILS), "candidate is missing managed Fail2ban jails or actions")
+                                for jail in self.jails()), "candidate is missing managed Fail2ban jails or actions")
                 else:
                     require("vpskit_whitelist_ips" in ini.defaults(),
                             f"incomplete Fail2ban whitelist defaults: {path.name}")
@@ -2802,8 +2865,8 @@ http {
             require(isinstance(previous, dict), "invalid edge upgrade journal")
             c = self.conf()
             include_shield = self.shield_enabled()
-            updated = config(with_site_defaults(c, include_shield=include_shield))
-            rules = firewall(c)
+            updated = self.stack_defaults(c)
+            rules = firewall(updated)
             snapshot = self.firewall_snapshot(c, rules)
             phase = self.state / "migration.json"
             migration = read_json(phase, {})
@@ -2817,6 +2880,8 @@ http {
             objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
             sets = {obj["set"]["name"] for obj in objects if "set" in obj}
             commands = []
+            if set(c["admin_tcp"]) != set(updated["admin_tcp"]):
+                commands.append(replacement("admin_tcp", list(map(str, updated["admin_tcp"]))).strip())
             for v in FAMILIES:
                 for set_prefix, flags, rule_fn in (
                     ("f2b_proxy", "flags timeout;", proxy_drop_rules),
@@ -2824,10 +2889,21 @@ http {
                     ("f2b_recidive", "flags timeout;", recidive_drop_rules),
                     ("manual_block", "flags interval; auto-merge;", manual_block_drop_rules),
                 ):
+                    if set_prefix == "f2b_proxy" and "02-s-ui" not in self.stacks():
+                        continue
                     name = f"{set_prefix}_v{v}"
                     if name not in sets:
                         commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; {flags} }}")
                         commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in rule_fn(v))
+            if "02-s-ui" not in self.stacks() and sets & {"f2b_proxy_v4", "f2b_proxy_v6"}:
+                # Only detach references to the retired sets in our own prerouting chain.
+                chain = json.loads(run("nft", "-j", "-a", "list", "chain", "inet", "vpskit_edge", "prerouting"))
+                for entry in chain["nftables"]:
+                    rule = entry.get("rule", {})
+                    if re.search(r'"@f2b_proxy_v[46]"', json.dumps(rule.get("expr"))):
+                        commands.append(f"delete rule {TABLE} prerouting handle {int(rule['handle'])}")
+                for name in sorted(sets & {"f2b_proxy_v4", "f2b_proxy_v6"}):
+                    commands.append(f"delete set {TABLE} {name}")
             delta = "\n".join(commands)
             overlay = self._fail2ban_overlay(upgrade=True, update_cache=False)
             units = {name: (TPL / "systemd" / name).read_bytes() for name in SYNC_UNITS}
@@ -2864,7 +2940,18 @@ http {
                 recorded = True
 
             record("备份迁移配置")
-            if active and "set f2b_proxy_v4 " not in snapshot and not migration.get("pre_proxy_backup"):
+            if active and "02-s-ui" in self.stacks() and migration.get("skip_proxy"):
+                proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
+                slot = list(self.overlay(numbered=True)).index(proxy)
+                backup = self.state / "legacy-overlay" / str(slot)
+                if proxy.exists():
+                    atomic(backup, proxy.read_bytes())
+                else:
+                    backup.unlink(missing_ok=True)
+                migration["skip_proxy"] = False
+                atomic(phase, migration)
+            if (active and "02-s-ui" in self.stacks() and "set f2b_proxy_v4 " not in snapshot
+                    and not migration.get("numbered_proxy") and not migration.get("pre_proxy_backup")):
                 # Pre-proxy migrations numbered their backups before the new filter existed.
                 # Keep those slots and save the newly managed filter separately.
                 proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
@@ -2893,13 +2980,22 @@ http {
             for name, raw in npm_files.items():
                 atomic(build / name, raw, 0o755 if name.endswith(".sh") else 0o644)
             atomic(self.base / "npmplus.logrotate", (TPL / "logrotate/npmplus").read_bytes())
-            self.publish_sites(c, updated, candidate=(old_site, site))
+            try:
+                self.publish_sites(c, updated, candidate=(old_site, site))
+            except Exception:
+                # A retry validates the on-disk snapshot against the old edge.json.
+                atomic(self.nftdir / "edge.nft", snapshot)
+                raise
             db = read_json(self.state / "policy.json", {}).get("mmdb", "").removeprefix("country-")
             if re.fullmatch(r"[a-f0-9]{64}\.mmdb", db) and (self.databases / db).is_file():
                 switch_link(self.databases / "current.mmdb", db)
             if active:
                 record("切换 Fail2ban")
                 self._sync_fail2ban_overlay(upgrade=True, overlay=overlay)
+                if "02-s-ui" not in self.stacks() and not migration.get("skip_proxy"):
+                    proxy = self.etc / "fail2ban/filter.d/sui-reality-scan.conf"
+                    if proxy.is_file() and proxy.read_bytes() == FILES["filter.d/sui-reality-scan.conf"].read_bytes():
+                        proxy.unlink()
                 if self.root == Path("/"):
                     record("切换 NPMplus 日志格式")
                     switch_access_log(True)
@@ -3005,7 +3101,7 @@ http {
             if phase.exists():
                 backup = self.state / "legacy-overlay"
                 require(backup.is_dir(), "missing legacy overlay backup")
-                paths = list(self.overlay())
+                paths = list(self.overlay(numbered=True))
                 backups = {}
                 migration = read_json(phase)
                 if not migration.get("rescue_backup"):
@@ -3017,6 +3113,8 @@ http {
                 for rel_dst, _, bk_name in EXTRA_FILTERS:
                     backups[self.etc / rel_dst] = backup / bk_name
                 backups.update({p: backup / str(i) for i, p in enumerate(paths)})
+                if migration.get("skip_proxy"):
+                    backups.pop(self.etc / "fail2ban/filter.d/sui-reality-scan.conf", None)
                 for p, old in backups.items():
                     if old.exists():
                         atomic(p, old.read_bytes(), 0o644)
@@ -3179,7 +3277,10 @@ http {
                 require(access.ip != gateway, "桥网关 .1 被记为客户端；暂停该族入口")
                 seen.add(access.site)
         if full_coverage:
-            missing = {"api", "sub", "status", "admin", "fallback"} - seen
+            expected = {"api", "sub", "status", "admin", "fallback"}
+            if self.selected_stacks() is not None:
+                expected = registry.expected_log_roles(self.stacks(), self.site_inventory(self.conf()))
+            missing = expected - seen
             require(not missing, "missing recent safe log classes: " + ", ".join(sorted(missing)))
             print("日志覆盖已观测", ", ".join(sorted(seen)))
 
@@ -3285,7 +3386,21 @@ http {
                     if name == "npmplus" and target == "80/tcp":
                         require(addr.is_loopback, "NPMplus public HTTP enabled")
 
+    def audit_sui_trust(self, text=None):
+        if "02-s-ui" in self.stacks():
+            return
+        ports = srv_ports(self.root)
+        candidates = {"172.22.0.20", ports.get("SUI_NET_IP")}
+        if ports.get("NPM_NET_IP"):
+            candidates.add(ports["NPM_NET_IP"].rsplit(".", 1)[0] + ".20")
+        active = re.sub(r"(?m)#.*$", "", npm_nginx("-T") if text is None else text)
+        for addr in candidates:
+            if addr and re.search(r'(?:\ballow\s+|(?:\$vpskit_peer|\$remote_addr)\s*=\s*)["\x27]?'
+                                  + re.escape(addr) + r'(?=["\x27\s;)/])', active):
+                raise ValueError(f"02-s-ui 已停用，仍放行旧 SUI_NET_IP {addr}，请清理 NPMplus Proxy Host 的 Advanced 配置")
+
     def audit(self):
+        self.audit_sui_trust()
         c = self.conf()
         self.audit_isolation()
         site = site_http(c, self.shield_host())
@@ -3347,7 +3462,10 @@ http {
         legacy_count = sum(deadline == -1 or deadline > now for deadline in legacy_deadlines)
         if legacy_count:
             print(f"WARN {legacy_count} 个旧版无 jail 票据。可通过 vpskit --edge-unban IP 立即解除。")
-        for jail in JAILS:
+        if "02-s-ui" not in self.stacks():
+            require(not jails.has_section("sui-reality-scan"), "残留 s-ui jail，请执行 --edge-upgrade")
+            require("f2b_proxy_" not in (self.nftdir / "edge.nft").read_text(), "残留 s-ui 集合，请执行 --edge-upgrade")
+        for jail in self.jails():
             output = run("fail2ban-client", "get", jail, "ignoreip").strip()
             effective = []
             for token in output.split():
