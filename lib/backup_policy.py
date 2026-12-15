@@ -383,9 +383,14 @@ def selection(answer, items):
 
 def main():
     mode = sys.argv[1]
-    policy = Policy(inspect_docker=mode != 'list')
+    policy = Policy(inspect_docker=mode not in ('list', 'snapshots'))
     if mode == 'protected':
         return 0 if policy.protected_path(Path(sys.argv[2]).absolute()) else 1
+    if mode == 'snapshots':
+        print('Config snapshots:')
+        for path in policy.snapshots():
+            print(f'  {str(path)!r}')
+        return 0
     if mode == 'list':
         print('Retention: snapshots={} srv-archives={} managed-baks={} system-rotations={}'.format(
             *(os.environ.get(k, default) for k, default in (

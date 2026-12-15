@@ -3,7 +3,7 @@
 # modules/01-clean.sh - 保守安全清理与日志限额模块
 # 策略红线：
 #   - 绝不卸载 cloud-init、qemu-guest-agent、rsyslog、dbus、unattended-upgrades
-#   - 仅清理明确无业务依赖的默认冗余 MTA (如空转的 exim4*)、孤儿包与 APT 缓存
+#   - 仅清理明确无业务依赖的默认冗余 MTA (如空转的 exim4*)、孤儿包与缓存
 #   - 通过 Drop-in 限制 systemd-journald 最大磁盘占用
 # ==============================================================================
 
@@ -12,21 +12,23 @@ run_module_clean() {
     backup_init_session "clean"
 
     # 1. 检测并安全清理默认冗余的 exim4 邮件传输代理（小内存鸡常见预装空转组件）
-    if dpkg -l 'exim4*' 2>/dev/null | grep -q '^ii'; then
+    if [[ "${OS_FAMILY:-debian}" == debian ]] && pkg_installed 'exim4*'; then
         log_info "检测到预装的 exim4 邮件服务组件。"
         if prompt_confirm "是否移除未使用的 exim4 邮件组件以释放内存？(不影响系统核心服务)" "y"; then
-            apt_purge_safe 'exim4*' || log_warn "exim4 清理未完全执行，已跳过。"
-            log_ok "已清理冗余 exim4 邮件组件。"
+            if pkg_purge 'exim4*'; then
+                log_ok "已清理冗余 exim4 邮件组件。"
+            else
+                log_warn "exim4 清理未完全执行，已跳过。"
+            fi
         fi
-    else
+    elif [[ "${OS_FAMILY:-debian}" == debian ]]; then
         log_info "未发现冗余 exim4 预装服务，无需清理。"
     fi
 
-    # 2. 清理孤儿依赖包与 APT 缓存
-    log_info "正在清理无用孤儿依赖包与 APT 软件包缓存..."
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 autoremove --purge -y
-    apt-get clean
-    log_ok "孤儿依赖包与 APT 缓存清理完成。"
+    # 2. EL 仅清理缓存，避免自动移除宿主机依赖。
+    log_info "正在清理软件包缓存..."
+    pkg_cleanup
+    log_ok "软件包清理完成。"
 
     # 3. 通过 Drop-in 限制 systemd-journald 磁盘占用（不动主配置文件）
     local journal_dropin="/etc/systemd/journald.conf.d/00-vpskit-limit.conf"

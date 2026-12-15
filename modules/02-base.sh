@@ -12,16 +12,21 @@ run_module_base() {
     backup_init_session "base"
 
     # 1. 更新索引并安装必备软件包
-    apt_update_safe
+    if [[ "${PKG_MANAGER:-apt}" == dnf ]] && ! pkg_installed epel-release; then
+        # htop, ncdu and Fail2ban are distributed through EPEL on EL.
+        pkg_install epel-release
+    fi
+    pkg_refresh
     log_info "正在安装必备工具链: ${BASE_PACKAGES[*]} ..."
-    if ! apt_install_safe "${BASE_PACKAGES[@]}"; then
+    if ! pkg_install "${BASE_PACKAGES[@]}"; then
+        [[ "${PKG_MANAGER:-apt}" == apt ]] || return 1
         log_warn "部分包名安装重试（兼容过渡包 dnsutils）..."
         local fallback_pkgs=()
         local pkg
         for pkg in "${BASE_PACKAGES[@]}"; do
             [[ "$pkg" == "bind9-dnsutils" ]] && fallback_pkgs+=("dnsutils") || fallback_pkgs+=("$pkg")
         done
-        apt_install_safe "${fallback_pkgs[@]}"
+        pkg_install "${fallback_pkgs[@]}"
     fi
     log_ok "服务器必备基础软件安装完成。"
 
@@ -92,14 +97,16 @@ _configure_timezone_and_ntp() {
         log_info "保持系统默认时区不变 (当前时区: ${current_tz})。"
     fi
 
-    if command -v timedatectl >/dev/null 2>&1; then
-        # 启用 systemd-timesyncd 时间同步，确保系统时钟精准
-        if ! dpkg -l systemd-timesyncd 2>/dev/null | grep -q '^ii' && ! systemctl is-active --quiet chrony 2>/dev/null; then
-            apt_install_safe systemd-timesyncd || true
-        fi
-        timedatectl set-ntp true 2>/dev/null || true
-        log_ok "NTP 自动时间同步已启用。"
+    local ntp="${NTP_SERVICE:-systemd-timesyncd}"
+    if [[ "$ntp" == chrony ]] || pkg_installed chrony; then
+        pkg_installed chrony || pkg_install chrony || return 1
+        ntp=chrony
+        [[ "${OS_FAMILY:-}" != rhel ]] || ntp=chronyd
+    else
+        pkg_installed systemd-timesyncd || pkg_install systemd-timesyncd || return 1
     fi
+    systemctl enable --now "$ntp" || return 1
+    log_ok "NTP 自动时间同步已启用 ($ntp)。"
 }
 
 _configure_swap() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 0 仅提供显式查询。加载本库时不探测环境，Legacy 入口仍使用 detect_os。
+# 加载时不探测环境。平台变量由 os_detect_platform 统一设置。
 
 _os_read_release() {
     local file="${OS_RELEASE_FILE:-/etc/os-release}" line key value
@@ -127,4 +127,156 @@ os_profile_supported() {
         *) printf '不支持的部署方案：%s\n' "$profile" >&2 ;;
     esac
     return 1
+}
+
+os_map_package() {
+    case "${PKG_MANAGER:-apt}:$1" in
+        dnf:bind9-dnsutils|dnf:dnsutils) echo bind-utils ;;
+        dnf:iproute2) echo iproute ;;
+        dnf:gnupg) echo gnupg2 ;;
+        dnf:curl)
+            if rpm -q curl-minimal >/dev/null 2>&1; then echo curl-minimal; else echo curl; fi ;;
+        dnf:systemd-timesyncd) echo chrony ;;
+        dnf:vim) echo vim-enhanced ;;
+        dnf:ufw) echo firewalld ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+pkg_refresh() {
+    if [[ "${PKG_MANAGER:-apt}" == dnf ]]; then
+        dnf -y makecache --refresh
+    else
+        apt_update_safe
+    fi
+}
+
+_pkg_change() {
+    local action="$1" name
+    shift
+    local -a packages=()
+    for name in "$@"; do
+        packages+=("$(os_map_package "$name")")
+    done
+    case "${PKG_MANAGER:-apt}:$action" in
+        dnf:install) dnf -y install "${packages[@]}" ;;
+        dnf:remove|dnf:purge) dnf -y remove "${packages[@]}" ;;
+        apt:install) apt_install_safe "${packages[@]}" ;;
+        apt:remove) DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 remove -y "${packages[@]}" ;;
+        apt:purge) apt_purge_safe "${packages[@]}" ;;
+        *) return 1 ;;
+    esac
+}
+pkg_install() { _pkg_change install "$@"; }
+pkg_remove() { _pkg_change remove "$@"; }
+pkg_purge() { _pkg_change purge "$@"; }
+
+pkg_installed() {
+    local name
+    name="$(os_map_package "$1")"
+    if [[ "${PKG_MANAGER:-apt}" == dnf ]]; then
+        rpm -q "$name" >/dev/null 2>&1
+    else
+        dpkg-query -W -f='${Status}\n' "$name" 2>/dev/null | grep -Fx 'install ok installed' >/dev/null
+    fi
+}
+
+pkg_cleanup() {
+    if [[ "${PKG_MANAGER:-apt}" == dnf ]]; then
+        dnf clean packages
+    else
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 autoremove --purge -y &&
+            apt-get clean
+    fi
+}
+
+_os_valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+
+os_selinux_register_ssh_port() {
+    local port="$1" inventory label
+    [[ "${SELINUX_MODE:-disabled}" == enforcing ]] || return 0
+    _os_valid_port "$port" || return 1
+    command -v semanage >/dev/null || pkg_install policycoreutils-python-utils || return 1
+    inventory="$(LC_ALL=C semanage port -l)" || return 1
+    # Generic ranges are defaults, not service reservations. Never relabel a service.
+    label="$(awk -v port="$port" '
+        $2=="tcp" && $1 !~ /^(unreserved_port_t|reserved_port_t|port_t|ephemeral_port_t)$/ {
+            for(i=3;i<=NF;i++) {
+                gsub(/,/, "", $i)
+                n=split($i,a,"-")
+                if (a[1]+0<=port && port<=a[n]+0) {
+                    if ($1!="ssh_port_t") {print $1; exit}
+                    ssh=1
+                }
+            }
+        }
+        END {if (ssh) print "ssh_port_t"}
+    ' <<< "$inventory")" || return 1
+    case "$label" in
+        ssh_port_t) return 0 ;;
+        "") ;;
+        *) printf 'SELinux TCP %s 已被 %s 占用，拒绝覆盖。\n' "$port" "$label" >&2; return 1 ;;
+    esac
+    semanage port -a -t ssh_port_t -p tcp "$port" || return 1
+    if [[ -n "${SSH_TX_DIR:-}" ]]; then
+        printf '%s\n' "$port" > "$SSH_TX_DIR/selinux-added" || {
+            os_selinux_remove_ssh_port "$port"
+            return 1
+        }
+    fi
+}
+
+os_selinux_remove_ssh_port() {
+    [[ "${SELINUX_MODE:-disabled}" == enforcing ]] || return 0
+    _os_valid_port "$1" && semanage port -d -p tcp "$1"
+}
+
+os_firewall_backend() { printf '%s\n' "${FIREWALL_BACKEND:-ufw}"; }
+
+os_firewall_is_active() {
+    if [[ "$(os_firewall_backend)" == firewalld ]]; then
+        firewall-cmd --state 2>/dev/null | grep -qx running
+    else
+        LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active$'
+    fi
+}
+
+# Track runtime and permanent differences separately. Never use --runtime-to-permanent.
+_os_firewalld_change() {
+    local action="$1" rule="$2" scope rc inverse
+    local -a args
+    for scope in permanent runtime; do
+        args=()
+        [[ "$scope" != permanent ]] || args+=(--permanent)
+        rc=0
+        firewall-cmd "${args[@]}" "--query-$rule" >/dev/null || rc=$?
+        case "$action:$rc" in
+            add:0|remove:1) continue ;;
+            add:1) inverse=remove ;;
+            remove:0) inverse=add ;;
+            *) return "$rc" ;;
+        esac
+        if [[ -n "${SSH_TX_DIR:-}" ]]; then
+            printf '%s %s %s\n' "$scope" "$inverse" "$rule" >> "$SSH_TX_DIR/firewalld-undo" || return 1
+        fi
+        firewall-cmd "${args[@]}" "--$action-$rule" || return 1
+    done
+}
+
+os_firewall_allow_tcp_port() {
+    _os_valid_port "$1" || return 1
+    if [[ "$(os_firewall_backend)" == firewalld ]]; then
+        _os_firewalld_change add "port=$1/tcp"
+    else
+        ufw allow "$1/tcp"
+    fi
+}
+
+os_firewall_remove_tcp_port() {
+    _os_valid_port "$1" || return 1
+    if [[ "$(os_firewall_backend)" == firewalld ]]; then
+        _os_firewalld_change remove "port=$1/tcp"
+    else
+        ufw delete allow "$1/tcp"
+    fi
 }

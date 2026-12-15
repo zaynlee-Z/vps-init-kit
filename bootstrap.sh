@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # bootstrap.sh - 远程一键拉取安装引导脚本
-# 在新 Debian 13 VPS 上一条命令即可拉起：
+# 在新 VPS 上一条命令即可拉起：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/main/bootstrap.sh)
 # ==============================================================================
 # 该函数也由 vpskit --self-update 调用。
@@ -24,7 +24,17 @@ bootstrap_check_checkout() {
     return 1
 }
 
+bootstrap_check_platform() {
+    local release="${OS_RELEASE_FILE:-/etc/os-release}"
+    if grep -Eq "^ID=[\"']?centos[\"']?$" "$release" &&
+        grep -Eq "^VERSION_ID=[\"']?7([.][0-9]+)*[\"']?$" "$release"; then
+        echo "[ERR ] CentOS 7 已 EOL，不支持原子发布。请升级到 EL 9/10、Debian 12/13 或 Ubuntu 22/24/26。" >&2
+        return 1
+    fi
+}
+
 bootstrap_sync_checkout() (
+    bootstrap_check_platform || return 1
     local target="$1" repo="$2" branch="$3"
     local parent="${target%/*}" stage previous="" candidate deploy_lock
     local -a clone_opts=(--branch "$branch")
@@ -92,14 +102,27 @@ bootstrap_main() {
         echo "[ERR ] 请以 root 身份运行此引导脚本 (sudo bash bootstrap.sh)。" >&2
         return 1
     fi
+    bootstrap_check_platform || return 1
     # 非 Git 目录直接拒绝，安装依赖前也不会改动该目录。
     if [[ -e "$target" || -L "$target" ]]; then
         bootstrap_check_checkout "$target" || return 1
     fi
-    if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 ||
+        [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
         echo "[INFO] 正在安装引导所需组件 (git, python3, ca-certificates)..."
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends git python3 ca-certificates
+        if command -v apt-get >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -y || return 1
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends git python3 ca-certificates || return 1
+        elif command -v dnf >/dev/null; then
+            dnf install -y git python3 ca-certificates || return 1
+        else
+            echo '[ERR ] 需要 apt-get 或 dnf。' >&2
+            return 1
+        fi
+    fi
+    # EL 9 ships Python 3.9 as its system interpreter. Keep it intact.
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' && command -v dnf >/dev/null; then
+        [[ -x /usr/bin/python3.11 || -x /usr/bin/python3.12 ]] || dnf install -y python3.11 || return 1
     fi
     bootstrap_sync_checkout "$target" "$repo" "$branch" || return 1
     ln -sfnT "$target/vpskit.sh" /usr/local/bin/vpskit

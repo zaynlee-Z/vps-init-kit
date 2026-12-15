@@ -38,7 +38,7 @@ _backup_policy() (
     export BACKUP_KEEP_FILE_BAKS="${BACKUP_KEEP_FILE_BAKS:-3}"
     export BACKUP_KEEP_SYS_ROTATIONS="${BACKUP_KEEP_SYS_ROTATIONS:-1}"
     export NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
-    python3 "$_BACKUP_POLICY_PY" "$@"
+    "${VPSKIT_PYTHON:-python3}" "$_BACKUP_POLICY_PY" "$@"
 )
 
 # This helper uses the same conservative mount/protected-path checks as pruning.
@@ -148,7 +148,7 @@ backup_restore_snapshot() {
     fi
 
     log_step "正在从快照回滚配置: ${snap_dir}"
-    PYTHONDONTWRITEBYTECODE=1 python3 "$restore_helper" "$root_dir" "$snap_dir" || return 1
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "$restore_helper" "$root_dir" "$snap_dir" || return 1
 
     [[ "${2:-}" != --files-only ]] || return 0
 
@@ -156,9 +156,13 @@ backup_restore_snapshot() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null || true
         if command -v sshd >/dev/null 2>&1 && sshd -t 2>/dev/null; then
-            systemctl reload-or-restart ssh 2>/dev/null || true
+            systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}" 2>/dev/null || true
         fi
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+            if grep -q $'\t/etc/firewalld/' "$snap_dir/manifest.tsv" && os_firewall_is_active; then
+                firewall-cmd --reload || return 1
+            fi
+        elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
             ufw reload >/dev/null 2>&1 || true
         fi
     fi
@@ -168,5 +172,9 @@ backup_restore_snapshot() {
 
 # 配置快照、跨机归档和受管 .bak 文件分组展示。
 backup_list_snapshots() {
-    _backup_policy list
+    if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest && ! cap_enabled srv; then
+        _backup_policy snapshots
+    else
+        _backup_policy list
+    fi
 }

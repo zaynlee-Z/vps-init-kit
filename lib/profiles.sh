@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Profile plans are read-only. Only bootstrap-only has an installer in Phase 1.
+_profile_plan() {
+    local profile="$1"
+    shift
+    os_profile_supported "$profile" || return 1
+    _host_manifest plan "$profile" --root "${VPSKIT_HOST_ROOT:-/}" --os-tier "$OS_TIER" "$@"
+}
+
+_profile_apply() {
+    local profile="$1" root="${VPSKIT_HOST_ROOT:-/}"
+    shift
+    require_root
+    _profile_plan "$profile" "$@" || return 1
+    [[ "$profile" == bootstrap-only ]] || { log_err "当前阶段仅支持应用 bootstrap-only，其他模式仅可预览。"; return 1; }
+    local first_install=false
+    if host_is_uninitialized; then
+        first_install=true
+    elif ! host_is_managed_manifest || [[ "$(host_profile)" != bootstrap-only ]]; then
+        log_err "当前模式 $(host_profile) 不允许直接覆盖。请保留现有安装。"
+        return 1
+    fi
+    if [[ "$NON_INTERACTIVE" != true ]]; then
+        prompt_confirm_yes "确认执行以上开荒计划并写入 host.json" || { log_info "已取消。"; return 0; }
+    elif ! host_is_uninitialized; then
+        log_err "已初始化主机需要在终端输入 YES 确认。"
+        return 1
+    elif [[ "$SKIP_SSH_CONFIRM" != true ]]; then
+        log_err "非交互加固需要 --skip-ssh-confirm，且必须保留当前 SSH 端口。"
+        return 1
+    fi
+
+    # Scope the projected capabilities to this installation, including the SSH subshell.
+    (
+        set -e
+        vpskit_load_capabilities "$profile" --os-tier "$OS_TIER" "$@"
+        run_all_detections
+        if [[ "$NON_INTERACTIVE" == true ]]; then
+            local CLI_SSH_PORT="${CLI_SSH_PORT:-$CURRENT_SSH_PORT}"
+            if [[ "${CURRENT_SSH_PORTS[*]}" != "$CLI_SSH_PORT" ]]; then
+                die "SSH 端口迁移必须交互验证，未开始开荒。"
+            fi
+            if cap_enabled komari_agent &&
+                [[ -z "${CLI_KOMARI_ENDPOINT:-${KOMARI_ENDPOINT:-}}" || -z "${CLI_KOMARI_TOKEN:-${KOMARI_TOKEN:-}}" ]]; then
+                die "非交互安装探针需要 --komari-endpoint 和 --komari-token。"
+            fi
+        fi
+        local -a finalize=()
+        local CURRENT_BACKUP_DIR="" ENABLE_UFW=true ENABLE_FAIL2BAN=true ENABLE_UFW_DOCKER_PROTECTION=true
+        backup_init_session bootstrap-only
+        if [[ "$first_install" == true ]]; then
+            finalize+=(--bootstrap-snapshot "$CURRENT_BACKUP_DIR")
+        fi
+        run_module_clean
+        run_module_base
+        if cap_enabled docker; then run_module_docker; fi
+        run_module_security true
+        if cap_enabled komari_agent; then komari_install_zig_agent; fi
+        backup_register_target "${root%/}/etc/vpskit/host.json"
+        _host_manifest write "$profile" --root "$root" --os-tier "$OS_TIER" "$@" "${finalize[@]}" >/dev/null
+    )
+    vpskit_load_capabilities
+    run_module_status
+}
+
+profile_command() {
+    case "$PROFILE_ACTION" in
+        list) _host_manifest list ;;
+        show|detect) _host_manifest "$PROFILE_ACTION" --root "${VPSKIT_HOST_ROOT:-/}" ;;
+        plan) _profile_plan "$PROFILE_NAME" "${PROFILE_OPTIONS[@]}" ;;
+        apply) _profile_apply "$PROFILE_NAME" "${PROFILE_OPTIONS[@]}" ;;
+        *) die "--profile 需要 list、show、detect、plan 或 apply" ;;
+    esac
+}
+
+_profile_select() {
+    local first="$1" selection profile stacks
+    local -a options=()
+    while true; do
+        options=()
+        if [[ "$first" == true ]]; then
+            echo "  首次运行 · 主机模式向导"
+        else
+            ui_screen_header "主机模式与能力管理" "当前模式 $(host_profile)，选择目标模式预览计划。" "vpskit --profile show"
+            echo "  [v] 查看当前能力声明"
+        fi
+        echo "  [1] 主节点全套"
+        echo "  [2] 业务节点 · 无独立面板"
+        echo "  [3] 仅安全防护"
+        echo "  [4] 仅系统开荒"
+        echo "  [5] 自定义能力组合"
+        if [[ "$first" == true ]]; then
+            echo "  [M] 直接进入完整工具箱"
+            echo "  [0] 退出"
+        else
+            echo "  [0] 返回"
+        fi
+        prompt_input "选择模式" 0 selection
+        case "$selection" in
+            1) profile=full ;;
+            2) profile=no-panel ;;
+            3) profile=guard-only ;;
+            4) profile=bootstrap-only ;;
+            5) profile=custom ;;
+            v|V) _host_manifest show --root "${VPSKIT_HOST_ROOT:-/}"; continue ;;
+            m|M) [[ "$first" != true ]] || return 0; continue ;;
+            0|q|Q) [[ "$first" != true ]] || exit 0; return 0 ;;
+            *) log_warn "无效选项"; continue ;;
+        esac
+        if [[ "$profile" == custom || "$first" == false ]]; then
+            if [[ "$profile" == guard-only || "$profile" == custom ]]; then
+                prompt_confirm "追加系统开荒？" n && options+=(--with-bootstrap)
+            fi
+            prompt_confirm "追加 Docker 和转发防护？" n && options+=(--with-docker)
+            prompt_confirm "追加 Komari Zig Agent？" n && options+=(--with-komari-agent)
+            if [[ "$profile" == custom || "$profile" == full || "$profile" == no-panel ]]; then
+                prompt_input "选择栈 ID（逗号分隔，留空使用预设）" "" stacks
+                [[ -z "$stacks" ]] || options+=(--stacks "$stacks")
+            fi
+        fi
+        if [[ "$profile" == bootstrap-only && "$first" == true ]]; then
+            _profile_apply "$profile" "${options[@]}"
+            return
+        fi
+        _profile_plan "$profile" "${options[@]}" || continue
+        if [[ "$profile" == bootstrap-only ]] && { host_is_uninitialized || [[ "$(host_profile)" == bootstrap-only ]]; }; then
+            if prompt_confirm "进入开荒执行确认？" n; then
+                _profile_apply "$profile" "${options[@]}"
+                return
+            fi
+        else
+            log_info "本次仅预览计划，未修改系统。"
+        fi
+    done
+}
+
+# Keep standalone Guard recovery independent of the legacy Edge runtime.
+_check_host_action() {
+    local action="$1"
+    if [[ "$(host_mode)" == orphaned-guard ]]; then
+        case "$action" in
+            profile|audit|status|99|ssh-logs|ssh-rollback|rollback|list-backups|bans|unban|live-inbound|--edge-audit|--edge-diagnose|--diagnose|--edge-unban) return 0 ;;
+            *) die "orphaned-guard 缺少 host.json，仅允许诊断或救援。请使用 --audit、--unban 或 --rollback。" ;;
+        esac
+    fi
+    host_is_managed_manifest || return 0
+    case "$action" in
+        --shield|--panel) cap_enabled shield ;;
+        --geo) cap_enabled geoip ;;
+        --edge-*|--site|--bl|--wl|--sync-*|--anomalies|--diagnose|edge|08) cap_enabled web_edge ;;
+        clean|01|base|02) cap_enabled bootstrap ;;
+        docker|03) cap_enabled docker ;;
+        firewall|05) cap_enabled firewall ;;
+        security|04|passwd-*|rename-ssh-user|ssh-user-manage) cap_enabled ssh ;;
+        komari|06) cap_enabled komari_agent || cap_enabled komari_server ;;
+        srv|07|backup-srv|restore-srv) cap_enabled srv ;;
+        npm-*) stack_enabled 01-npmplus ;;
+        cpa-plugins) stack_enabled 03-cpa ;;
+        allow-docker-port|deny-docker-port) cap_enabled docker_firewall ;;
+        *) return 0 ;;
+    esac || die "当前模式 $(host_profile) 未启用 $action。"
+}
+
+_menu_allowed() {
+    case "$1:${2,,}" in
+        main:s) cap_enabled shield ;;
+        main:1) cap_enabled fail2ban ;;
+        main:2|main:4|init:8) cap_enabled web_edge ;;
+        main:5|init:6) cap_enabled firewall ;;
+        main:6) cap_enabled docker || cap_enabled komari_agent ;;
+        main:7|init:5) cap_enabled ssh ;;
+        init:1) cap_enabled bootstrap && cap_enabled docker && cap_enabled komari_agent && cap_enabled srv ;;
+        init:2|init:3) cap_enabled bootstrap ;;
+        init:4) cap_enabled docker ;;
+        init:7|backup:[1245]) cap_enabled srv ;;
+        *) return 0 ;;
+    esac
+}
+
+_menu_check() {
+    _menu_allowed "$@" && return 0
+    log_warn "当前模式 $(host_profile) 未启用此功能，已拒绝选项 $2。"
+    return 1
+}
+
+_host_label() {
+    local label
+    label="$(host_profile)"
+    if host_is_legacy; then label=Legacy; fi
+    printf '%s %s | %s' "${OS_ID^}" "$OS_VERSION_ID" "$label"
+}

@@ -34,6 +34,8 @@ source "${VPSKIT_ROOT}/config/defaults.conf"
 source "${VPSKIT_ROOT}/lib/common.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/os_compat.sh"
+source "${VPSKIT_ROOT}/lib/capabilities.sh"
+source "${VPSKIT_ROOT}/lib/profiles.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/detect.sh"
 # shellcheck disable=SC1091
@@ -82,6 +84,10 @@ SKIP_SSH_CONFIRM="false"
 FORCE_OS="false"
 SYNC_SRV_TEMPLATES="false"
 
+PROFILE_ACTION=""
+PROFILE_NAME=""
+PROFILE_OPTIONS=()
+CLI_BRANCH=""
 CLI_SSH_PORT=""
 CLI_PUBKEY=""
 CLI_PUBKEY_GITHUB=""
@@ -119,13 +125,22 @@ CLI_LIVE_NO_COLOR="false"
 
 show_help() {
     cat <<EOF
-vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与安全加固工具箱
+vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与安全加固工具箱
 
 用法:
   sudo ./vpskit.sh                          进入交互式可视化菜单（推荐首次开荒使用）
   sudo ./vpskit.sh [动作选项] [参数选项]    命令行直接执行指定流程
 
 动作选项:
+  --profile list | show | detect             列出预设、查看当前声明、只读探测安装模式
+  --capabilities                             显示主机模式和能力（等同 --profile show）
+  --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / custom
+  --profile apply bootstrap-only             仅系统开荒，确认后执行并写入 /etc/vpskit/host.json
+                                              新机非交互需 -y --skip-ssh-confirm 并保留现有 SSH 端口
+  --with-docker                              计划或应用时追加 Docker 与转发防护
+  --with-komari-agent                        追加 Zig Agent，使用 --komari-endpoint 和 --komari-token
+  --with-bootstrap                           在 guard-only / custom 计划中追加系统开荒
+  --stacks <csv>                             计划中指定栈 ID（如 01-npmplus,02-s-ui）
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --edge-render [--root DIR] [--config JSON]  只渲染边缘组件，可在空目录预览
   --edge-restore | --sync-drop | --sync-whitelist
@@ -215,7 +230,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --dry-run                                配合 --prune-backups：仅打印清理清单
   --rollback [snapshot_dir]                 回滚受管备份根目录内的配置快照（不填路径则回滚最新快照）
   --install-cli                             首次安装到 /opt/vps-init-kit，或从该目录注册全局命令
-  --self-update                             校验 origin/main 候选后原子更新干净安装，保留上一版
+  --self-update [--branch <name>]           快进校验后原子更新，保留上一版
+  --self-update --branch feat/modular-arch   指定分支，优先于 VPSKIT_BRANCH。非 main 或 detached HEAD 必须显式指定
   -h, --help                                显示本帮助信息
 
 参数选项:
@@ -244,7 +260,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian 13 (Trixie) 模块化 VPS 开荒与�
   --encrypt                                 配合 --backup-srv 使用：使用 GPG AES-256 对称密码加密归档包
   -y, --yes, --non-interactive              非交互模式运行（使用默认值/CLI参数）
   --skip-ssh-confirm                        保留监听端口时跳过人工门禁；SSH 端口迁移必须交互确认
-  --force-os                                在非 Debian 13 (trixie) 系统上强制放行运行
+  --force-os                                对未知平台告警后继续，CentOS 7 已 EOL 且不可强制
 
 示例:
   # 交互式开荒（最安全直观）
@@ -263,10 +279,30 @@ parse_args() {
     local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
+            --profile|--capabilities|--all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
                 action_count=$((action_count + 1)) ;;
         esac
         case "$1" in
+            --profile)
+                ACTION_MODE=profile
+                PROFILE_ACTION="${2:-}"
+                [[ -n "$PROFILE_ACTION" ]] || die "--profile 缺少子命令"
+                shift 2
+                if [[ "$PROFILE_ACTION" == plan || "$PROFILE_ACTION" == apply ]]; then
+                    [[ -n "${1:-}" && "$1" != -* ]] || die "--profile $PROFILE_ACTION 缺少模式"
+                    PROFILE_NAME="$1"
+                    shift
+                fi
+                ;;
+            --capabilities) ACTION_MODE=profile; PROFILE_ACTION=show; shift ;;
+            --with-docker|--with-komari-agent|--with-bootstrap)
+                PROFILE_OPTIONS+=("$1"); shift ;;
+            --stacks)
+                [[ -n "${2:-}" && "$2" != -* ]] || die "--stacks 需要逗号分隔的栈 ID"
+                PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
+            --branch)
+                [[ -n "${2:-}" && "$2" != -* ]] || die "--branch 需要分支名"
+                CLI_BRANCH="$2"; shift 2 ;;
             --prune-backups)
                 ACTION_MODE="prune-backups"
                 prune_requested=true
@@ -562,6 +598,15 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ -n "$PROFILE_ACTION" && "$action_count" != 1 ]]; then
+        die "--profile 或 --capabilities 不可混用其他动作"
+    fi
+    if (( ${#PROFILE_OPTIONS[@]} )) && [[ "$PROFILE_ACTION" != plan && "$PROFILE_ACTION" != apply ]]; then
+        die "模式参数仅用于 --profile plan 或 apply"
+    fi
+    if [[ -n "$CLI_BRANCH" && "$ACTION_MODE" != self-update ]]; then
+        die "--branch 仅用于 --self-update"
+    fi
     if [[ "$prune_requested" == true && "$action_count" -ne 1 ]]; then
         die "--prune-backups 不可与其他操作模式混用"
     fi
@@ -620,11 +665,20 @@ install_global_cli() (
 self_update_toolbox() {
     require_root
     log_step "更新 vps-init-kit 工具箱与全局命令"
-    local repo
+    local repo current branch="${CLI_BRANCH:-${VPSKIT_BRANCH:-}}"
+    current="$(git -C "$VPSKIT_ROOT" symbolic-ref --quiet --short HEAD)" || current=""
+    if [[ -z "$branch" && "$current" != main ]]; then
+        log_err "当前检出 ${current:-detached HEAD}，拒绝自动切换到 main。请明确选择目标分支。"
+        printf '  sudo vpskit --self-update --branch %q\n' "${current:-feat/modular-arch}" >&2
+        printf '  sudo vpskit --self-update --branch main\n' >&2
+        return 1
+    fi
+    branch="${branch:-main}"
+    [[ "$branch" != -* ]] && git check-ref-format "refs/heads/$branch" || die "无效分支名"
     source "${VPSKIT_ROOT}/bootstrap.sh"
     bootstrap_check_checkout "$VPSKIT_ROOT" || return 1
     repo="$(git -C "$VPSKIT_ROOT" remote get-url origin)" || return 1
-    bootstrap_sync_checkout "$VPSKIT_ROOT" "$repo" main || return 1
+    bootstrap_sync_checkout "$VPSKIT_ROOT" "$repo" "$branch" || return 1
     ln -sfnT "$VPSKIT_ROOT/vpskit.sh" /usr/local/bin/vpskit || return 1
     log_ok "工具箱已更新至 $(git -C "$VPSKIT_ROOT" log -1 --oneline)"
     log_info "若本次更新包含边缘防护变更，可运行 sudo vpskit --edge-upgrade。"
@@ -632,9 +686,10 @@ self_update_toolbox() {
 
 # 检测本机是否已完成过开荒/加固初始化（用于主菜单防误触二次确认）
 _vpskit_is_initialized() {
-    [[ -f /etc/ssh/sshd_config.d/00-vpskit-hardening.conf ]] \
-        || [[ -f /srv/ops/ports.env ]] \
-        || [[ -e /srv/ops/edge-runtime/state/enabled ]]
+    local root="${VPSKIT_HOST_ROOT:-/}"
+    host_is_managed_manifest || host_is_legacy || [[ -f "${root%/}/etc/ssh/sshd_config.d/00-vpskit-hardening.conf" ]] \
+        || [[ -f "${root%/}/srv/ops/ports.env" ]] \
+        || [[ -e "${root%/}/srv/ops/edge-runtime/state/enabled" ]]
 }
 
 # 交互式高影响操作防呆确认（已初始化主机一律强制输入大写 YES）
@@ -660,6 +715,10 @@ _confirm_interactive_system_action() {
 
 # 主菜单 [5]: 域名与端口
 domain_and_port_menu() {
+    if ! cap_enabled web_edge; then
+        firewall_manage_docker_ports_menu
+        return
+    fi
     local d_choice=""
     while true; do
         ui_screen_header "主菜单 > 域名与端口" \
@@ -705,19 +764,24 @@ status_and_audit_menu() {
 backup_and_migration_menu() {
     local b_choice=""
     while true; do
-        ui_screen_header "主菜单 > 备份与清理" \
-            "管理 /srv 业务栈跨机打包恢复、配置快照留存配额与冗余清理（规范见 docs/backup-policy.md）。" \
-            "vpskit --backup-srv  |  --restore-srv  |  --list-backups  |  --prune-backups  |  --rollback"
-        printf '  %b[1]%b 打包备份 /srv 业务栈\n' "$C_GREEN" "$C_RESET"
-        printf '  %b[2]%b 从备份恢复 /srv 业务栈\n' "$C_CYAN" "$C_RESET"
+        if cap_enabled srv; then
+            ui_screen_header "主菜单 > 备份与清理" \
+                "管理 /srv 业务栈跨机打包恢复、配置快照留存配额与冗余清理（规范见 docs/backup-policy.md）。" \
+                "vpskit --backup-srv  |  --restore-srv  |  --list-backups  |  --prune-backups  |  --rollback"
+            printf '  %b[1]%b 打包备份 /srv 业务栈\n' "$C_GREEN" "$C_RESET"
+            printf '  %b[2]%b 从备份恢复 /srv 业务栈\n' "$C_CYAN" "$C_RESET"
+        else
+            ui_screen_header "主菜单 > 配置快照与回滚" "查看配置快照，或恢复上一次配置。" "vpskit --list-backups | --rollback"
+        fi
         printf '  %b[3]%b 查看快照与留存配额\n' "$C_YELLOW" "$C_RESET"
-        printf '  %b[4]%b 扫描并选择清理冗余\n' "$C_YELLOW" "$C_RESET"
-        printf '  %b[5]%b 预览可清理清单\n' "$C_CYAN" "$C_RESET"
+        _menu_allowed backup 4 && printf '  %b[4]%b 扫描并选择清理冗余\n' "$C_YELLOW" "$C_RESET"
+        _menu_allowed backup 5 && printf '  %b[5]%b 预览可清理清单\n' "$C_CYAN" "$C_RESET"
         printf '  %b[6]%b 回滚配置快照 (需输入 YES)\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         b_choice=""
         prompt_input "请选择操作" "0" b_choice
+        _menu_check backup "$b_choice" || continue
         case "$b_choice" in
             1) srv_backup_archive || log_warn "/srv 备份未完成，请查看上方错误。" ;;
             2) srv_restore_archive || log_warn "/srv 恢复未完成，请查看上方错误。" ;;
@@ -728,6 +792,8 @@ backup_and_migration_menu() {
                 backup_list_snapshots
                 if prompt_confirm_yes "确认回滚最新一次配置快照"; then
                     backup_restore_snapshot ""
+                    vpskit_load_capabilities || die "回滚后无法读取主机能力"
+                    return 0
                 else
                     log_info "已取消回滚。"
                 fi
@@ -744,28 +810,31 @@ new_server_init_menu() {
     while true; do
         ui_screen_header "主菜单 > 新机初始化" \
             "仅推荐新机首次开荒或单模块重配使用；已初始化主机执行高影响变更需二次确认。" \
-            "vpskit --all  |  vpskit --init-srv  |  vpskit --edge-init-from-srv"
-        printf '  %b[1]%b 一键标准开荒全流程 (已初始化需输入 YES)\n' "$C_GREEN" "$C_RESET"
+            "vpskit --profile show  |  vpskit --profile plan bootstrap-only"
+        printf '  %b[p]%b 主机模式与能力管理\n' "$C_GREEN" "$C_RESET"
+        _menu_allowed init 1 && printf '  %b[1]%b 一键标准开荒全流程 (已初始化需输入 YES)\n' "$C_GREEN" "$C_RESET"
         echo "  ------------------------------------------------------------------"
-        printf '  %b[2]%b 系统保守清理与日志限额\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[3]%b 基础工具、BBR 与 Swap 调优\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[4]%b 安装并配置 Docker\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[5]%b SSH 密钥与端口安全加固\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[6]%b UFW 防火墙与 Fail2ban 底座\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[7]%b 部署 /srv 容器编排栈\n' "$C_GREEN" "$C_RESET"
-        printf '  %b[8]%b 边缘防护新机初始化向导\n' "$C_GREEN" "$C_RESET"
+        _menu_allowed init 2 && printf '  %b[2]%b 系统保守清理与日志限额\n' "$C_CYAN" "$C_RESET"
+        _menu_allowed init 3 && printf '  %b[3]%b 基础工具、BBR 与 Swap 调优\n' "$C_CYAN" "$C_RESET"
+        _menu_allowed init 4 && printf '  %b[4]%b 安装并配置 Docker\n' "$C_CYAN" "$C_RESET"
+        _menu_allowed init 5 && printf '  %b[5]%b SSH 密钥与端口安全加固\n' "$C_CYAN" "$C_RESET"
+        _menu_allowed init 6 && printf '  %b[6]%b %s 防火墙与 Fail2ban 底座\n' "$C_CYAN" "$C_RESET" "${FIREWALL_BACKEND:-ufw}"
+        _menu_allowed init 7 && printf '  %b[7]%b 部署 /srv 容器编排栈\n' "$C_GREEN" "$C_RESET"
+        _menu_allowed init 8 && printf '  %b[8]%b 边缘防护新机初始化向导\n' "$C_GREEN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         init_choice=""
         prompt_input "请输入选项 (回车不执行，0 返回)" "" init_choice
         [[ -z "$init_choice" ]] && continue
+        _menu_check init "$init_choice" || continue
         case "$init_choice" in
+            p|P) _profile_select false ;;
             1) _confirm_interactive_system_action "一键标准开荒全流程" "true" && run_full_init ;;
             2) run_module_clean ;;
             3) run_module_base ;;
             4) _confirm_interactive_system_action "安装/重配 Docker" && run_module_docker ;;
             5) _confirm_interactive_system_action "SSH 密钥与端口安全加固" && run_module_security "true" ;;
-            6) _confirm_interactive_system_action "UFW 防火墙与 Fail2ban" && run_module_firewall ;;
+            6) _confirm_interactive_system_action "${FIREWALL_BACKEND:-ufw} 防火墙与 Fail2ban" && run_module_firewall ;;
             7) run_module_srv_stacks ;;
             8)
                 if ! edge_init_from_srv_wizard; then
@@ -824,34 +893,70 @@ run_interactive_menu() {
     require_root
     detect_os
     detect_virt
+    if [[ "${1:-true}" == true && ( -t 0 || "${VPSKIT_TEST_TTY:-false}" == true ) ]] && host_is_uninitialized; then
+        _profile_select true
+    fi
 
     while true; do
         local edge_brief
-        edge_brief="$(_main_menu_edge_brief)"
+        edge_brief="防火墙: ${FIREWALL_BACKEND:-ufw}"
+        if cap_enabled web_edge; then edge_brief="$(_main_menu_edge_brief)"; fi
         echo ""
         printf '%b╔══════════════════════════════════════════════════════════════════╗%b\n' "$C_CYAN" "$C_RESET"
-        printf '%b║     vps-init-kit v%-6s | Debian 13 (Trixie) 运维与安全工具箱   ║%b\n' "$C_CYAN" "$VPSKIT_VERSION" "$C_RESET"
+        printf '%b║     vps-init-kit v%-6s | %s 运维与安全工具箱   ║%b\n' "$C_CYAN" "$VPSKIT_VERSION" "$(_host_label)" "$C_RESET"
         printf '%b╠══════════════════════════════════════════════════════════════════╣%b\n' "$C_CYAN" "$C_RESET"
         printf '║  系统: %-18s 架构: %-8s 虚拟化: %-15s ║\n' "${OS_ID}-${OS_VERSION_ID}" "$CPU_ARCH" "$VIRT_TYPE"
         printf '║  %s\n' "$edge_brief"
         printf '%b╚══════════════════════════════════════════════════════════════════╝%b\n' "$C_CYAN" "$C_RESET"
         echo ""
         printf '  %b安全防护%b\n' "$C_BOLD" "$C_RESET"
-        printf '  %b[s]%b VPSKit Shield 安全管控面板与急救箱\n' "$C_YELLOW" "$C_RESET"
-        printf '  %b[1]%b 封禁管理         %b查看动态封禁、解封或转永久黑名单%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[2]%b 异常处置         %b24h 异常排行、强拉黑、解封与加白%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        _menu_allowed main s && printf '  %b[s]%b VPSKit Shield 安全管控面板与急救箱\n' "$C_YELLOW" "$C_RESET"
+        if _menu_allowed main 1; then
+            if cap_enabled web_edge; then
+                printf '  %b[1]%b 封禁管理         %b查看动态封禁、解封或转永久黑名单%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+            else
+                echo "  [1] 封禁管理与快速解封"
+            fi
+        fi
+        _menu_allowed main 2 && printf '  %b[2]%b 异常处置         %b24h 异常排行、强拉黑、解封与加白%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[3]%b 实时监控         %b实时追踪入站请求与拦截事件%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[4]%b 访问控制         %b黑名单、白名单、地区策略与边缘规则%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+        _menu_allowed main 4 && printf '  %b[4]%b 访问控制         %b黑名单、白名单、地区策略与边缘规则%b\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""
         printf '  %b主机与业务%b\n' "$C_BOLD" "$C_RESET"
-        printf '  %b[5]%b 域名与端口       %b站点防护列表与防火墙端口放行%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[6]%b 容器与服务       %b容器总控、NPMplus、CPA 与 Komari%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[7]%b SSH 与账号       %b专用用户、密码策略与登录日志%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        if _menu_allowed main 5; then
+            if cap_enabled web_edge; then
+                printf '  %b[5]%b 域名与端口       %b站点防护列表与防火墙端口放行%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+            elif cap_enabled docker_firewall; then
+                echo "  [5] 宿主机与 Docker 端口管理"
+            else
+                echo "  [5] 宿主机端口管理"
+            fi
+        fi
+        if _menu_allowed main 6; then
+            if cap_enabled srv; then
+                printf '  %b[6]%b 容器与服务       %b容器总控、NPMplus、CPA 与 Komari%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+            elif ! cap_enabled docker; then
+                echo "  [6] Komari 探针管理"
+            elif cap_enabled komari_agent; then
+                echo "  [6] 容器与 Komari 探针管理"
+            else
+                echo "  [6] 容器管理"
+            fi
+        fi
+        _menu_allowed main 7 && printf '  %b[7]%b SSH 与账号       %b专用用户、密码策略与登录日志%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 状态与审计       %b主机状态看板与安全合规体检%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""
         printf '  %b维护与初始化%b\n' "$C_BOLD" "$C_RESET"
-        printf '  %b[9]%b 备份与清理       %b/srv 跨机迁移、快照清理与回滚%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-        printf '  %b[i]%b 新机初始化       %b开荒全流程、基础组件与边缘向导%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        if cap_enabled srv; then
+            printf '  %b[9]%b 备份与清理       %b/srv 跨机迁移、快照清理与回滚%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        else
+            echo "  [9] 配置快照与回滚"
+        fi
+        if cap_enabled srv; then
+            printf '  %b[i]%b 新机初始化       %b开荒全流程、基础组件与边缘向导%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        else
+            echo "  [i] 新机初始化与主机模式"
+        fi
         printf '  %b[u]%b 更新工具箱       %b拉取最新代码与刷新全局命令%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[0]%b 退出\n' "$C_RED" "$C_RESET"
         echo ""
@@ -861,13 +966,17 @@ run_interactive_menu() {
         CURRENT_BACKUP_DIR=""
         [[ -z "$choice" ]] && continue
 
+        _menu_check main "$choice" || continue
         case "$choice" in
             1) firewall_bans_interactive_menu ;;
             2) edge_menu_troubleshoot ;;
             3) live_inbound_menu ;;
             4) run_module_edge_menu ;;
             5) domain_and_port_menu ;;
-            6) srv_services_menu ;;
+            6)
+                if cap_enabled docker; then srv_services_menu
+                else run_module_komari
+                fi ;;
             7) ssh_manage_users_menu ;;
             8) status_and_audit_menu ;;
             9) backup_and_migration_menu ;;
@@ -890,6 +999,19 @@ backup_policy_menu() {
 }
 
 main() {
+    local no_args=false
+    (( $# )) || no_args=true
+    case "${1:-}" in
+        -h|--help) show_help; return ;;
+        --ssh-rollback) if (( $# == 1 )); then require_root; ssh_rollback_pending; return; fi ;;
+    esac
+    os_detect_platform
+    [[ "$OS_ID:$OS_MAJOR_VERSION" != centos:7 ]] || die "$(os_tier_reason)"
+    vpskit_load_capabilities || die "无法安全解析 host.json，已停止。"
+    case "${1:-}" in
+        --shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
+            _check_host_action "$1" ;;
+    esac
     case "${1:-}" in
         --shield|--panel)
             trap - ERR
@@ -929,11 +1051,16 @@ main() {
             ;;
     esac
     parse_args "$@"
-
+    if [[ "$ACTION_MODE" == module ]]; then
+        _check_host_action "$TARGET_MODULE"
+    else
+        _check_host_action "$ACTION_MODE"
+    fi
     case "$ACTION_MODE" in
         "")
-            run_interactive_menu
+            run_interactive_menu "$no_args"
             ;;
+        profile) profile_command ;;
         all)
             run_full_init
             ;;

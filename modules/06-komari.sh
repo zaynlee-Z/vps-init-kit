@@ -58,8 +58,8 @@ komari_install_zig_agent() {
     require_root
 
     if ! command -v curl >/dev/null 2>&1; then
-        apt_update_safe || return 1
-        apt_install_safe curl ca-certificates || return 1
+        pkg_refresh || return 1
+        pkg_install curl ca-certificates || return 1
     fi
 
     local endpoint="${CLI_KOMARI_ENDPOINT:-${KOMARI_ENDPOINT:-}}"
@@ -116,6 +116,7 @@ komari_install_zig_agent() {
         log_ok "Komari Zig Agent 已成功启动并设为开机自启${rss_str}！"
     else
         log_warn "komari-agent 服务未处于 active 状态，请执行 journalctl -u komari-agent -n 30 查看详情。"
+        if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest; then return 1; fi
     fi
 }
 
@@ -152,12 +153,16 @@ komari_uninstall_agent() {
 
 # 部署主控端 Komari Server 面板 (Docker Compose 方式)
 komari_deploy_server_docker() {
+    if declare -F cap_enabled >/dev/null && ! cap_enabled komari_server; then
+        log_warn "当前主机模式未启用 Komari Server。"
+        return 1
+    fi
     log_step "部署主控端面板: Komari Server (Docker Compose)"
     require_root
 
     if ! command -v docker >/dev/null 2>&1; then
         log_warn "当前尚未安装 Docker，主控端部署依赖 Docker 环境。"
-        if prompt_confirm "是否立即先执行模块 03 安装官方稳定版 Docker？" "y"; then
+        if prompt_confirm_yes "是否立即先执行模块 03 安装官方稳定版 Docker？"; then
             run_module_docker
         else
             return 0
@@ -228,15 +233,21 @@ run_module_komari_init() {
 run_module_komari() {
     require_root
 
+    local agent=true server=true
+    if declare -F cap_enabled >/dev/null; then
+        cap_enabled komari_agent || agent=false
+        cap_enabled komari_server || server=false
+    fi
     # 若命令行直接带齐了参数，直接执行 Agent 安装无需进子菜单
     if [[ -n "${CLI_KOMARI_ENDPOINT:-}" && -n "${CLI_KOMARI_TOKEN:-}" ]]; then
+        [[ "$agent" == true ]] || return 1
         komari_install_zig_agent
         return $?
     fi
 
     while true; do
         ui_screen_header "主菜单 > 容器与服务 > Komari 探针管理" \
-            "管理轻量 Zig 探针（约 1.2MB 内存）接入、平滑替换与主控端部署。" \
+            "管理轻量 Zig 探针接入、平滑替换与运行状态。" \
             "vpskit -m komari"
         local status_line="${C_YELLOW}未安装${C_RESET}"
         if systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
@@ -248,16 +259,20 @@ run_module_komari() {
         fi
         printf '  本机探针状态: %b\n' "$status_line"
         printf '  固定安装版本: %s\n\n' "${KOMARI_ZIG_INSTALL_REF:-未配置（见 config/defaults.conf）}"
-        echo "  [1] 安装 / 更新 Zig 探针"
-        echo "  [2] Go 探针平滑替换为 Zig"
-        echo "  [3] 部署 Komari 主控面板"
-        echo "  [4] 查看探针状态与日志"
-        echo "  [5] 卸载本机探针 (需输入 YES)"
+        [[ "$agent" != true ]] || echo "  [1] 安装 / 更新 Zig 探针"
+        [[ "$agent" != true ]] || echo "  [2] Go 探针平滑替换为 Zig"
+        [[ "$server" != true ]] || echo "  [3] 部署 Komari 主控面板"
+        [[ "$agent" != true ]] || echo "  [4] 查看探针状态与日志"
+        [[ "$agent" != true ]] || echo "  [5] 卸载本机探针 (需输入 YES)"
         echo "  [0] 返回上级"
         echo ""
 
         local choice=""
         prompt_input "请选择操作" "0" choice
+        if [[ "$choice" == 3 && "$server" != true || "$choice" =~ ^[1245]$ && "$agent" != true ]]; then
+            log_warn "当前模式未启用此功能。"
+            continue
+        fi
         case "$choice" in
             1) komari_install_zig_agent || log_warn "探针安装未完成。" ;;
             2) komari_replace_go_with_zig || log_warn "探针替换未完成。" ;;

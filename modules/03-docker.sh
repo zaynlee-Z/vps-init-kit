@@ -11,6 +11,20 @@ run_module_docker() {
     log_step "模块 [03/06]: 安装最新稳定版 Docker Engine 与 Compose 插件"
     backup_init_session "docker"
 
+    if [[ "${PKG_MANAGER:-apt}" == dnf ]]; then
+        pkg_install dnf-plugins-core || return 1
+        if [[ ! -s /etc/yum.repos.d/docker-ce.repo ]]; then
+            backup_register_target /etc/yum.repos.d/docker-ce.repo || return 1
+            dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || return 1
+        fi
+        pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
+    else
+        _docker_install_apt || return 1
+    fi
+    _docker_start_engine
+}
+
+_docker_install_apt() {
     # 1. 移除可能冲突的非官方旧包（不执行 purge /var/lib/docker 保护已有数据）
     local conflict_pkgs=(docker.io docker-compose docker-doc podman-docker)
     local to_remove=()
@@ -28,17 +42,19 @@ run_module_docker() {
     # 2. 确定软件源地址（官方源 vs 国内镜像）
     detect_network
     local mirror_mode="${CLI_DOCKER_MIRROR:-${DOCKER_MIRROR_MODE:-auto}}"
-    local repo_base="https://download.docker.com/linux/debian"
+    local distro=debian
+    [[ "${OS_ID:-}" != ubuntu ]] || distro=ubuntu
+    local repo_base="https://download.docker.com/linux/${distro}"
 
     if [[ "$mirror_mode" == "cn" ]] || [[ "$mirror_mode" == "auto" && "${IS_CN_NET:-false}" == "true" ]]; then
-        repo_base="https://mirrors.aliyun.com/docker-ce/linux/debian"
+        repo_base="https://mirrors.aliyun.com/docker-ce/linux/${distro}"
         log_info "检测到中国大陆网络环境或指定国内模式，使用镜像源: ${repo_base}"
     else
         log_info "使用 Docker 官方软件源: ${repo_base}"
     fi
 
     # 3. 安装 GPG Keyring 与 deb822 源配置
-    apt_install_safe ca-certificates curl gnupg jq
+    apt_install_safe ca-certificates curl gnupg jq || return 1
     install -d -m 0755 /etc/apt/keyrings
 
     local keyring_path="/etc/apt/keyrings/docker.asc"
@@ -53,7 +69,7 @@ run_module_docker() {
         backup_register_target "$keyring_path" || return 1
         log_info "正在拉取 Docker 官方 GPG 公钥..."
         if ! curl -fsSL --retry 3 "${repo_base}/gpg" -o "$keyring_path"; then
-            curl -fsSL --retry 3 "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/debian/gpg" -o "$keyring_path" || return 1
+            curl -fsSL --retry 3 "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/${distro}/gpg" -o "$keyring_path" || return 1
         fi
         [[ -f "$keyring_path" && ! -L "$keyring_path" && -s "$keyring_path" ]] || return 1
         chown root:root "$keyring_path" || return 1
@@ -67,7 +83,15 @@ run_module_docker() {
     fi
 
     local suite="${OS_CODENAME:-trixie}"
-    [[ "$suite" == "unknown" || -z "$suite" ]] && suite="trixie"
+    if [[ "$suite" == unknown ]]; then
+        case "${OS_ID:-}:${OS_VERSION_ID:-}" in
+            debian:12) suite=bookworm ;;
+            ubuntu:22.04) suite=jammy ;;
+            ubuntu:24.04) suite=noble ;;
+            ubuntu:26.04) suite=resolute ;;
+            *) suite=trixie ;;
+        esac
+    fi
     local arch
     arch="$(dpkg --print-architecture)"
 
@@ -81,7 +105,7 @@ Signed-By: ${keyring_path}
 EOF
 
     # 4. 更新索引并安装最新稳定版套件
-    apt_update_safe
+    apt_update_safe || return 1
     log_info "正在安装 docker-ce、containerd.io、buildx 与 compose 插件..."
     apt_install_safe \
         docker-ce \
@@ -89,12 +113,14 @@ EOF
         containerd.io \
         docker-buildx-plugin \
         docker-compose-plugin
+}
 
+_docker_start_engine() {
     # 5. 非破坏性合并 /etc/docker/daemon.json（防止容器日志撑满小硬盘）
     _configure_docker_daemon_json || return 1
 
     # 6. 启动并设置开机自启
-    systemctl enable --now docker
+    systemctl enable --now docker || return 1
     if [[ "$DOCKER_DAEMON_DNS_CHANGED" == "true" ]]; then
         if [[ -n "$(docker ps -q)" ]]; then
             log_warn '运行中的容器会沿用启动时的 /etc/resolv.conf。请在维护窗口重启受影响的容器；如需重启全部，可运行 docker restart $(docker ps -q)。'

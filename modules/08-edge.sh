@@ -13,6 +13,7 @@ shield_cli() {
 }
 
 edge_managed() {
+    ! declare -F cap_enabled >/dev/null || cap_enabled web_edge || return 1
     [[ -e /srv/ops/edge-runtime/state/enabled ]]
 }
 

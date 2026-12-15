@@ -3,6 +3,10 @@
 # modules/99-status.sh - VPS 开荒后全景体检与安全状态看板
 # ==============================================================================
 
+# Also allow loading this module on its own for legacy diagnostics.
+_status_cap() { ! declare -F cap_enabled >/dev/null || cap_enabled "$1"; }
+_status_srv() { ! declare -F host_manages_srv >/dev/null || host_manages_srv; }
+
 run_module_status() {
     log_step "VPS 全景体检与安全状态看板"
 
@@ -24,8 +28,12 @@ run_module_status() {
     ssh_pw_auth="$(sshd -T 2>/dev/null | awk '/^passwordauthentication / {print $2; exit}' || echo "unknown")"
     ssh_root_login="$(sshd -T 2>/dev/null | awk '/^permitrootlogin / {print $2; exit}' || echo "unknown")"
 
+    local disabled="未启用（按当前模式）" mode=Legacy
+    if declare -F _host_label >/dev/null; then mode="$(_host_label)"; fi
     local docker_status="${C_YELLOW}未安装${C_RESET}"
-    if command -v docker >/dev/null 2>&1; then
+    if ! _status_cap docker; then
+        docker_status="$disabled"
+    elif command -v docker >/dev/null 2>&1; then
         if systemctl is-active --quiet docker 2>/dev/null; then
             local running_cnt
             running_cnt="$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
@@ -36,23 +44,32 @@ run_module_status() {
     fi
 
     local ufw_status="${C_YELLOW}未安装${C_RESET}"
-    if command -v ufw >/dev/null 2>&1; then
-        if ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ! _status_cap firewall; then
+        ufw_status="$disabled"
+    elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        if os_firewall_is_active; then ufw_status=已激活; else ufw_status=未激活; fi
+    elif command -v ufw >/dev/null 2>&1; then
+        if ! LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
+            ufw_status="${C_RED}未激活${C_RESET}"
+        elif _status_cap docker_firewall; then
             local v4_guard="无v4防护" v6_guard="无v6防护"
             grep -q "VPSKIT UFW-DOCKER\|BEGIN UFW AND DOCKER" /etc/ufw/after.rules 2>/dev/null && v4_guard="v4防绕过"
             grep -q "VPSKIT UFW6-DOCKER\|BEGIN UFW AND DOCKER" /etc/ufw/after6.rules 2>/dev/null && v6_guard="v6防绕过"
             ufw_status="${C_GREEN}已激活${C_RESET} (${v4_guard} + ${v6_guard})"
         else
-            ufw_status="${C_RED}未激活${C_RESET}"
+            ufw_status="${C_GREEN}已激活${C_RESET}"
         fi
     fi
 
     local f2b_status="${C_YELLOW}未安装${C_RESET}"
-    if command -v fail2ban-client >/dev/null 2>&1; then
+    if ! _status_cap fail2ban; then
+        f2b_status="$disabled"
+    elif command -v fail2ban-client >/dev/null 2>&1; then
         if systemctl is-active --quiet fail2ban 2>/dev/null; then
             local jail count active_jails=0 total_banned=0 jail_summary=""
             for jail in sshd sshd-intrusion npmplus-scan npmplus-guard npmplus-tls-scan npmplus-auth-scan \
                 sui-reality-scan ufw-trap-scan ufw-port-scan ufw-udp-scan npmplus-slow-scan vpskit-recidive; do
+                if [[ "$jail" != sshd ]] && ! _status_cap web_edge; then continue; fi
                 if count="$(fail2ban-client status "$jail" 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}')" &&
                     [[ "$count" =~ ^[0-9]+$ ]]; then
                     active_jails=$((active_jails + 1))
@@ -69,10 +86,12 @@ run_module_status() {
     fi
 
     local edge_status
-    edge_status="$(edge_status_summary_line)"
+    if _status_cap web_edge; then edge_status="$(edge_status_summary_line)"; else edge_status="$disabled"; fi
 
     local komari_status="${C_YELLOW}未安装${C_RESET}"
-    if systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
+    if ! _status_cap komari_agent; then
+        komari_status="$disabled"
+    elif systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
         if systemctl is-active --quiet komari-agent 2>/dev/null; then
             local k_pid k_rss_kb k_mem=""
             k_pid="$(systemctl show -p MainPID --value komari-agent 2>/dev/null || echo 0)"
@@ -88,8 +107,9 @@ run_module_status() {
 
     echo ""
     printf '%b┌────────────────────────────────────────────────────────────────────┐%b\n' "$C_CYAN" "$C_RESET"
-    printf '%b│                Debian 13 VPS 初始化与安全状态总览                  │%b\n' "$C_CYAN" "$C_RESET"
+    printf '%b│                   VPS 初始化与安全状态总览                         │%b\n' "$C_CYAN" "$C_RESET"
     printf '%b└────────────────────────────────────────────────────────────────────┘%b\n' "$C_CYAN" "$C_RESET"
+    printf '  %-18s : %s\n' "主机模式" "$mode"
     printf '  %-18s : %s %s (%s) | %s | 虚拟化: %s\n' "操作系统" "$OS_ID" "$OS_VERSION_ID" "$OS_CODENAME" "$CPU_ARCH" "$VIRT_TYPE"
     printf '  %-18s : %s | 时区: %s\n' "内核与时区" "$kernel_ver" "$tz_str"
     printf '  %-18s : %s\n' "公网 IPv4 / IPv6" "${PUBLIC_IPV4:-无} / ${PUBLIC_IPV6:-无}"
@@ -103,7 +123,7 @@ run_module_status() {
         printf '  %-18s : %s\n' "SSH 加固事务" "待确认或回滚"
     fi
     _ssh_isolation_status
-    printf '  %-18s : %b\n' "UFW 防火墙" "$ufw_status"
+    printf '  %-18s : %b\n' "${FIREWALL_BACKEND:-ufw} 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
     printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
     printf '  %-18s : %b\n' "Docker 引擎" "$docker_status"
@@ -130,7 +150,10 @@ _audit_docker_user() {
 
 run_module_security_audit() {
     require_root
-    log_step "VPS 深度安全与 /srv 架构合规审计"
+    log_step "VPS 深度安全与合规审计"
+    if declare -F host_profile >/dev/null; then
+        printf '  主机模式 %s | 防火墙 %s\n' "$(host_profile)" "${FIREWALL_BACKEND:-ufw}"
+    fi
 
     detect_os
     detect_virt
@@ -140,6 +163,11 @@ run_module_security_audit() {
     _audit_pass() { pass_cnt=$((pass_cnt + 1)); printf '  %b[PASS]%b %s\n' "$C_GREEN" "$C_RESET" "$*"; }
     _audit_warn() { warn_cnt=$((warn_cnt + 1)); printf '  %b[WARN]%b %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
     _audit_fail() { fail_cnt=$((fail_cnt + 1)); printf '  %b[FAIL]%b %s\n' "$C_RED" "$C_RESET" "$*"; }
+
+    _audit_skip() { printf '  [SKIP] %s\n' "$*"; }
+    if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest; then
+        _audit_pass "host.json 结构、依赖与权限已核验"
+    fi
 
     # 1. SSH 安全基线审计
     local ssh_pw
@@ -164,14 +192,46 @@ run_module_security_audit() {
     _audit_directory_kernel_security
 
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
-    local ufw_out=""
-    if command -v ufw >/dev/null && ufw_out="$(LC_ALL=C ufw status 2>/dev/null)" &&
+    local ufw_out="" active=false
+    if ! _status_cap firewall && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
+        _audit_skip "防火墙未纳管"
+    elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        if os_firewall_is_active; then
+            _audit_pass "firewalld 防火墙处于激活状态"
+            active=true
+        else
+            _audit_fail "firewalld 防火墙未启用！"
+        fi
+    elif command -v ufw >/dev/null && ufw_out="$(LC_ALL=C ufw status 2>/dev/null)" &&
         grep -q '^Status: active$' <<< "$ufw_out"; then
         _audit_pass "UFW 防火墙处于激活状态"
-        _audit_docker_user 4 /etc/ufw/after.rules
-        _audit_docker_user 6 /etc/ufw/after6.rules
+        active=true
     else
         _audit_fail "UFW 防火墙未启用！"
+    fi
+    if ! _status_cap docker_firewall; then
+        if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
+            { command -v docker >/dev/null && docker info >/dev/null 2>&1; }; then
+            _audit_warn "检测到运行中的未纳管 Docker，请核查公网端口及防火墙绕过风险。"
+        else
+            _audit_skip "DOCKER-USER 未启用（按当前模式）"
+        fi
+    elif [[ "$active" == true ]]; then
+        if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+            local zone
+            zone="$(firewall-cmd --get-default-zone)" || zone=""
+            if [[ -n "$zone" ]] &&
+                firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" >/dev/null 2>&1 &&
+                firewall-cmd --policy=vpskit-docker --query-egress-zone=docker >/dev/null 2>&1 &&
+                firewall-cmd --permanent --policy=vpskit-docker --get-target 2>/dev/null | grep -qx DROP; then
+                _audit_pass "firewalld Docker 转发保护已激活"
+            else
+                _audit_fail "firewalld Docker 转发保护缺失"
+            fi
+        else
+            _audit_docker_user 4 /etc/ufw/after.rules
+            _audit_docker_user 6 /etc/ufw/after6.rules
+        fi
     fi
 
     # 3. 野生非预期监听进程扫描（自动发现如 iperf3 *:5201 等遗留服务）
@@ -188,7 +248,7 @@ run_module_security_audit() {
     fi
 
     # 4. /srv 架构边界、后台管理口隐身与固定内网 IP 核查
-    if [[ -f "/srv/ops/ports.env" ]]; then
+    if _status_srv && [[ -f "/srv/ops/ports.env" ]]; then
         _srv_load_ports "/srv/ops/ports.env" || _audit_warn "无法安全读取 /srv 端口档案。"
 
         local leaked_admin=()
@@ -303,7 +363,7 @@ run_module_security_audit() {
         fi
     fi
 
-    if edge_managed; then
+    if _status_cap web_edge && edge_managed; then
         edge_cli --edge-audit || _audit_fail "边缘运行态审计未通过"
         if systemctl is-active --quiet vpskit-blacklist-auto.timer 2>/dev/null; then
             _audit_pass "准实时双轨自动黑名单定时器 (vpskit-blacklist-auto.timer) 已启用"
@@ -313,14 +373,16 @@ run_module_security_audit() {
     fi
 
     # 6. Fail2ban 规则与转发链动作核查
-    if [[ -f /etc/systemd/system/vpskit-shield.service || -e /etc/vpskit-shield/proxy.env ]]; then
+    if _status_cap shield && [[ -f /etc/systemd/system/vpskit-shield.service || -e /etc/vpskit-shield/proxy.env ]]; then
         shield_cli audit && _audit_pass "VPSKit Shield 服务权限与审计链核验通过" \
             || _audit_fail "VPSKit Shield 服务权限或审计链异常"
     fi
-    if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
+    if ! _status_cap fail2ban && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
+        _audit_skip "Fail2ban 未纳管"
+    elif command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         _audit_pass "Fail2ban 入侵防御守护进程运行正常"
         _audit_ssh_fail2ban_whitelist
-        if ! edge_managed && [[ -f /etc/fail2ban/jail.d/10-vpskit-npmplus.local ]]; then
+        if _status_cap web_edge && ! edge_managed && [[ -f /etc/fail2ban/jail.d/10-vpskit-npmplus.local ]]; then
             if grep -q "banaction = vpskit-ufw-docker" /etc/fail2ban/jail.d/10-vpskit-npmplus.local 2>/dev/null; then
                 _audit_pass "[npmplus-scan] 已采用转发链精准封禁动作 (vpskit-ufw-docker)，真封 443 且不误锁 SSH"
             else
@@ -344,7 +406,9 @@ run_module_security_audit() {
 
 _audit_dns_hostname_warp() {
     local daemon_file="${DOCKER_DAEMON_JSON_FILE:-/etc/docker/daemon.json}"
-    if ! command -v jq >/dev/null; then
+    if ! _status_cap docker && ! command -v docker >/dev/null; then
+        _audit_skip "Docker 未安装，跳过 DNS 配置"
+    elif ! command -v jq >/dev/null; then
         _audit_warn "未安装 jq，无法检查 ${daemon_file} 的 DNS 配置"
     elif jq -e '.dns | type == "array" and length > 0' "$daemon_file" >/dev/null 2>&1; then
         _audit_pass "Docker 已在 ${daemon_file} 配置 DNS 服务器"
@@ -359,9 +423,10 @@ _audit_dns_hostname_warp() {
         _audit_warn "${hosts_file} 缺少有效的本机短主机名映射（${name:-未知}）"
     fi
 
+    _status_cap docker || return 0
     local timer=vpskit-warp-restart.timer
     local unit=/etc/systemd/system/vpskit-warp-restart
-    if [[ ${WARP_RESTART_CALENDAR+x} && -z "$WARP_RESTART_CALENDAR" ]]; then
+    if _status_srv && [[ ${WARP_RESTART_CALENDAR+x} && -z "$WARP_RESTART_CALENDAR" ]]; then
         if [[ -e "${unit}.timer" || -L "${unit}.timer" || -e "${unit}.service" || -L "${unit}.service" ]] ||
             systemctl is-enabled --quiet "$timer" 2>/dev/null || systemctl is-active --quiet "$timer" 2>/dev/null; then
             _audit_fail "WARP_RESTART_CALENDAR 为空，但 WARP 维护单元仍存在或正在运行，请重新应用 srv 配置"
@@ -403,7 +468,7 @@ _audit_dns_hostname_warp() {
         _audit_pass "运行中的容器均未引用 100.100.100.100（CorpDNS=${corp_dns:-unknown}）"
     fi
 
-    [[ "$warp_running" == true ]] || return 0
+    _status_srv && [[ "$warp_running" == true ]] || return 0
     local memory
     memory="$(docker inspect --format '{{.HostConfig.Memory}}' warp 2>/dev/null)" || memory=""
     if [[ "$memory" =~ ^[0-9]+$ ]] && (( memory > 0 )); then
@@ -510,12 +575,13 @@ _audit_ssh_isolation() {
         _audit_fail "PAM su 缺少紧随 pam_rootok 的 pam_wheel required use_uid 规则"
     fi
     rm -f "$rendered"
-    [[ "$(passwd -S root 2>/dev/null | awk '{print $2}')" == P ]] || _audit_fail "root 密码锁定或未设置，su - 不可用"
+    [[ "$(passwd -S root 2>/dev/null | awk '{print $2}')" =~ ^P(S)?$ ]] || _audit_fail "root 密码锁定或未设置，su - 不可用"
 }
 
 _audit_directory_kernel_security() {
     local path expected actual key value
     while read -r path expected; do
+        if [[ "$path" == /srv* ]] && ! _status_srv; then continue; fi
         [[ -e "$path" ]] || { _audit_warn "尚未创建 ${path}"; continue; }
         actual="$(stat -c '%a:%U:%G' "$path")"
         if [[ "$actual" == "$expected" ]]; then
@@ -606,12 +672,19 @@ PY
 live_inbound_run() {
     require_root
     command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
-    python3 "${VPSKIT_ROOT}/lib/live_inbound.py" "$@"
+    if ! _status_cap web_edge && [[ " $* " != *" --sources "* ]]; then
+        set -- --sources ssh,f2b,fw "$@"
+    fi
+    "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/live_inbound.py" "$@"
 }
 
 live_inbound_menu() {
     require_root
     command -v python3 >/dev/null 2>&1 || die "实时入站监控需要 python3。"
+    if ! _status_cap web_edge; then
+        live_inbound_run --sources ssh,f2b,fw || true
+        return 0
+    fi
     while true; do
         ui_screen_header "主菜单 > 实时监控" \
             "从进入时刻起捕获新事件，不回放历史；核心来源含 ssh/npm/sui/f2b/fw/cpa/derp，按 q 或 Ctrl+C 返回。" \

@@ -8,8 +8,85 @@
 #   - 内置容器端口公网放行/撤销管理助手
 # ==============================================================================
 
+_firewall_setup_firewalld() {
+    local port zone active=false
+    if ! command -v firewall-cmd >/dev/null; then
+        pkg_install firewalld || return 1
+    fi
+    os_firewall_is_active && active=true
+    # Keep the permanent zone for later snapshot restores. The SSH watchdog
+    # separately tracks runtime-only rules and the original service state.
+    if [[ -n "${CURRENT_BACKUP_DIR:-}" ]]; then
+        if [[ "$active" == true ]]; then
+            zone="$(firewall-cmd --get-default-zone)" || return 1
+        else
+            zone="$(firewall-offline-cmd --get-default-zone)" || return 1
+        fi
+        [[ "$zone" =~ ^[a-zA-Z0-9_-]+$ && ! -L "/etc/firewalld/zones/$zone.xml" ]] || return 1
+        backup_register_target "/etc/firewalld/zones/$zone.xml" || return 1
+    fi
+    # Pre-open existing listeners before the first activation (including non-standard SSH).
+    if [[ "$active" != true ]]; then
+        for port in "$@"; do
+            _os_valid_port "$port" || return 1
+            if firewall-offline-cmd --query-port="$port/tcp" >/dev/null; then
+                continue
+            else
+                [[ $? == 1 ]] || return 1
+                [[ -z "${SSH_TX_DIR:-}" ]] || echo "$port" >> "$SSH_TX_DIR/offline-added" || return 1
+                firewall-offline-cmd --add-port="$port/tcp" || return 1
+            fi
+        done
+        [[ -z "${SSH_TX_DIR:-}" ]] || touch "$SSH_TX_DIR/firewalld-started" || return 1
+        systemctl start firewalld || return 1
+    fi
+    if ! systemctl is-enabled --quiet firewalld; then
+        [[ -z "${SSH_TX_DIR:-}" ]] || touch "$SSH_TX_DIR/firewalld-enabled" || return 1
+        systemctl enable firewalld || return 1
+    fi
+    for port in "$@"; do
+        os_firewall_allow_tcp_port "$port" || return 1
+    done
+    if declare -F cap_enabled >/dev/null && cap_enabled docker_firewall &&
+        systemctl is-active --quiet docker; then
+        _firewalld_docker_policy || return 1
+    fi
+    log_ok "firewalld 已放行 SSH 端口 $*。"
+}
+
+# Docker creates the docker zone and a permissive forwarding policy. Put the
+# external-zone deny policy first. Keep administrator port exceptions on reruns.
+_firewalld_docker_policy() {
+    local zone file=/etc/firewalld/policies/vpskit-docker.xml
+    zone="$(firewall-cmd --get-default-zone)" || return 1
+    [[ "$zone" =~ ^[a-zA-Z0-9_-]+$ && "$zone" != docker ]] || return 1
+    if ! firewall-cmd --permanent --get-zones | grep -qw docker; then
+        _docker_restart_and_reload_ufw || return 1
+        firewall-cmd --permanent --get-zones | grep -qw docker || return 1
+    fi
+    if [[ ! -e "$file" ]]; then
+        [[ ! -L "$file" ]] || return 1
+        write_file_idempotent "$file" 0644 --ok-if-unchanged <<EOF || return 1
+<?xml version="1.0" encoding="utf-8"?>
+<policy target="DROP" priority="-500">
+  <ingress-zone name="$zone"/>
+  <egress-zone name="docker"/>
+</policy>
+EOF
+        firewall-cmd --check-config || return 1
+        firewall-cmd --reload || return 1
+    fi
+    firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" &&
+        firewall-cmd --policy=vpskit-docker --query-egress-zone=docker &&
+        firewall-cmd --permanent --policy=vpskit-docker --get-target | grep -qx DROP
+}
+
 # 预配置 UFW（支持新旧 SSH 双端口平滑过渡）
 firewall_setup_ufw() {
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        _firewall_setup_firewalld "$@" || return 1
+        return 0
+    fi
     local primary_ssh_port="$1"
     shift
     local transition_old_port
@@ -43,7 +120,8 @@ firewall_setup_ufw() {
     ufw default deny incoming >/dev/null || return 1
     ufw default allow outgoing >/dev/null || return 1
 
-    if [[ "${ENABLE_UFW_DOCKER_PROTECTION:-true}" == "true" ]]; then
+    if [[ "${ENABLE_UFW_DOCKER_PROTECTION:-true}" == "true" ]] &&
+        { ! declare -F cap_enabled >/dev/null || cap_enabled docker_firewall; }; then
         _inject_ufw_docker_rules || return 1
         _inject_ufw_docker_ipv6_rules || return 1
     fi
@@ -57,7 +135,7 @@ firewall_setup_ufw() {
         log_err "UFW 重载失败。请核查 IPv4/IPv6 的 DOCKER-USER 链，并运行 vpskit --audit 验证。"
         return 1
     fi
-    log_ok "UFW 防火墙及 Docker 防绕过保护已激活。"
+    log_ok "UFW 防火墙已激活。"
     return 0
 }
 
@@ -66,6 +144,14 @@ firewall_cleanup_old_ssh_port() {
     local old_port="$1"
     local active_port="$2"
     if [[ -z "$old_port" || "$old_port" == "$active_port" ]]; then
+        return 0
+    fi
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        os_firewall_is_active || return 0
+        os_firewall_remove_tcp_port "$old_port" || return 1
+        if [[ "$old_port" == 22 ]]; then
+            _os_firewalld_change remove service=ssh || return 1
+        fi
         return 0
     fi
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
@@ -211,26 +297,38 @@ EOF
 
 # Read only active literals and fresh cached DDNS answers; never resolve DNS here.
 _firewall_ssh_ignore_ips() {
-    python3 "${VPSKIT_ROOT}/lib/ssh_whitelist.py" \
-        "${1:-/srv/ops/source-whitelist.conf}" "${2:-/srv/ops/edge-runtime/state/ddns.json}" \
+    local source_file="${1:-/srv/ops/source-whitelist.conf}" cache="${2:-/srv/ops/edge-runtime/state/ddns.json}"
+    if declare -F host_manages_srv >/dev/null && ! host_manages_srv; then
+        source_file="${1:-/etc/vpskit/source-whitelist.conf}"
+        cache="${2:-/var/lib/vpskit/guard/state/ddns.json}"
+    fi
+    "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/ssh_whitelist.py" \
+        "$source_file" "$cache" \
         --host "${@:3}"
 }
 
 # 配置并启动 Fail2ban（基于 Debian 13 systemd backend + ufw banaction）
 firewall_setup_fail2ban() {
     local ssh_port="$1"
-    log_info "正在安装并配置 Fail2ban (systemd 日志后端 + UFW 封禁联动)..."
-    apt_install_safe fail2ban python3-systemd
+    log_info "正在安装并配置 Fail2ban (systemd + ${FIREWALL_BACKEND:-ufw})..."
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        pkg_installed epel-release || pkg_install epel-release || return 1
+        pkg_install fail2ban-server fail2ban-firewalld python3-systemd || return 1
+    else
+        apt_install_safe fail2ban python3-systemd || return 1
+    fi
 
     local ignore_ips
     ignore_ips="$(_firewall_ssh_ignore_ips "" "" "$ssh_port" "${CURRENT_SSH_PORTS[@]:-}")" ||
         die "无法核验 SSH 保护来源，未更改 Fail2ban 配置。"
     local ban_act="ufw"
-    if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        ban_act=firewallcmd-rich-rules
+    elif ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q "Status: active"; then
         ban_act="nftables-multiport"
     fi
 
-    write_file_idempotent "/etc/fail2ban/jail.d/00-vpskit-sshd.local" 0644 <<EOF || true
+    write_file_idempotent "/etc/fail2ban/jail.d/00-vpskit-sshd.local" 0644 --ok-if-unchanged <<EOF || return 1
 # Managed by vps-init-kit (Debian 13 Trixie systemd backend)
 [sshd]
 banaction = ${ban_act}
@@ -249,17 +347,18 @@ bantime.maxtime = ${F2B_BANTIME_MAX:-4w}
 EOF
 
     systemctl enable fail2ban >/dev/null 2>&1 || true
-    systemctl restart fail2ban
+    systemctl restart fail2ban || return 1
     if systemctl is-active --quiet fail2ban; then
         log_ok "Fail2ban 已启动并守护 SSH 端口: ${ssh_port} (banaction=${ban_act})"
     else
         log_warn "Fail2ban 服务未能正常启动，请通过 journalctl -u fail2ban 检查日志。"
+        return 1
     fi
 }
 
 # 独立运行模块 05 入口
 run_module_firewall() {
-    log_step "模块 [05/06]: UFW 防火墙 (含 Docker 防绕过) 与 Fail2ban 部署"
+    log_step "模块 [05/06]: ${FIREWALL_BACKEND:-ufw} 防火墙与 Fail2ban 部署"
     backup_init_session "firewall"
 
     detect_ssh_state
@@ -269,7 +368,7 @@ run_module_firewall() {
         firewall_setup_ufw "$target_port" "${CURRENT_SSH_PORTS[@]:-$target_port}" || return 1
     fi
 
-    if [[ "${ENABLE_FAIL2BAN:-true}" == "true" ]]; then
+    if [[ "${ENABLE_FAIL2BAN:-true}" == "true" ]] && { ! declare -F cap_enabled >/dev/null || cap_enabled fail2ban; }; then
         firewall_setup_fail2ban "$target_port"
     fi
 }
@@ -291,36 +390,46 @@ _firewall_docker_port_spec() {
 firewall_allow_docker_port() {
     local spec
     spec="$(_firewall_docker_port_spec "$1")" || return 1
-    ufw route allow proto "${spec#*/}" from any to any port "${spec%/*}" comment "VPSKit Docker ${spec}" || return 1
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        firewall-cmd --permanent --policy=vpskit-docker --add-port="$spec" || return 1
+        firewall-cmd --policy=vpskit-docker --add-port="$spec" || return 1
+    else
+        ufw route allow proto "${spec#*/}" from any to any port "${spec%/*}" comment "VPSKit Docker ${spec}" || return 1
+    fi
     log_ok "已放行 Docker 容器公网转发规则 ${spec}"
 }
 
 firewall_deny_docker_port() {
     local spec
     spec="$(_firewall_docker_port_spec "$1")" || return 1
-    ufw route delete allow proto "${spec#*/}" from any to any port "${spec%/*}" || return 1
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        firewall-cmd --permanent --policy=vpskit-docker --remove-port="$spec" || return 1
+        firewall-cmd --policy=vpskit-docker --remove-port="$spec" || return 1
+    else
+        ufw route delete allow proto "${spec#*/}" from any to any port "${spec%/*}" || return 1
+    fi
     log_ok "已撤销 Docker 容器公网转发规则 ${spec}"
 }
 
 firewall_manage_docker_ports_menu() {
     require_root
-    if ! command -v ufw >/dev/null; then
-        log_warn "未安装 UFW，可从主菜单 [s] 新机初始化 -> [6] 配置防火墙。"
-        return 0
-    fi
+    local backend="${FIREWALL_BACKEND:-ufw}" docker_ports=true
+    if declare -F cap_enabled >/dev/null && ! cap_enabled docker_firewall; then docker_ports=false; fi
     local sub_choice spec
     while true; do
-        ui_screen_header "主菜单 > 域名与端口 > 端口放行与撤销" \
-            "Docker 转发规则按容器内目标端口生效（如 8080->80/tcp 应填 80/tcp）。" \
-            "vpskit --allow-docker-port <port/proto>  |  --deny-docker-port <port/proto>"
-        ufw status numbered || { log_warn "无法读取 UFW 状态。"; return 0; }
-        if command -v docker >/dev/null; then
-            echo ""
-            docker ps --format 'table {{.Names}}\t{{.Ports}}' || log_warn "无法读取运行中容器的端口映射。"
+        ui_screen_header "主菜单 > 端口放行与撤销" "管理 $backend 宿主机端口。"
+        if [[ "$backend" == firewalld ]]; then
+            firewall-cmd --list-all || { log_warn "无法读取 firewalld 状态。"; return 0; }
+        else
+            ufw status numbered || { log_warn "无法读取 UFW 状态。"; return 0; }
         fi
-        echo ""
-        echo "  [1] 放行宿主机端口    [2] 放行 Docker 端口"
-        echo "  [3] 撤销 Docker 放行   [4] 撤销宿主机放行"
+        if [[ "$docker_ports" == true ]]; then
+            if command -v docker >/dev/null; then
+                docker ps --format 'table {{.Names}}\t{{.Ports}}' || log_warn "无法读取运行中容器的端口映射。"
+            fi
+            echo "  [2] 放行 Docker 端口   [3] 撤销 Docker 放行（填写容器内端口）"
+        fi
+        echo "  [1] 放行宿主机端口    [4] 撤销宿主机放行"
         echo "  [0] 返回上级"
         echo ""
         prompt_input "请选择操作" "0" sub_choice
@@ -328,15 +437,33 @@ firewall_manage_docker_ports_menu() {
             1|4)
                 prompt_input "宿主机端口及协议（如 443/tcp，留空取消）" "" spec
                 [[ -n "$spec" ]] || continue
-                if [[ "$sub_choice" == "1" ]]; then
+                [[ "$spec" =~ ^[1-9][0-9]{0,4}(/(tcp|udp))?$ ]] && is_valid_port "${spec%/*}" || { log_warn "无效端口"; continue; }
+                [[ "$spec" == */* ]] || spec+=/tcp
+                if [[ "$sub_choice" == 4 ]]; then
+                    detect_ssh_state
+                    if [[ "$spec" == */tcp && " ${CURRENT_SSH_PORTS[*]} " == *" ${spec%/*} "* ]]; then
+                        log_warn "不能撤销当前 SSH 监听端口。"
+                        continue
+                    fi
+                fi
+                _confirm_interactive_system_action "修改 $backend 规则 $spec" || continue
+                if [[ "$backend" == firewalld ]]; then
+                    if [[ "$sub_choice" == 1 ]]; then
+                        _os_firewalld_change add "port=$spec" || continue
+                    else
+                        _os_firewalld_change remove "port=$spec" || continue
+                    fi
+                elif [[ "$sub_choice" == "1" ]]; then
                     ufw allow "$spec" && log_ok "已添加宿主机放行规则 ${spec}"
                 else
                     ufw delete allow "$spec" && log_ok "已撤销宿主机放行规则 ${spec}"
                 fi
                 ;;
             2|3)
+                [[ "$docker_ports" == true ]] || { log_warn "当前模式未启用此功能。"; continue; }
                 prompt_input "容器内目标端口（如 3478/udp，留空取消）" "" spec
                 [[ -n "$spec" ]] || continue
+                _confirm_interactive_system_action "修改容器转发规则 $spec" || continue
                 if [[ "$sub_choice" == "2" ]]; then
                     firewall_allow_docker_port "$spec" || continue
                 else
@@ -439,7 +566,7 @@ firewall_show_bans() {
                 echo "      └─ 旧 Web jail 命中"
             elif [[ "$j" == "sshd" ]]; then
                 local ssh_summary=""
-                ssh_summary="$(journalctl -u ssh -n 500 --no-pager 2>/dev/null | grep -F "$ip" | tail -n 1 || true)"
+                ssh_summary="$(journalctl -u "${SSH_SERVICE:-ssh.service}" -n 500 --no-pager 2>/dev/null | grep -F "$ip" | tail -n 1 || true)"
                 if [[ -n "$ssh_summary" ]]; then
                     printf '      └─ 最近爆破记录: %s\n' "$ssh_summary"
                 fi
@@ -534,7 +661,9 @@ firewall_bans_interactive_menu() {
         caller_ip="$(firewall_detect_caller_ip)"
         printf '  [1] 解封当前 SSH IP (%s)\n' "${caller_ip:-未检测到}"
         echo "  [2] 解封指定 IP（支持编号或 IP）"
-        echo "  [3] 升级为永久黑名单（支持编号多选）"
+        if ! declare -F cap_enabled >/dev/null || cap_enabled host_guard; then
+            echo "  [3] 升级为永久黑名单（支持编号多选）"
+        fi
         echo "  [4] 清空全部动态封禁 (需输入 YES)"
         echo "  [5] 刷新列表"
         echo "  [0] 返回上级"

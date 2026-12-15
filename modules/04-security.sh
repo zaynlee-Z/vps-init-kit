@@ -58,9 +58,14 @@ _run_ssh_security_transaction() (
     local socket_active="$SSH_SOCKET_ACTIVE" socket_enabled="${SSH_SOCKET_ENABLED:-}"
     local service_active=false service_enabled ufw_state target_port configure_ufw=false
     local -a old_ports=("${CURRENT_SSH_PORTS[@]:-$CURRENT_SSH_PORT}")
-    systemctl is-active --quiet ssh.service && service_active=true
-    service_enabled="$(systemctl is-enabled ssh.service 2>/dev/null || true)"
-    ufw_state="$(_ssh_tx_ufw_state)" || return 1
+    systemctl is-active --quiet "${SSH_SERVICE:-ssh.service}" && service_active=true
+    service_enabled="$(systemctl is-enabled "${SSH_SERVICE:-ssh.service}" 2>/dev/null || true)"
+    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        ufw_state=unavailable
+        os_firewall_is_active && ufw_state=active
+    else
+        ufw_state="$(_ssh_tx_ufw_state)" || return 1
+    fi
     target_port="$(_select_target_ssh_port "$CURRENT_SSH_PORT")" || return 1
     local -a transition=()
     local port
@@ -80,7 +85,9 @@ _run_ssh_security_transaction() (
 
     backup_init_session "security-${SSH_TX_DIR##*.}" || return 1
     printf '%s\n' "$CURRENT_BACKUP_DIR" "$backup_root" "$socket_active" "$socket_enabled" \
-        "$service_active" "$service_enabled" "$ufw_state" > "$SSH_TX_DIR/original" || return 1
+        "$service_active" "$service_enabled" "$ufw_state" \
+        "${SSH_SERVICE:-ssh.service}" "${SSH_SOCKET:-ssh.socket}" "${SELINUX_MODE:-disabled}" \
+        "${VPSKIT_PYTHON:-python3}" > "$SSH_TX_DIR/original" || return 1
     printf '%s\n' "${old_ports[*]}" > "$SSH_TX_DIR/ports" || return 1
     : > "$SSH_TX_DIR/directories" || return 1
     _ssh_backup_accounts || return 1
@@ -91,24 +98,29 @@ _run_ssh_security_transaction() (
         [[ ! -L "$file" ]] || die "SSH 事务无法安全快照符号链接: ${file}"
         backup_register_target "$file" || return 1
     done
-    if [[ "$configure_ufw" == true && "$ufw_state" != unavailable ]]; then
+    if [[ "${FIREWALL_BACKEND:-ufw}" == ufw && "$configure_ufw" == true && "$ufw_state" != unavailable ]]; then
         _ssh_tx_snapshot_ufw || return 1
     fi
     touch "$SSH_TX_DIR/armed" || return 1
 
     # Trixie moved login accounting out of util-linux; optional when offline.
-    local package
-    for package in wtmpdb libpam-wtmpdb lastlog2 libpam-lastlog2; do
-        if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
-            apt_install_safe "$package" || true
-        fi
-    done
+    if [[ "${OS_ID:-}:${OS_VERSION_ID:-}" == debian:13 ]]; then
+        local package
+        for package in wtmpdb libpam-wtmpdb lastlog2 libpam-lastlog2; do
+            pkg_installed "$package" || pkg_install "$package" || true
+        done
+    fi
+    if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
+        os_selinux_register_ssh_port "$target_port" || return 1
+    fi
     _setup_ssh_jump_user || return 1
 
-    if [[ "$configure_ufw" == true ]]; then
+    if [[ "$configure_ufw" == true && "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
+        firewall_setup_ufw "$target_port" "${old_ports[@]}" || return 1
+    elif [[ "$configure_ufw" == true ]]; then
         touch "$SSH_TX_DIR/ufw-changed" || return 1
         if [[ "$ufw_state" == unavailable ]]; then
-            apt_install_safe ufw || return 1
+            pkg_install ufw || return 1
             _ssh_tx_snapshot_ufw || return 1
         fi
         if [[ "$with_firewall" == true && "${ENABLE_UFW:-true}" == true ]]; then
@@ -127,15 +139,15 @@ _run_ssh_security_transaction() (
     _clean_conflicting_sshd_dropins || return 1
     touch "$SSH_TX_DIR/ssh-changed" || return 1
     if [[ "$socket_active" == true ]]; then
-        systemctl stop ssh.socket || return 1
+        systemctl stop "${SSH_SOCKET:-ssh.socket}" || return 1
     fi
     case "$socket_enabled" in
-        enabled) systemctl disable ssh.socket || return 1 ;;
-        enabled-runtime) systemctl disable --runtime ssh.socket || return 1 ;;
+        enabled) systemctl disable "${SSH_SOCKET:-ssh.socket}" || return 1 ;;
+        enabled-runtime) systemctl disable --runtime "${SSH_SOCKET:-ssh.socket}" || return 1 ;;
     esac
     if [[ "$socket_active" == true || "$socket_enabled" == enabled* ]]; then
         if [[ "$service_enabled" == disabled || "$service_enabled" == enabled-runtime ]]; then
-            systemctl enable ssh.service || return 1
+            systemctl enable "${SSH_SERVICE:-ssh.service}" || return 1
         fi
     fi
 
@@ -212,7 +224,7 @@ _ssh_apply_listener_config() {
         log_err "sshd 语法或有效策略预检未通过。"
         return 1
     fi
-    systemctl daemon-reload && systemctl "$reload_action" ssh.service || return 1
+    systemctl daemon-reload && systemctl "$reload_action" "${SSH_SERVICE:-ssh.service}" || return 1
     local attempt
     for (( attempt=0; attempt<5; attempt++ )); do
         detect_ssh_state
@@ -476,7 +488,7 @@ ssh_change_root_password() {
     [[ "${NON_INTERACTIVE:-false}" != true ]] || die "修改 root 密码需要交互终端，请移除 --non-interactive。"
     log_info "SSH 公钥认证不受影响；su - 使用此 root 密码。"
     while true; do
-        if passwd root && [[ "$(passwd -S root | awk '{print $2}')" == P ]]; then
+        if passwd root && [[ "$(passwd -S root | awk '{print $2}')" =~ ^P(S)?$ ]]; then
             log_ok "root 密码已更新。"
             return 0
         fi
@@ -532,7 +544,10 @@ _require_root_password() {
     local status
     while true; do
         status="$(passwd -S root 2>/dev/null | awk '{print $2}' || true)"
-        [[ "$status" == P ]] && return 0
+        [[ "$status" =~ ^P(S)?$ ]] && return 0
+        if [[ "$status" == L || "$status" == LK ]]; then
+            printf '%s\n' "root 密码已锁定 ($status)，Ubuntu 云镜像默认可能如此。请运行 passwd root 设置本地 su - 密码，SSH 仍使用公钥。" >&2
+        fi
         [[ "${NON_INTERACTIVE:-false}" != true ]] || die "root 密码未设置或已锁定。请先运行 passwd root 设置可用密码，再配置 SSH 专用用户；su - 需要 root 密码以避免管理员失联。"
         prompt_confirm "root 密码未设置或已锁定，必须先设置密码以便 su -。现在运行 passwd root？" y || die "未设置 root 密码，SSH 配置尚未切换。"
         passwd root || log_warn "密码设置未成功，请重试。"
@@ -609,7 +624,7 @@ _setup_ssh_jump_user() {
     if [[ -n "${SSH_TX_DIR:-}" ]]; then
         _ssh_tx_track_directory "$user_home" || return 1
     fi
-    if [[ "${NON_INTERACTIVE:-false}" != true && "$(passwd -S root 2>/dev/null | awk '{print $2}')" == P ]]; then
+    if [[ "${NON_INTERACTIVE:-false}" != true && "$(passwd -S root 2>/dev/null | awk '{print $2}')" =~ ^P(S)?$ ]]; then
         if prompt_confirm '当前已设置 root 密码，是否需要修改 root 密码？' n; then
             ssh_change_root_password || return 1
         fi
@@ -664,6 +679,10 @@ _setup_ssh_jump_user() {
         passwd "$target_user" || return 1
     fi
     _setup_ssh_root_rescue "$target_user" "$user_home/.ssh/authorized_keys" || return 1
+    if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
+        restorecon -RF "$user_home/.ssh" || return 1
+        [[ ! -d /root/.ssh ]] || restorecon -RF /root/.ssh || return 1
+    fi
     SSH_PREVIOUS_JUMP_USER="$old_user"
     SSH_JUMP_USER="$target_user"
     log_ok "SSH 专用用户 ${target_user} 已隔离（仅 ${su_group} 允许 su -，无 sudo/docker 权限）。"
@@ -749,7 +768,7 @@ ssh_rename_jump_user() (
     install -m 0600 "$config_tmp" /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
     sshd -t
     _check_ssh_effective_policy "$port" "$new_name"
-    systemctl reload-or-restart ssh
+    systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}"
     if [[ "$direct" != true ]]; then
         _verify_ssh_safety_gate "$port"
         # Commit before optional destructive cleanup: an old home cannot be restored after deletion.
@@ -994,25 +1013,43 @@ _verify_ssh_safety_gate() {
     done
 }
 
-_harden_sensitive_directories() {
+_harden_directory_list() {
     local dir mode group
     while read -r dir mode group; do
-        [[ -d "$dir" ]] || continue
-        chown "root:$group" "$dir"
-        chmod "$mode" "$dir"
-    done <<'EOF'
+        dir="${VPSKIT_HOST_ROOT%/}$dir"
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        chown "root:$group" "$dir" && chmod "$mode" "$dir" || return 1
+    done
+}
+
+_harden_core_directories() {
+    local VPSKIT_HOST_ROOT="${VPSKIT_HOST_ROOT:-/}"
+    _harden_directory_list <<'EOF' || return 1
 /root 0700 root
 /opt/vps-init-kit 0700 root
 /var/backups/vps-init-kit 0700 root
+EOF
+    local log="${VPSKIT_HOST_ROOT%/}/var/log/vps-init-kit.log"
+    if [[ -f "$log" && ! -L "$log" ]]; then
+        chown root:root "$log" && chmod 0600 "$log"
+    fi
+}
+
+_harden_srv_directories() {
+    local VPSKIT_HOST_ROOT="${VPSKIT_HOST_ROOT:-/}"
+    _harden_directory_list <<'EOF'
 /srv 0750 root
 /srv/stacks 0750 root
 /srv/data 0750 root
 /srv/logs 0750 adm
 /srv/ops 0700 root
 EOF
-    if [[ -e /var/log/vps-init-kit.log ]]; then
-        chown root:root /var/log/vps-init-kit.log
-        chmod 0600 /var/log/vps-init-kit.log
+}
+
+_harden_sensitive_directories() {
+    _harden_core_directories || return 1
+    if [[ "${1:-}" == srv ]] || { declare -F host_manages_srv >/dev/null && host_manages_srv; }; then
+        _harden_srv_directories
     fi
 }
 

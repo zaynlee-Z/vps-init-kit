@@ -1325,11 +1325,11 @@ srv_containers_control_menu() {
                 else
                     target="$pick"
                 fi
-                if [[ "$target" == "npmplus" ]]; then
+                if [[ "$target" == "npmplus" ]] && { ! declare -F stack_enabled >/dev/null || stack_enabled 01-npmplus; }; then
                     log_info "检测到目标为 npmplus，自动调用安全自愈通道 (--npm-repair)..."
                     srv_npmplus_repair "false" || true
                 else
-                    if prompt_confirm "确认重启容器 ${target}？" "y"; then
+                    if prompt_confirm_yes "确认重启容器 ${target}？"; then
                         if docker restart "$target" >/dev/null 2>&1; then
                             log_ok "容器 ${target} 已重启。"
                             docker ps -a --filter "name=^/${target}$" --format '  状态: {{.Names}} | {{.Status}}' 2>/dev/null || true
@@ -1366,17 +1366,27 @@ srv_containers_control_menu() {
 # 主菜单 [6]: 容器与服务
 srv_services_menu() {
     require_root
+    local npm=true cpa=true komari=true
+    if declare -F stack_enabled >/dev/null; then
+        stack_enabled 01-npmplus || npm=false
+        stack_enabled 03-cpa || cpa=false
+        cap_enabled komari_agent || cap_enabled komari_server || komari=false
+    fi
     while true; do
         ui_screen_header "主菜单 > 容器与服务" \
-            "集中管理业务容器、NPMplus 反代维护、CPA 原生插件校验与 Komari 探针。"
+            "管理容器和当前模式已启用的服务。"
         printf '  %b[1]%b 容器总览与重启\n' "$C_GREEN" "$C_RESET"
-        printf '  %b[2]%b NPMplus 维护与改密\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
-        printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
+        [[ "$npm" == true ]] && printf '  %b[2]%b NPMplus 维护与改密\n' "$C_CYAN" "$C_RESET"
+        [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
+        [[ "$komari" == true ]] && printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         local s_choice=""
         prompt_input "请选择操作" "0" s_choice
+        if [[ "$s_choice:$npm" == 2:false || "$s_choice:$cpa" == 3:false || "$s_choice:$komari" == 4:false ]]; then
+            log_warn "当前模式未启用此功能。"
+            continue
+        fi
         case "$s_choice" in
             1) srv_containers_control_menu || true ;;
             2) srv_npmplus_menu || true ;;

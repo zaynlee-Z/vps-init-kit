@@ -29,7 +29,7 @@ _ssh_tx_timer_unit() {
 _ssh_tx_start_timer() {
     local state="$1" seconds="$2" unit lib_dir="${_SSH_TRANSACTION_HELPER%/*}"
     # Pin the rollback code alongside the snapshot while the confirmation is pending.
-    cp -- "$_SSH_TRANSACTION_HELPER" "$lib_dir"/{common.sh,backup.sh,backup_restore.py,safe_paths.py} "$state/" || return 1
+    cp -- "$_SSH_TRANSACTION_HELPER" "$lib_dir"/{common.sh,os_compat.sh,backup.sh,backup_restore.py,safe_paths.py} "$state/" || return 1
     unit="$(_ssh_tx_timer_unit "$state")"
     if command -v systemd-run >/dev/null 2>&1; then
         touch "$state/systemd-timer" || return 1
@@ -98,6 +98,8 @@ _ssh_tx_rollback_locked() {
     service_active="${saved[4]}"
     service_enabled="${saved[5]}"
     firewall="${saved[6]}"
+    local SSH_SERVICE="${saved[7]:-ssh.service}" SSH_SOCKET="${saved[8]:-ssh.socket}"
+    local SELINUX_MODE="${saved[9]:-disabled}" VPSKIT_PYTHON="${saved[10]:-python3}"
     log_warn "正在恢复 SSH 事务，原监听端口 $(<"$state/ports")/tcp。"
 
     if [[ -f "$state/ufw-changed" && "$firewall" != active ]] &&
@@ -114,20 +116,49 @@ _ssh_tx_rollback_locked() {
     if [[ -f "$state/ssh-changed" ]]; then
         # Release the standalone listener before reactivating an original socket.
         if [[ "$socket_active" == true ]] || [[ "$service_active" == false ]]; then
-            systemctl stop ssh.service || status=1
+            systemctl stop "${SSH_SERVICE:-ssh.service}" || status=1
         fi
-        _ssh_tx_restore_unit_enabled ssh.socket "$socket_enabled" || status=1
-        _ssh_tx_restore_unit_enabled ssh.service "$service_enabled" || status=1
+        _ssh_tx_restore_unit_enabled "${SSH_SOCKET:-ssh.socket}" "$socket_enabled" || status=1
+        _ssh_tx_restore_unit_enabled "${SSH_SERVICE:-ssh.service}" "$service_enabled" || status=1
         systemctl daemon-reload || status=1
         if [[ "$socket_active" == true ]]; then
-            systemctl start ssh.socket || status=1
+            systemctl start "${SSH_SOCKET:-ssh.socket}" || status=1
         fi
         if [[ "$service_active" == true ]]; then
             if sshd -t; then
-                systemctl reload-or-restart ssh.service || status=1
+                systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}" || status=1
             else
                 status=1
             fi
+        fi
+    fi
+    # Restore the saved unit and only undo rules created or removed in this transaction.
+    if [[ -f "$state/firewalld-undo" ]]; then
+        local scope action rule
+        local -a flags
+        while read -r scope action rule; do
+            flags=()
+            [[ "$scope" != permanent ]] || flags+=(--permanent)
+            firewall-cmd "${flags[@]}" "--$action-$rule" || status=1
+        done < <(tac "$state/firewalld-undo")
+    fi
+    if [[ -f "$state/firewalld-started" ]]; then
+        systemctl stop firewalld || status=1
+    fi
+    if [[ -f "$state/offline-added" ]]; then
+        local port
+        while read -r port; do
+            firewall-offline-cmd --remove-port="$port/tcp" || status=1
+        done < "$state/offline-added"
+    fi
+    if [[ -f "$state/firewalld-enabled" ]]; then
+        systemctl disable firewalld || status=1
+    fi
+    if [[ -f "$state/selinux-added" ]]; then
+        if os_selinux_remove_ssh_port "$(<"$state/selinux-added")"; then
+            rm -f "$state/selinux-added"
+        else
+            status=1
         fi
     fi
     if [[ -f "$state/ufw-changed" && "$firewall" == active ]]; then
@@ -185,6 +216,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     # A simultaneous confirmation or foreground trap may already have resolved it.
     [[ -d "$state" ]] || exit 0
     source "${_SSH_TRANSACTION_HELPER%/*}/common.sh"
+    source "${_SSH_TRANSACTION_HELPER%/*}/os_compat.sh"
     source "${_SSH_TRANSACTION_HELPER%/*}/backup.sh"
     _ssh_tx_rollback_locked "$state"
 fi

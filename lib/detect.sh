@@ -21,33 +21,21 @@ SSH_LISTENING_PORTS=()
 SSH_SOCKET_ACTIVE="false"
 SSH_SOCKET_ENABLED=""
 
-# 检测操作系统与 Debian 13 (Trixie) 兼容性
 detect_os() {
-    if [[ ! -r /etc/os-release ]]; then
-        die "无法读取 /etc/os-release，不支持当前操作系统。"
+    if ! declare -F os_detect_platform >/dev/null; then
+        source "$(dirname -- "${BASH_SOURCE[0]}")/os_compat.sh"
     fi
-
-    # shellcheck disable=SC1091
-    source /etc/os-release
-    OS_ID="${ID:-unknown}"
-    OS_VERSION_ID="${VERSION_ID:-unknown}"
-    OS_CODENAME="${VERSION_CODENAME:-unknown}"
+    os_detect_platform
     CPU_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
-
-    if [[ "$OS_ID" != "debian" ]]; then
-        if [[ "${FORCE_OS:-false}" == "true" ]]; then
-            log_warn "当前系统为 ${OS_ID} (${OS_CODENAME})，已通过 --force-os 强制继续。"
-        else
-            die "本工具专为 Debian 13 (trixie) 设计，当前系统为: ${OS_ID} ${OS_VERSION_ID}（如需强制运行请加 --force-os）。"
+    if [[ "$OS_TIER" == unsupported ]]; then
+        if [[ "$OS_ID:$OS_MAJOR_VERSION" == centos:7 || "${FORCE_OS:-false}" != true ]]; then
+            die "$(os_tier_reason)"
         fi
-    elif [[ "$OS_CODENAME" != "trixie" && "$OS_VERSION_ID" != "13" ]]; then
-        if [[ "${FORCE_OS:-false}" == "true" ]]; then
-            log_warn "当前 Debian 版本为 ${OS_VERSION_ID} (${OS_CODENAME})，非 Debian 13 (trixie)，已强制继续。"
-        else
-            log_warn "检测到 Debian ${OS_VERSION_ID} (${OS_CODENAME})，非目标版本 Debian 13 (trixie)。"
-            if ! prompt_confirm "是否仍在当前 Debian 版本上继续执行？" "n"; then
-                exit 0
-            fi
+        log_warn "$(os_tier_reason) 已指定 --force-os，继续运行。"
+        if [[ "$OS_FAMILY" == unknown ]]; then
+            # Preserve the original forced Debian path for unrecognized derivatives.
+            OS_FAMILY=debian PKG_MANAGER=apt FIREWALL_BACKEND=ufw
+            SSH_SERVICE=ssh.service SSH_SOCKET=ssh.socket NTP_SERVICE=systemd-timesyncd
         fi
     fi
 }
@@ -88,17 +76,17 @@ detect_network() {
 # 检测当前 SSH 实际监听端口与 systemd ssh.socket 状态
 detect_ssh_state() {
     SSH_SOCKET_ACTIVE=false
-    SSH_SOCKET_ENABLED="$(systemctl is-enabled ssh.socket 2>/dev/null || true)"
+    SSH_SOCKET_ENABLED="$(systemctl is-enabled "${SSH_SOCKET:-ssh.socket}" 2>/dev/null || true)"
     local socket_listen="" socket_ports="" live="" configured="" port
-    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    if systemctl is-active --quiet "${SSH_SOCKET:-ssh.socket}" 2>/dev/null; then
         SSH_SOCKET_ACTIVE=true
         # Listen is the effective ListenStream list, including generated drop-ins.
-        socket_listen="$(systemctl show -p Listen --value ssh.socket 2>/dev/null || true)"
+        socket_listen="$(systemctl show -p Listen --value "${SSH_SOCKET:-ssh.socket}" 2>/dev/null || true)"
         socket_ports="$(awk '{for (i=2; i<=NF; i++) if ($i == "(Stream)") {
             addr=$(i-1); sub(/^.*:/, "", addr); if (addr ~ /^[0-9]+$/) print addr
         }}' <<< "$socket_listen")"
         if [[ -z "$socket_ports" ]]; then
-            socket_ports="$(systemctl cat ssh.socket 2>/dev/null | awk '
+            socket_ports="$(systemctl cat "${SSH_SOCKET:-ssh.socket}" 2>/dev/null | awk '
                 /^[[:space:]]*ListenStream[[:space:]]*=/ {
                     sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, "")
                     if (!$0) delete ports
