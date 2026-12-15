@@ -538,39 +538,41 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('"sub.example.com" sub;', custom_http)
 
     def test_t06_t12_dynamic_deadlines_and_disjoint_jails(self):
-        with patch.object(rt, "nft") as nft, patch.object(time, "time", return_value=150):
+        addr, expired = "45.44.40.7", "2606:4700:44::1"
+        with (patch.object(rt, "nft") as nft, patch.object(time, "time", return_value=150),
+              patch.object(self.edge, "protected", return_value=[]), patch.object(rt, "run", return_value="")):
             rows = [
-                dict(ip="192.0.2.7", kind="guard", expiry=250),
-                dict(ip="2001:db8::1", kind="ssh", expiry=120),
+                dict(ip=addr, kind="guard", expiry=250),
+                dict(ip=expired, kind="ssh", expiry=120),
             ]
             p.atomic(self.edge.state / "handoff.json", rows)
             self.edge.replay_legacy()
             self.assertIn("timeout 100s", "".join(x.args[0] for x in nft.call_args_list))
-            self.edge.ticket("ban", "guard", "192.0.2.7", 20)
+            self.edge.ticket("ban", "guard", addr, 20)
             self.assertIn("timeout 100s", nft.call_args.args[0])
-            self.edge.ticket("ban", "scan", "192.0.2.7", 40)
-            self.assertIn("f2b_scan_v4 { 192.0.2.7 timeout 40s", nft.call_args.args[0])
-            self.edge.ticket("unban", "scan", "192.0.2.7")
+            self.edge.ticket("ban", "scan", addr, 40)
+            self.assertIn(f"f2b_scan_v4 {{ {addr} timeout 40s", nft.call_args.args[0])
+            self.edge.ticket("unban", "scan", addr)
             self.assertNotIn("add element", nft.call_args.args[0])
-            self.edge.ticket("unban", "guard", "192.0.2.7")
+            self.edge.ticket("unban", "guard", addr)
             self.assertIn("timeout 100s", nft.call_args.args[0])
-            self.edge.ticket("ban", "ssh", "2001:db8::1", 99, start=10)
+            self.edge.ticket("ban", "ssh", expired, 99, start=10)
             self.assertNotIn("add element", nft.call_args.args[0])
             nft.side_effect = RuntimeError("fixture")
             with self.assertRaises(RuntimeError):
-                self.edge.ticket("ban", "ssh", "192.0.2.7", 25)
+                self.edge.ticket("ban", "ssh", addr, 25)
         with (
-            patch.dict("os.environ", {"SSH_CONNECTION": "::ffff:192.0.2.7 54321 192.0.2.10 22222"}),
+            patch.dict("os.environ", {"SSH_CONNECTION": f"::ffff:{addr} 54321 192.0.2.10 22222"}),
             patch.object(rt, "run", side_effect=RuntimeError("fail2ban stopped")),
             patch.object(
-                self.edge, "bans", return_value=[dict(kind="guard", ip="192.0.2.7", expiry=250)]
+                self.edge, "bans", return_value=[dict(kind="guard", ip=addr, expiry=250)]
             ),
             patch.object(rt, "nft") as nft,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.edge.unban("self")
             self.assertEqual(p.read_json(self.edge.state / "handoff.json"), [rows[1]])
-            self.assertIn("destroy element inet vpskit_edge f2b_guard_v4 { 192.0.2.7 }", nft.call_args.args[0])
+            self.assertIn(f"destroy element inet vpskit_edge f2b_guard_v4 {{ {addr} }}", nft.call_args.args[0])
             self.assertNotIn("add element", nft.call_args.args[0])
         self.assertEqual(rt.duration_seconds("1h2m3s500ms"), 3723.5)
 
@@ -1228,6 +1230,8 @@ class PolicyTests(unittest.TestCase):
         def cmd(*args, **kw):
             nonlocal old
             calls.append(args)
+            if args[0] == "ip":
+                return "[]"
             if args == ("fail2ban-client", "status"):
                 return "Jail list: " + ("sshd, npmplus-scan" if old else ", ".join(rt.JAILS))
             if args[-1] == "actions":
@@ -1252,6 +1256,7 @@ class PolicyTests(unittest.TestCase):
             dict(kind="guard", ip="192.0.2.4", expiry=now + 590),
             dict(kind="ssh", ip="192.0.2.8", expiry=now + 590),
         ]
+        (e.etc / "resolv.conf").write_text("nameserver 9.9.9.9\n")
         with (
             patch.object(rt, "run", side_effect=cmd),
             patch.object(rt, "nft") as nft,
@@ -2270,6 +2275,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         nft_calls = []
 
         def fake_nft_run(*args, **kw):
+            if "--lines=+1" in args:
+                return "1000000000.000000 host systemd[1]: boot"
             if args[:4] == ("nft", "-j", "-t", "list"):
                 return json.dumps({"nftables": [{"set": {"name": "manual_block_v4"}}, {"set": {"name": "manual_block_v6"}}]})
             if args[:2] == ("journalctl", "-k"):
@@ -2452,6 +2459,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         f2b.write_text(f"{f2b_time},120 fail2ban.actions [3]: NOTICE [sshd] Restore Ban 2606:4700:44::1\n")
 
         def log_run(*args):
+            if "--lines=+1" in args:
+                return "1000000000.000000 host systemd[1]: boot"
             if "-k" in args:
                 scans = ["45.141.233.1", "45.141.233.2", "45.141.233.2", "45.141.233.3",
                          "45.141.233.4", "45.141.233.5", "45.141.233.9", "100.64.0.7"]
@@ -2535,7 +2544,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             f"[UFW BLOCK] IN=eth0 OUT= SRC=45.141.{subnet}.{host} DST=8.8.8.8 PROTO=TCP DPT=30585"
             for subnet in range(230, 237) for host in (1, 2, 3, 4)
         )
-        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else ""),
+        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else
+                           "1000000000.000000 host systemd[1]: boot" if "--lines=+1" in args else ""),
               patch.object(edge, "protected", return_value=[]), patch.object(time, "time", return_value=now.timestamp()),
               contextlib.redirect_stdout(io.StringIO()) as out):
             intel = edge._collect_security_intel(hours=1, require_access_logs=True)
@@ -2561,7 +2571,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         fallback = logs / "fallback_access.log"
         scans = "\n".join(f"[UFW BLOCK] IN=eth0 OUT= SRC=45.141.233.{host} DST=8.8.8.8 PROTO=TCP DPT=30585"
                           for host in range(1, 5))
-        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else ""),
+        with (patch.object(rt, "run", side_effect=lambda *args: scans if "-k" in args else
+                           "1000000000.000000 host systemd[1]: boot" if "--lines=+1" in args else ""),
               patch.object(edge, "protected", return_value=[]),
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(ValueError, "cannot verify access logs"):
@@ -2624,6 +2635,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         }
 
         def run(*args):
+            if "--lines=+1" in args:
+                return "1000000000.000000 host systemd[1]: boot"
             return scans if "-k" in args else command_output.get(args, "")
 
         with (patch.object(rt, "run", side_effect=run), patch.dict(os.environ, {}, clear=True),
@@ -2707,7 +2720,11 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             old_bans.write(ban(two_bans, 3) * 2 + ban(two_bans, 4, "Restore Ban")
                            + ban(two_bans, 5, jail="vpskit-recidive") + ban(two_bans, 8))
 
+        oldest = now - datetime.timedelta(days=8)
+
         def run(*args):
+            if "--lines=+1" in args:
+                return f"{oldest.timestamp():.6f} host systemd[1]: boot"
             if args[0] == "journalctl" and "sshd" in args and "168 hours ago" in args:
                 return f"Accepted publickey for fixture from {ssh} port 1234 ssh2"
             if "established" in args:
@@ -2719,6 +2736,14 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
               patch.object(edge, "protected", return_value=[p.ip.ip_network(local)]),
               patch.object(edge, "bans", return_value=[dict(kind="ssh", ip=v4, expiry=-1)]),
               patch.object(time, "time", return_value=now.timestamp()), contextlib.redirect_stdout(io.StringIO())):
+            oldest = now - datetime.timedelta(days=2)
+            incomplete = edge._collect_security_intel(hours=24, require_access_logs=True, repeat_window=True)
+            self.assertTrue(incomplete["ssh_window_complete"])
+            self.assertFalse(incomplete["ssh_repeat_complete"])
+            self.assertEqual(incomplete["evidence"]["ssh"], rt.guard.Evidence.INCOMPLETE)
+            self.assertEqual(edge.bl_auto(), [])
+            nft.assert_not_called()
+            oldest = now - datetime.timedelta(days=8)
             for options in ({"repeat_bans": 0}, {"repeat_bans": 4}, {"include_ips": False}):
                 self.assertEqual(edge.bl_auto(dry_run=True, **options), [])
             self.assertEqual(edge.bl_auto(dry_run=True, max_add=1), [f"{v4} # auto:repeat-ban(3)"])
@@ -2781,7 +2806,8 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
                 )
                 (e.ops / "source-blacklist.conf").write_text(f"{subnet} # auto-24h(4ips,4hits)\n")
                 with (
-                    patch.object(rt, "run", side_effect=lambda *args: journal if "-k" in args else ""),
+                    patch.object(rt, "run", side_effect=lambda *args: journal if "-k" in args else
+                                 "1000000000.000000 host systemd[1]: boot" if "--lines=+1" in args else ""),
                     patch.object(e, "protected", return_value=[]),
                     patch.object(e, "bans", return_value=[]),
                     patch.object(time, "time", return_value=now) as clock,

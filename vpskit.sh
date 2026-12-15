@@ -154,7 +154,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --with-komari-agent                        追加 Zig Agent，使用 --komari-endpoint 和 --komari-token
   --with-bootstrap                           在 guard-only / custom 计划中追加系统开荒
   --stacks <csv>                             配合 --init-srv 或 --profile plan/apply 指定栈（如 01-npmplus,03-cpa）
-  --stacks list                              查看全部栈、分类、启用状态与容器状态
+  --stacks list                              查看全部栈、分类、启用状态与容器状态（仅启用 /srv 的主机）
   --stacks plan [STACK_ID...]                预览当前选择或新增栈所需资源
   --stacks add|enable STACK_ID...            在当前模式内补齐栈资源，不自动启动容器
   --stacks disable STACK_ID...               交互输入 YES 后停用受管容器并保留数据，可用 enable 恢复管理
@@ -164,17 +164,17 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --edge-sync-ssh [PORT ...]                同步 Guard SSH 端口至内核与启动规则，默认探测活跃监听
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
                                               收尾前按清单使用 --edge-unban IP 解封永久票据
-                                              --force 强制卸表并保留交接清单与核验结果
+                                              --force 可在原始清单损坏时应急卸表，独立 Guard 同时清理运行票据
   --edge-probe | --edge-check-ports | --edge-check-logs
                                               C2 候选探针、容器端口与脱敏日志覆盖核验
   --site list | add HOST [--role api|sub|status] [--stack STACK_ID] | del HOST
       --stack 关联已受管的 /srv 栈（例如 04-komari）或 vpskit-shield
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|edit|del> ...                管理手工白名单并自动校验同步生效
-  --wl add SOURCE [--days N|--permanent] [--exempt] [--note TEXT]
-  --wl edit OLD_SOURCE [--source NEW_SOURCE] [--days N|--permanent] [--exempt] [--note TEXT]
-                                              保留原行位置。来源可为 IP、CIDR 或 DDNS
-                                              add / edit 默认永久有效；--exempt 同时豁免公网 Web 的 DROP 情报
+  --wl add SOURCE [--target ssh|public-web] [--days N|--expires UTC|--permanent] [--exempt] [--note TEXT]
+  --wl edit OLD_SOURCE [--source NEW_SOURCE] [--old-target ssh|public-web] [--target ssh|public-web]
+                                              可选与 add 相同的有效期、豁免和备注。默认保留原目标和行位置
+  --wl del SOURCE [--target ssh|public-web]   指定目标时只删该条目，省略时移除该来源的全部条目
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
                                               管理内核来源黑名单。del <IP> 可移除覆盖该地址的条目
                                               删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期
@@ -246,6 +246,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --deny-docker-port <port[/tcp|/udp]>      撤销 Docker 容器内部目标端口公网访问放行
   --list-backups                            查看快照、归档、.bak 与留存配额
   --prune-backups                           扫描并编号确认清理；--yes 仅清理 safe 项
+                                              显式禁用 /srv 或 Docker 时仅清理宿主机配置快照
   --keep <N>                               配合 --prune-backups：保留 N 个配置快照
   --keep-archives <M>                      配合 --prune-backups：保留 M 个 /srv 归档
   --dry-run                                配合 --prune-backups：仅打印清理清单
@@ -811,7 +812,8 @@ backup_and_migration_menu() {
             printf '  %b[1]%b 打包备份 /srv 业务栈\n' "$C_GREEN" "$C_RESET"
             printf '  %b[2]%b 从备份恢复 /srv 业务栈\n' "$C_CYAN" "$C_RESET"
         else
-            ui_screen_header "主菜单 > 配置快照与回滚" "查看配置快照，或恢复上一次配置。" "vpskit --list-backups | --rollback"
+            ui_screen_header "主菜单 > 配置快照与回滚" "查看、清理或恢复宿主机配置快照。" \
+                "vpskit --list-backups | --prune-backups | --rollback"
         fi
         host_is_managed_manifest && echo "  [h] 宿主机配置备份、恢复和受控回滚"
         printf '  %b[3]%b 查看快照与留存配额\n' "$C_YELLOW" "$C_RESET"
@@ -1073,6 +1075,12 @@ main() {
         fi
     fi
     vpskit_load_capabilities || die "无法安全解析 host.json，已停止。"
+    if [[ $# -eq 3 && "$1" == --panel && "$2" == rollback && "$3" == --yes &&
+          "${VPSKIT_HOST_ROOT:-/}" == / ]] && host_is_managed_manifest && ! cap_enabled shield; then
+        trap - ERR
+        shield_cli rollback --yes
+        return
+    fi
     case "${1:-}" in
         --upgrade|--backup-host|--restore-host|--shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
             _check_host_action "$1" ;;

@@ -507,6 +507,7 @@ def bind_directories(base, stacks=None):
             if name == "npmplus":
                 ensure_dir(data, "vpskit-geoip", 0o755, 0)
                 with directory((name,), parent=logs) as npm:
+                    # These bind-mount placeholders are created before npmplus runs.
                     for log in ("access.log", "error.log", "fallback_access.log", "fallback_error.log"):
                         set_file(npm, log, uid, uid, 0o640, create=True)
     with directory(("ops",), parent=base, check=trusted) as ops:

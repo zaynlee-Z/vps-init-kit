@@ -53,7 +53,12 @@ _backup_docker_mount_protected() {
 }
 
 backup_prune() {
-    _backup_policy prune "${1:-${BACKUP_KEEP_SNAPSHOTS:-10}}" \
+    local mode=prune
+    if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest &&
+        { ! cap_enabled srv || ! cap_enabled docker; }; then
+        mode=prune-snapshots
+    fi
+    _backup_policy "$mode" "${1:-${BACKUP_KEEP_SNAPSHOTS:-10}}" \
         "${2:-${BACKUP_KEEP_SRV_ARCHIVES:-3}}" "${3:-${BACKUP_KEEP_FILE_BAKS:-3}}" "${4:-false}"
 }
 
@@ -176,7 +181,8 @@ backup_restore_snapshot() {
 
 # 配置快照、跨机归档和受管 .bak 文件分组展示。
 backup_list_snapshots() {
-    if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest && ! cap_enabled srv; then
+    if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest &&
+        { ! cap_enabled srv || ! cap_enabled docker; }; then
         _backup_policy snapshots
     else
         _backup_policy list

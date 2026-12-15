@@ -24,6 +24,7 @@ import edge_runtime as runtime
 import guard_engine as guard
 import host_manifest as host
 import live_inbound
+import srv_restore
 
 
 class GuardTests(unittest.TestCase):
@@ -103,6 +104,20 @@ prompt_input() { local line; read -r line || line=0; printf -v "$3" '%s' "${line
                 self.no_web()
         for cmd in ("--geo", "--site"):
             self.assertIn("当前主机未启用 Web-Edge / GeoIP，未修改任何文件", self.shell(cmd, "list", ok=False))
+        self.no_web()
+
+    def test_stack_commands_require_srv_before_dispatch(self):
+        script = '''
+srv_stacks_command() { echo "unexpected /srv dispatch" >&2; return 97; }
+main "$@"
+'''
+        for profile in ("guard-only", "bootstrap-only"):
+            self.declare(profile)
+            for args in (("list",), ("plan",), ("add", "01-npmplus")):
+                with self.subTest(profile=profile, args=args):
+                    out = self.shell("--stacks", *args, script=script, ok=False)
+                    self.assertIn("当前模式未启用 /srv", out)
+                    self.assertNotIn("unexpected /srv dispatch", out)
         self.no_web()
 
     def test_plan_render_and_overlay(self):
@@ -186,6 +201,71 @@ prompt_input() { local line; read -r line || line=0; printf -v "$3" '%s' "${line
         self.cli("--edge-rollback", "--finish")
         self.assertFalse((self.edge.state / "rollback.json").exists())
 
+    def test_force_rollback_with_missing_or_corrupt_manifest(self):
+        for backend, damage, profile in (("ufw", None, "guard-only"), ("firewalld", "{", "guard-only"),
+                                         ("ufw", '{"schema_version":2,"files":[]}', "no-panel")):
+            with self.subTest(backend=backend, manifest=damage, profile=profile):
+                (self.root / "etc/os-release").write_text(
+                    "ID=rocky\n" if backend == "firewalld" else "ID=debian\n")
+                self.declare(profile, guard_layout="standalone")
+                edge = self.edge
+                edge.paths.prepare()
+                (edge.state / "enabled").touch()
+                policy.atomic(edge.state / "tickets.json", {"ssh/8.8.8.8": -1})
+                policy.atomic(edge.state / "handoff.json", [{"kind": "ssh", "ip": "8.8.8.8", "expiry": -1}])
+                manifest = edge.state / "backup-manifest.json"
+                if damage is not None:
+                    policy.atomic(manifest, damage)
+                with (patch.object(edge_cli, "Edge", return_value=edge),
+                      patch.object(runtime, "table_exists", return_value=False),
+                      patch.object(runtime, "run", return_value="") as command, patch("builtins.print") as out):
+                    with self.assertRaises((OSError, ValueError)):
+                        edge_cli.main(["--edge-rollback"])
+                    command.assert_not_called()
+                    edge_cli.main(["--edge-rollback", "--force"])
+                for timer in edge.plan.timers:
+                    command.assert_any_call("systemctl", "disable", "--now", timer)
+                command.assert_any_call("systemctl", "disable", "--now", guard.SERVICE)
+                command.assert_called_with("nft", "destroy", "table", "inet", "vpskit_edge")
+                self.assertIn("--edge-init", str(out.call_args_list))
+                for name in ("enabled", "rollback.json", "tickets.json", "handoff.json", "backup-manifest.json"):
+                    self.assertFalse((edge.state / name).exists(), name)
+        out = self.shell(script='vpskit_load_capabilities; edge_cli() { echo "$*"; }; guard_backup_menu',
+                         answer="6\nFORCE\n")
+        self.assertIn("--edge-rollback --force", out)
+
+    def test_force_rollback_clears_both_ticket_sources_on_each_backend(self):
+        for backend, os_id in (("ufw", "debian"), ("firewalld", "rocky")):
+            with self.subTest(backend=backend):
+                (self.root / "etc/os-release").write_text(f"ID={os_id}\n")
+                self.declare()
+                self.assertEqual(self.edge.plan.firewall_backend, backend)
+                self.init()
+                policy.atomic(self.edge.state / "tickets.json", {"ssh/8.8.8.8": -1})
+                policy.atomic(self.edge.state / "handoff.json", [{"kind": "ssh", "ip": "8.8.8.8", "expiry": -1}])
+                self.cli("--edge-rollback", "--force")
+                for name in ("tickets.json", "handoff.json"):
+                    self.assertFalse((self.edge.state / name).exists())
+
+    def test_replay_checks_protection_and_current_ssh_for_live_and_handoff_tickets(self):
+        self.init()
+        self.logs()
+        edge = self.edge
+        self.cli("--wl", "add", "45.44.40.0/24", "--exempt")
+        self.cli("--wl", "add", "2606:4700:44::8")
+        rows = [{"kind": "ssh", "ip": addr, "expiry": -1}
+                for addr in ("9.9.9.9", "45.44.40.8", "45.44.41.8", "45.44.42.8")]
+        policy.atomic(edge.state / "handoff.json", rows)
+        policy.atomic(edge.state / "tickets.json", {"ssh/2606:4700:44::8": -1, "ssh/100.64.0.1": -1})
+        with (patch.object(runtime, "run", side_effect=lambda *args: "[]" if args[0] == "ip" else ""),
+              patch.object(runtime, "nft") as nft,
+              patch.dict(os.environ, SSH_CONNECTION="45.44.41.8 30000 1.1.1.1 22")):
+            edge.replay_legacy()
+            edge.write_ticket("ssh", "45.44.40.8", {}, int(time.time()))
+        adds = [line for call in nft.call_args_list for line in call.args[0].splitlines()
+                if line.startswith("add element")]
+        self.assertEqual(adds, ["add element inet vpskit_edge f2b_ssh_v4 { 45.44.42.8 }"])
+
     def test_logging_and_kernel_audit(self):
         self.init()
         e = self.edge
@@ -219,6 +299,8 @@ prompt_input() { local line; read -r line || line=0; printf -v "$3" '%s' "${line
                     return '[{"ifname":"ens7","addr_info":[{"local":"7.7.7.7"}]}]'
                 return '[{"gateway":"4.3.2.1"}]'
             if args[0] == "journalctl":
+                if "--lines=+1" in args:
+                    return "1000000000.000000 host systemd[1]: boot"
                 if "-k" in args:
                     return "\n".join(f"[UFW BLOCK] IN=eth0 SRC={a} DST=1.2.3.4 PROTO=TCP DPT=23" for a in peers)
                 return "Accepted publickey for owner from 45.44.43.1 port 2222 ssh2"
@@ -235,6 +317,30 @@ prompt_input() { local line; read -r line || line=0; printf -v "$3" '%s' "${line
             with self.assertRaises(ValueError):
                 e.bl_auto(dry_run=True)
         self.no_web()
+
+    def test_auto_blacklist_blocks_subnet_when_journal_retention_is_too_short(self):
+        self.init()
+        self.logs()
+        edge = self.edge
+        path = edge.sources / "source-blacklist.conf"
+        original = path.read_bytes()
+
+        def command(*args):
+            if args[0] == "ip":
+                return "[]"
+            if "--lines=+1" in args:
+                return f"{time.time() - 3600:.6f} host kernel: first retained entry"
+            if "-k" in args:
+                return "\n".join(f"[UFW BLOCK] IN=ens7 SRC=45.44.43.{i} DST=1.1.1.1 PROTO=TCP DPT=23"
+                                 for i in range(1, 5))
+            return ""
+
+        with (patch.object(runtime, "run", side_effect=command), patch("builtins.print"),
+              patch.object(runtime, "nft") as nft):
+            self.assertEqual(edge.bl_auto(include_ips=False), [])
+            self.assertEqual(edge.evidence["ssh"], guard.Evidence.INCOMPLETE)
+            nft.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
 
     def test_backup_policy_only_and_bad_archive(self):
         self.init()
@@ -393,18 +499,27 @@ _edge_menu_upgrade_and_sync
             self.no_web()
 
         self.declare("no-panel", stacks=["01-npmplus"])
+        srv_restore.bind_directories(self.root / "srv", ["01-npmplus"])
+        for name in ("access.log", "error.log"):
+            self.assertEqual((self.root / "srv/logs/npmplus" / name).stat().st_size, 0)
+        container_status = "exited"
+
         def changed_ssh(*args, **options):
             if args == ("ss", "-tlnp"):
                 return 'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=42,fd=4))\n'
             if args == ("sshd", "-T"):
                 return "port 22\n"
+            if args[:3] == ("docker", "inspect", "--type"):
+                return container_status
             return command(*args, **options)
 
         with (patch.object(runtime, "run", side_effect=changed_ssh), patch.object(runtime, "nft") as nft,
               patch.object(runtime, "table_exists", return_value=True), patch("builtins.print")):
             self.edge.init_from_srv(web_override=[("ens7", "192.0.2.4")])
             self.assertTrue(policy.read_json(e.state / "migration.json")["web_pending"])
-            self.assertIn("admin_tcp", e.paths.nft.read_text())
+            status = self.shell(script="vpskit_load_capabilities; edge_status_summary_line")
+            self.assertIn("Web 待接入", status)
+            self.assertNotIn("admin_tcp", e.paths.nft.read_text())
             self.assertEqual(policy.read_json(e.topology)["ssh_tcp"], [22222])
             self.assertEqual(policy.read_json(self.edge.topology)["ssh_tcp"], [22222])
             self.assertIn(policy.nft_set("ssh_ports", "inet_service", [22222]), e.paths.nft.read_text())
@@ -413,16 +528,67 @@ _edge_menu_upgrade_and_sync
             self.assertNotRegex(str(nft.call_args_list), r"delete table|flush table")
             jail = e.etc / "fail2ban/jail.d/99-vpskit-edge.local"
             self.assertNotIn("npmplus", jail.read_text())
-            logs = self.root / "srv/logs/npmplus"
-            logs.mkdir(parents=True, exist_ok=True)
-            for name in ("access.log", "error.log"):
-                (logs / name).touch()
+            with patch.object(edge_cli, "Edge", return_value=self.edge):
+                for ip in ("203.0.113.8", "2001:db8::8"):
+                    edge_cli.main(["--wl", "add", ip, "--exempt", "--target", "ssh"])
+                # Early mixed-layout installations could have recorded a false ready state.
+                policy.atomic(e.state / "migration.json", {"phase": "active", "web_pending": False})
+                edge_cli.main(["--sync-whitelist"])
+            self.assertIn("203.0.113.8/32", (e.etc / runtime.WHITELIST_DEFAULTS).read_text())
+            self.assertIn("2001:db8::8/128", (e.etc / runtime.WHITELIST_DEFAULTS).read_text())
+            for family, subnet in ((4, "203.0.113.8/32"), (6, "2001:db8::8/128")):
+                self.assertTrue(any(f"add element inet vpskit_edge source_exempt_ssh_v{family} {{ {subnet}" in call.args[0]
+                                    for call in nft.call_args_list))
+            container_status = "running healthy"
+            with self.assertRaisesRegex(ValueError, "Country.mmdb"):
+                self.edge.migrate(True)
+            (self.edge.ops / "Country.mmdb").write_bytes(b"fixture")
+            container_status = "exited"
+            with self.assertRaisesRegex(ValueError, "npmplus"):
+                self.edge.migrate(True)
+            container_status = "running healthy"
             self.edge.migrate(True)
             self.assertFalse(policy.read_json(e.state / "migration.json")["web_pending"])
+            self.assertIn("admin_tcp", e.paths.nft.read_text())
             self.assertIn("npmplus-guard", jail.read_text())
             self.edge.upgrade_runtime()
             self.assertFalse((e.state / "legacy-overlay").exists())
             self.assertEqual(policy.read_json(e.state / "backup-manifest.json")["schema_version"], 2)
+
+    def test_mixed_whitelist_targets_share_canonical_source_and_edit_independently(self):
+        self.init()
+        self.cli("--wl", "add", "2001:0db8::1", "--exempt", "--note", "SSH rescue")
+        self.declare("no-panel", stacks=["01-npmplus"])
+        self.cli("--wl", "add", "2001:db8::1/128", "--exempt", "--target", "public-web")
+        self.cli("--wl", "add", "2001:db8::1", "--target", "public-web", "--note", "Web")
+        def records():
+            return {row["target"]: row for row in policy.whitelist(self.edge.whitelist_text())}
+
+        self.assertEqual(len(policy.whitelist(self.edge.whitelist_text())), 2)
+        self.assertEqual(records()["ssh"]["note"], "SSH rescue")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.cli("--wl", "edit", "2001:db8::1", "--note", "ambiguous")
+        self.cli("--wl", "edit", "2001:db8::1", "--old-target", "public-web", "--note", "edited")
+        self.assertEqual(records()["public-web"]["note"], "edited")
+        self.assertEqual(records()["ssh"]["scope"], "source-exempt")
+        self.cli("--wl", "del", "2001:db8::1", "--target", "public-web")
+        self.assertEqual(set(records()), {"ssh"})
+        self.cli("--wl", "add", "2001:db8::1")
+        self.cli("--wl", "del", "2001:db8::1")
+        self.assertEqual(policy.whitelist(self.edge.whitelist_text()), [])
+        script = '''
+edge_cli() {
+    if [[ "$*" == "--wl list" ]]; then
+        printf '%s\n' "2001:db8::1/128 scope=source-exempt expires=- target=ssh" \
+                      "2001:db8::1/128 scope=geo expires=- target=public-web"
+    else
+        echo "selected $*"
+    fi
+}
+prompt_confirm() { :; }
+_edge_menu_wl_del
+'''
+        self.assertIn("selected --wl del 2001:db8::1/128 --target public-web", self.shell(script=script, answer="2\n"))
 
     def test_new_host_confirmation_and_resume(self):
         (self.root / "etc/vpskit/host.json").unlink()

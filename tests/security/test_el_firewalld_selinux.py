@@ -240,6 +240,8 @@ class ELFirewalldTests(unittest.TestCase):
             if args[0] == "ip":
                 return '[{"gateway":"4.3.2.1"}]'
             if args[0] == "journalctl":
+                if "--lines=+1" in args:
+                    return "1000000000.000000 host systemd[1]: boot"
                 return ("\n".join(lines) if "-k" in args else
                         "Accepted publickey for owner from 45.44.43.1 port 30123 ssh2")
             return ""

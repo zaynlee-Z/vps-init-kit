@@ -225,6 +225,7 @@ _check_host_action() {
         security|04|passwd-*|rename-ssh-user|ssh-user-manage) cap_enabled ssh ;;
         komari|06) cap_enabled komari_agent || cap_enabled komari_server ;;
         restore-srv) cap_enabled srv || die "当前模式未启用 SRV 能力，请先启用 SRV 再恢复归档。" ;;
+        stacks|--stacks) cap_enabled srv || die "当前模式未启用 /srv，无法管理业务栈。" ;;
         srv|07|backup-srv) cap_enabled srv ;;
         npm-*) stack_enabled 01-npmplus ;;
         cpa-plugins) stack_enabled 03-cpa ;;
@@ -245,7 +246,7 @@ _menu_allowed() {
         init:1) cap_enabled bootstrap && cap_enabled docker && cap_enabled komari_agent && cap_enabled srv ;;
         init:2|init:3) cap_enabled bootstrap ;;
         init:4) cap_enabled docker ;;
-        init:7|init:s|backup:[1245]) cap_enabled srv ;;
+        init:7|init:s|backup:[12]) cap_enabled srv ;;
         *) return 0 ;;
     esac
 }
@@ -339,7 +340,7 @@ _profile_increment() {
         run_module_security_audit
     elif [[ "$previous" == guard-only ]]; then
         edge_cli --edge-init || return 1
-        log_info "已保留原表和名单。启动选定业务栈并准备 GeoIP 后，请同步白名单并执行 --edge-audit。"
+        log_info "已保留原表和名单，SSH 白名单可独立同步。启动 npmplus 并准备 Country.mmdb 后，请执行 --edge-migrate --commit、--sync-whitelist 和 --edge-audit。"
     elif edge_managed; then
         edge_cli --upgrade
     else

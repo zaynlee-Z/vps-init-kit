@@ -137,7 +137,7 @@ class Item:
 
 
 class Policy:
-    def __init__(self, inspect_docker=True):
+    def __init__(self, inspect_docker=True, *, snapshots_only=False):
         env = os.environ
         self.root = Path(env.get('VPSKIT_SCAN_ROOT', '/')).resolve()
         self.backups = Path(env.get('BACKUP_ROOT_DIR', '/var/backups/vps-init-kit')).absolute()
@@ -150,14 +150,17 @@ class Policy:
         self.keep_system = number(env.get('BACKUP_KEEP_SYS_ROTATIONS', '1'))
         self.protected = [self.root / "etc/vpskit", self.root / "var/lib/vpskit/guard"]
         self.protected += [Path(env[k]).resolve() for k in ('CURRENT_BACKUP_DIR', 'TMPDIR') if env.get(k)]
+        if snapshots_only:
+            self.protected.extend((self.root / 'srv', Path('/srv'), self.archives, self.cpa.parent))
+        self.inspect_docker = inspect_docker
+        self.snapshots_only = snapshots_only
         self.mounts = []
         self.items = []
-        if inspect_docker:
-            self.refresh_mounts()
+        self.refresh_mounts()
 
     def refresh_mounts(self):
         self.mounts = []
-        if not shutil.which('docker'):
+        if not self.inspect_docker or not shutil.which('docker'):
             return
         # Fail closed: Docker installed but unavailable means mount safety is unknown.
         ids = run('docker', 'ps', '-aq').split()
@@ -260,6 +263,8 @@ class Policy:
         if only_empty:
             return
         self.retain([p for p in snaps if not empty_snapshot(p)], keep, 'snapshot')
+        if self.snapshots_only:
+            return
         self.retain(self.archive_files(), archives, 'srv-archive')
         self.retain(self.baks(), baks, 'managed-bak')
         self.rotations(self.varbackups, 'system-backup', SYSTEM_BACKUP.fullmatch)
@@ -385,7 +390,8 @@ def selection(answer, items):
 
 def main():
     mode = sys.argv[1]
-    policy = Policy(inspect_docker=mode not in ('list', 'snapshots'))
+    policy = Policy(inspect_docker=mode not in ('list', 'snapshots', 'prune-snapshots'),
+                    snapshots_only=mode == 'prune-snapshots')
     if mode == 'protected':
         return 0 if policy.protected_path(Path(sys.argv[2]).absolute()) else 1
     if mode == 'snapshots':

@@ -1,7 +1,7 @@
 """Offline Phase 2A regressions for Edge, optional Shield and Jammy."""
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -145,25 +145,40 @@ class NoPanelTests(unittest.TestCase):
         self.assertTrue((e.etc / "systemd/system/vpskit-whitelist-sync.timer").is_file())
         self.assert_no_shield()
 
-    def test_edge_audit_and_rollback_skip_disabled_shield_except_installed_units(self):
+    def test_edge_audit_and_rollback_leave_disabled_shield_residue_untouched(self):
         self.edge.render()
         proxy = self.root / "etc/vpskit-shield/proxy.env"
         proxy.parent.mkdir()
         proxy.write_text("SHIELD_ORIGIN=https://old.example.com\n")
         self.assertIsNone(self.edge.shield_host())
-        with (patch.object(self.edge, "audit") as audit, patch.object(self.edge, "rollback"),
+        unit = self.edge.etc / "systemd/system/vpskit-shield.service"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("historical unit\n")
+        runtime = self.root / shield_lifecycle.RUNTIME.relative_to("/") / "current"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_text("historical release")
+        originals = {path: path.read_bytes() for path in (proxy, unit, runtime)}
+        with (patch.object(self.edge, "audit") as audit, patch.object(self.edge, "rollback") as rollback,
               patch.object(shield_lifecycle, "audit") as shield_audit, patch.object(shield_lifecycle, "stop") as stop):
             self.edge_command("--edge-audit")
             audit.assert_called_once()
             shield_audit.assert_not_called()
+            for options in ((), ("--finish",), ("--force",)):
+                with self.subTest(options=options), redirect_stderr(io.StringIO()) as stderr:
+                    with patch.object(edge_cli, "Edge", return_value=self.edge):
+                        edge_cli.main(["--edge-rollback", *options])
+                    self.assertIn("vpskit --panel rollback --yes", stderr.getvalue())
+                    rollback.assert_called_with("--finish" in options, "--force" in options)
+                    stop.assert_not_called()
+                    self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_edge_rollback_still_stops_shield_when_enabled(self):
+        host_manifest.write_manifest(self.root, host_manifest.expand_profile("full"))
+        self.edge = edge_runtime.Edge(self.root)
+        self.edge.render()
+        with patch.object(self.edge, "rollback"), patch.object(shield_lifecycle, "stop") as stop:
             self.edge_command("--edge-rollback", "--finish")
-            stop.assert_not_called()
-            self.assertTrue(proxy.exists())
-            unit = self.edge.etc / "systemd/system/vpskit-shield.service"
-            unit.parent.mkdir(parents=True)
-            unit.touch()
-            self.edge_command("--edge-rollback", "--finish")
-            stop.assert_called_once()
+        stop.assert_called_once_with(edge_cli.run, remove=True, root=self.root)
 
     def test_toolbox_audit_warns_only_for_residue(self):
         script = r'''
@@ -215,6 +230,19 @@ run_module_edge_menu <<< $'7\n0'
 ''')
         self.assertNotIn("VPSKit Shield", output)
         self.assertIn("未启用 Shield", output)
+
+    def test_explicit_panel_residue_rollback_remains_available(self):
+        script = r'''
+source <(sed -e 's#readonly VPSKIT_ROOT=.*#readonly VPSKIT_ROOT="$PWD"#' -e '$d' vpskit.sh)
+eval "$(declare -f vpskit_load_capabilities | sed '1s/vpskit_load_capabilities/load_test_capabilities/')"
+vpskit_load_capabilities() {
+    load_test_capabilities "$@" || return
+    VPSKIT_HOST_ROOT=/
+}
+shield_cli() { printf '%s\n' "$*"; }
+main --panel rollback --yes
+'''
+        self.assertIn("rollback --yes", self.run_shell("-c", script))
 
     def test_srv_templates_and_runbook(self):
         host_manifest.write_manifest(

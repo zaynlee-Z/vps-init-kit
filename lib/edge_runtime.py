@@ -696,6 +696,30 @@ class Edge:
         if mode and mode.lower() == "enforcing" and paths:
             run("restorecon", "-F", *map(str, paths))
 
+    def web_ready(self):
+        try:
+            logs = self.root / NPM_LOG_DIR
+            if not all((logs / name).is_file() for name in ("access.log", "error.log")):
+                return False
+            database = self.ops / "Country.mmdb"
+            if not database.is_file() or not database.stat().st_size:
+                return False
+            status = run("docker", "inspect", "--type", "container", "--format",
+                         "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}", "npmplus")
+            return status.split() in (["running"], ["running", "healthy"])
+        except (OSError, RuntimeError):
+            return False
+
+    def _web_policy_published(self):
+        current = self.ng / "current"
+        return ((self.state / "enabled").is_file() and (self.web_state / "policy.json").is_file()
+                and current.is_symlink() and current.readlink().name != BOOT
+                and (current / "policy.conf").is_file())
+
+    def _web_policy_pending(self):
+        return (read_json(self.state / "migration.json", {}).get("web_pending", False)
+                or not self.offline and not self._web_policy_published() and not self.web_ready())
+
     def publish_guard(self, *, preview=False, allow_staging=False, candidate=None):
         """Called under publish.lock. Upgrade without flushing or replacing the live table."""
         require(not (self.state / "rollback.json").exists(), "rollback pending")
@@ -703,7 +727,13 @@ class Edge:
             guard.private(self.sources / name)
         blacklist((self.sources / "source-blacklist.conf").read_text())
         cfg = candidate if candidate is not None else self.conf()
-        rules = firewall(cfg, plan=self.plan)
+        # SRV initialization creates the bind-mounted log files before Docker starts.
+        web_pending = (self.plan.web and not self.offline and not self._web_policy_published()
+                       and not self.web_ready())
+        require(not web_pending or allow_staging,
+                "请先启动 npmplus、核验 Web 日志并准备 Country.mmdb，再执行 --edge-migrate --commit")
+        publisher = Edge(self.root, plan=self.plan.host_only(self.root)) if web_pending else self
+        rules = firewall(publisher.conf() if web_pending else cfg, plan=publisher.plan)
         existing = not self.offline and table_exists()
         require(not existing or (self.state / "enabled").exists() or (self.state / "restoring").exists(),
                 "existing table without ownership marker")
@@ -711,13 +741,8 @@ class Edge:
             missing = [name for name, ok in guard.probe_nft_features(run).items() if not ok]
             require(not missing, "nft 不支持 " + ", ".join(missing) + "，请先升级 nftables 和内核")
         delta = guard.online_delta(rules, self.kernel_sets()) if existing else rules
-        # SRV initialization renders Compose without starting any containers. Keep
-        # the six host jails online until real Web logs exist for the other jails.
-        web_pending = (allow_staging and self.plan.web and not self.offline and
-                       not all((self.root / NPM_LOG_DIR / name).is_file() for name in ("access.log", "error.log")))
-        publisher = Edge(self.root, plan=self.plan.host_only(self.root)) if web_pending else self
         overlay = publisher._fail2ban_overlay(update_cache=False, candidate=candidate)
-        units = self.plan.units(self.etc)
+        units = publisher.plan.units(self.etc)
         fb = {p: raw for p, raw in overlay.items() if p.is_relative_to(self.etc / "fail2ban")}
         if not self.offline:
             self._nft(delta + self.ssh_rescue(cfg, boot=not existing), check=True)
@@ -760,12 +785,12 @@ class Edge:
                 publisher.install_jails(overlay=fb)
                 if firewalld:
                     guard.check_logging(self.plan, run, enable=True)
-                for timer in self.plan.timers:
+                for timer in publisher.plan.timers:
                     run("systemctl", "enable", "--now", timer)
                     run("systemctl", "is-active", "--quiet", timer)
             atomic(phase, {"phase": "staged" if self.offline else "active", "web_pending": web_pending})
             if web_pending:
-                print("宿主机防护继续运行。启动 Web 服务并核验日志后执行 --edge-migrate --commit。")
+                print("宿主机防护继续运行。启动 npmplus、核验日志并准备 Country.mmdb 后执行 --edge-migrate --commit。")
             if not self.offline and not publisher.plan.web:
                 publisher.guard_policy()
             atomic(journal, {"status": "complete"})
@@ -777,9 +802,10 @@ class Edge:
         path = self.state / "rollback.json"
         manifest = self.state / "backup-manifest.json"
         require(manifest.is_file(), "缺少 Guard v2 原始文件清单")
-        if not path.exists():
-            require(not finish or force, "先执行 --edge-rollback")
-            atomic(path, {"bans": [] if self.offline or not table_exists() else self.bans()})
+        with lock(self.state / "tickets.lock", emergency=force):
+            if not path.exists():
+                require(not finish or force, "先执行 --edge-rollback")
+                atomic(path, {"bans": [] if self.offline or not table_exists() else self.bans()})
         inventory = read_json(path)
         firewalld = self.plan.firewall_backend == "firewalld"
         if not inventory.get("restored"):
@@ -824,27 +850,66 @@ class Edge:
         if not (finish or force):
             print("已还原原始配置。核验 SSH 接管后执行 --edge-rollback --finish。")
             return
-        if not self.offline and table_exists():
-            require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
-                    "refusing to remove unowned table")
-            if not force:
+        if not self.offline:
+            if force:
+                if run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
+                    run("systemctl", "stop", guard.SERVICE)
+                run("nft", "destroy", "table", "inet", "vpskit_edge")
+            elif table_exists():
+                require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
+                        "refusing to remove unowned table")
                 pending = self.bans()
                 if pending and firewalld:
                     old = {(r["kind"], r["ip"]): r["expiry"] for r in self.legacy()}
                     pending = [r for r in pending if not ticket_covers(old.get((r["kind"], r["ip"]), 0), r["expiry"])]
                 require(not pending, "存在尚未接管的活动封禁，请先核验并解封" if firewalld
                         else "存在活动封禁，请先核验并解封")
-            if firewalld and run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
-                run("systemctl", "stop", guard.SERVICE)
-            self._nft("delete table " + TABLE)
-        for name in ("enabled", "restoring", "migration.json", "upgrade.json", "rollback.json"):
-            (self.state / name).unlink(missing_ok=True)
+                if firewalld and run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
+                    run("systemctl", "stop", guard.SERVICE)
+                self._nft("delete table " + TABLE)
+        self._clear_guard_state(clear_tickets=force or firewalld, emergency=force)
         manifest.unlink()
         for p in self.state.glob("original-*"):
             p.unlink()
-        if firewalld:
-            for name in ("handoff.json", "tickets.json"):
+
+    def _clear_guard_state(self, *, clear_tickets, emergency):
+        with lock(self.state / "tickets.lock", emergency=emergency):
+            for name in ("enabled", "restoring", "migration.json", "upgrade.json"):
                 (self.state / name).unlink(missing_ok=True)
+            if clear_tickets:
+                for name in ("handoff.json", "tickets.json"):
+                    (self.state / name).unlink(missing_ok=True)
+            if self.plan.web:
+                for name in ("policy.json", "publish.json"):
+                    (self.web_state / name).unlink(missing_ok=True)
+            (self.state / "rollback.json").unlink(missing_ok=True)
+
+    def emergency_rollback(self, error):
+        print(f"WARN 应急回滚清单或状态异常：{error}", file=sys.stderr)
+
+        def stop(*args):
+            try:
+                run("systemctl", *args)
+            except (RuntimeError, OSError) as failure:
+                print(f"WARN {failure}", file=sys.stderr)
+
+        if not self.offline:
+            for timer in self.plan.timers:
+                stop("disable", "--now", timer)
+                stop("stop", timer.removesuffix(".timer") + ".service")
+            stop("disable", "--now", guard.SERVICE)
+            run("nft", "destroy", "table", "inet", "vpskit_edge")
+        if self.standalone:
+            self._clear_guard_state(clear_tickets=True, emergency=True)
+            manifest = self.state / "backup-manifest.json"
+            if manifest.is_file() or manifest.is_symlink():
+                manifest.replace(self.state / "last-rollback-manifest.json")
+            print("已清理 Guard 运行标记与票据。请核验 SSH 和宿主机防火墙，"
+                  "从备份恢复旧 Fail2ban jail 与 systemd 依赖，确认接管后可用 --edge-init 重新初始化。",
+                  file=sys.stderr)
+        else:
+            print("已应急卸载自有表；请从 C1 备份恢复旧 jail、systemd 依赖与后台端口防护。",
+                  file=sys.stderr)
 
     def audit_guard(self):
         for p in (self.sources, self.paths.runtime, self.state, self.nftdir):
@@ -853,13 +918,13 @@ class Edge:
             guard.private(self.sources / name)
         whitelist(self.whitelist_text())
         blacklist((self.sources / "source-blacklist.conf").read_text())
+        require(not self.plan.web or not self._web_policy_pending(),
+                "Web 待接入，请启动 npmplus、核验日志并准备 Country.mmdb 后执行 --edge-migrate --commit")
         rules = firewall(self.conf(), plan=self.plan)
         guard.private(self.paths.nft)
         guard.private(self.state / "backup-manifest.json")
         require(self.paths.nft.read_text() == rules, "Guard nft snapshot drift")
         require(read_json(self.state / "backup-manifest.json", {}).get("schema_version") == 2, "missing v2 manifest")
-        require(not read_json(self.state / "migration.json", {}).get("web_pending"),
-                "Web 日志待核验，请启动服务并执行 --edge-migrate --commit")
         for p, raw in {**self.plan.units(self.etc), **self.overlay()}.items():
             require(not p.is_symlink() and p.read_bytes() == raw, f"{p.name}: 配置漂移")
         if self.offline:
@@ -1579,9 +1644,11 @@ http {
     def policy(self):
         if not self.plan.web:
             return self.guard_policy()
-        if self.standalone and read_json(self.state / "migration.json", {}).get("web_pending"):
-            return Edge(self.root, plan=self.plan.host_only(self.root)).guard_policy()
         state = self.web_state / "policy.json"
+        if self.standalone and self._web_policy_pending():
+            host_edge = Edge(self.root, plan=self.plan.host_only(self.root))
+            host_edge.offline = self.offline
+            return host_edge.guard_policy()
         prev = read_json(state, {})
         c = self.conf()
         now = time.time()
@@ -1722,7 +1789,8 @@ http {
         with directory(absolute_parts(str(self.sources))) as parent:
             replace_file(parent, "source-whitelist.conf", BytesIO(content.encode()), 0o600, (-1, -1))
 
-    def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True, old_source=None, target_scope=None):
+    def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True,
+           old_source=None, target_scope=None, old_target=None):
         try:
             raw = self.whitelist_text()
         except FileNotFoundError:
@@ -1746,23 +1814,40 @@ http {
         target = whitelist_source(source)
         previous = whitelist_source(old_source) if op == "edit" else target
         entries = raw.split("\n")
-        matches = [number - 1 for (number, _), record in zip(lines(raw), records)
-                   if record["source"] == previous]
-        if op in ("edit", "del"):
-            require(matches, f"{previous}: not in whitelist")
+        by_key = defaultdict(list)
+        for (number, _), record in zip(lines(raw), records):
+            by_key[record["source"], record.get("target", "public-web")].append(number - 1)
+        if not self.plan.web:
+            require(target_scope in (None, "ssh") or op == "del",
+                    "当前主机未启用 Web-Edge / GeoIP，未修改任何文件")
         if op == "edit":
-            require(len(matches) == 1, f"{previous}: ambiguous whitelist entry")
-            require(target == previous or all(r["source"] != target for r in records),
+            keys = [key for key in by_key if key[0] == previous and (old_target is None or key[1] == old_target)]
+            if old_target is None and len(keys) > 1 and (previous, target_scope) in by_key:
+                keys = [(previous, target_scope)]
+            require(keys, f"{previous}: not in whitelist")
+            require(len(keys) == 1 and len(by_key[keys[0]]) == 1,
+                    f"{previous}: ambiguous whitelist entry; specify --old-target")
+            old_key = keys[0]
+            matches = by_key[old_key]
+            old_record = whitelist(entries[matches[0]])[0]
+            if target_scope is None:
+                target_scope = old_record.get("target")
+            new_key = (target, target_scope or "public-web")
+            require(new_key == old_key or new_key not in by_key,
                     f"{target}: already in whitelist")
+        elif op == "add":
+            if not self.plan.web:
+                target_scope = "ssh"
+            matches = by_key.get((target, target_scope or "public-web"), [])
+        else:
+            matches = sorted(index for (src, scope), indices in by_key.items()
+                             if src == target and (target_scope is None or scope == target_scope)
+                             for index in indices)
+            require(matches, f"{previous}: not in whitelist")
         if op in ("add", "edit"):
             parts = [target]
             if exempt:
                 parts.append("scope=source-exempt")
-            if target_scope is None and op == "edit":
-                target_scope = next(r.get("target") for r in records if r["source"] == previous)
-            if not self.plan.web:
-                require(target_scope in (None, "ssh"), "当前主机未启用 Web-Edge / GeoIP，未修改任何文件")
-                target_scope = "ssh"
             if target_scope == "ssh" and not exempt:
                 parts.append("scope=ssh")
             if target_scope:
@@ -1796,8 +1881,8 @@ http {
         self._write_whitelist(content)
         if self.offline:
             sync = False
-        active = read_json(self.state / "migration.json", {}).get("phase") == "active"
-        if sync and active:
+        migration = read_json(self.state / "migration.json", {})
+        if sync and migration.get("phase") == "active":
             require(not (self.state / "rollback.json").exists(), "edge rolling back")
             self.policy()
             if op in ("add", "edit") and "/" in target:
@@ -1806,19 +1891,21 @@ http {
                 if net.num_addresses == 1 and target in geo:
                     # Limit unbans to managed edge jails, after ignoreip was applied.
                     addr = str(net.network_address)
-                    for jail in self.jails():
+                    jails = (self.plan.host_only(self.root).jails if self.standalone and migration.get("web_pending")
+                             else self.jails())
+                    for jail in jails:
                         try:
                             require(
                                 "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
                                 f"{jail}: not an edge jail",
                             )
                             run("fail2ban-client", "set", jail, "unbanip", addr)
-                        except (ValueError, RuntimeError) as e:
+                        except (OSError, ValueError, RuntimeError) as e:
                             print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
         else:
             self._sync_if_enabled(sync)
         print({"add": "whitelist added:", "edit": "whitelist updated:", "del": "whitelist removed:"}[op],
-              target if op == "del" else entry)
+              f"{target} ({len(matches)} 条)" if op == "del" else entry)
 
     def geo(self, op, targets=(), sync=True):
         path = self.ops / "geo-deny-countries.conf"
@@ -2266,14 +2353,13 @@ http {
         def journal(*args, required=False, window=since):
             try:
                 result = run("journalctl", *args, "--no-pager", "--since", window, "-o", "cat").splitlines()
-                key = "kernel" if "-k" in args else "ssh"
-                if self.evidence[key] != guard.Evidence.INCOMPLETE:
-                    self.evidence[key] = guard.Evidence.HEALTHY
-                return result
             except (RuntimeError, OSError):
                 if required:
                     raise
-                return []
+                return None
+            if "-k" in args:
+                self.evidence["kernel"] = guard.Evidence.HEALTHY
+            return result
 
         def log_lines(path, *, required=False, optional=False, earliest=cutoff, follow_symlinks=False):
             current = self.root / path
@@ -2306,30 +2392,48 @@ http {
                     if required:
                         raise ValueError("cannot verify access logs for automatic blacklist") from None
 
-        for line in journal("-k", required=require_access_logs and not self.plan.web):
+        for line in journal("-k", required=require_access_logs and not self.plan.web) or ():
             event = guard.parse_firewall_log(line)
             if event and event.backend == self.plan.firewall_backend and event.scan:
                 record(event.source, "fw_trap" if event.trap else "fw")
 
-        ssh_logs = ("-t", "sshd", "-t", "sshd-session")
+        ssh_logs = ("-t", "sshd", "-t", "sshd-session", "-t", "sshd-auth")
         events = journal(*ssh_logs, required=require_access_logs)
         recent_ssh = events if hours == safety_hours else journal(
             *ssh_logs, required=require_access_logs, window=f"{safety_hours} hours ago")
-        for line in recent_ssh:
-            if line.lstrip().startswith("Accepted "):
-                match = re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I)
-                if match and peer_address(match[1]) is not None:
-                    mark_safe(match[1])
-                elif not self.plan.web:
-                    self.evidence["ssh"] = guard.Evidence.INCOMPLETE
-        if repeat_window and safety_hours < REPEAT_BAN_HOURS:
-            for line in journal(*ssh_logs, required=True, window=f"{REPEAT_BAN_HOURS} hours ago"):
+        oldest = None
+        if recent_ssh is not None:
+            # +1 reads the first retained entry without dumping the whole journal.
+            # Use the system journal so a quiet SSH service can still prove coverage.
+            with contextlib.suppress(OSError, RuntimeError):
+                first = run("journalctl", "--system", "--no-pager", "--quiet",
+                            "--output=short-unix", "--lines=+1")
+                if match := re.match(r"([0-9]+(?:\.[0-9]+)?)\s", first):
+                    oldest = float(match[1])
+
+        def successful_ssh(rows, *, recent):
+            complete = rows is not None
+            for line in rows or ():
                 if line.lstrip().startswith("Accepted "):
-                    if match := re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I):
-                        mark_safe(match[1], recent=False)
-                    elif not self.plan.web:
-                        self.evidence["ssh"] = guard.Evidence.INCOMPLETE
-        for line in events:
+                    match = re.search(r"\bfrom\s+([\da-f:.]+)\s+port\s+\d+", line, re.I)
+                    if match and peer_address(match[1]) is not None:
+                        mark_safe(match[1], recent=recent)
+                    else:
+                        complete = False
+            return complete
+
+        ssh_window_complete = successful_ssh(recent_ssh, recent=True) and oldest is not None and (
+            oldest <= now - safety_hours * 3600)
+        ssh_repeat_complete = ssh_window_complete
+        if repeat_window and safety_hours < REPEAT_BAN_HOURS:
+            repeat_ssh = journal(*ssh_logs, required=True, window=f"{REPEAT_BAN_HOURS} hours ago")
+            ssh_repeat_complete = (successful_ssh(repeat_ssh, recent=False) and ssh_window_complete
+                                   and oldest <= repeat_cutoff)
+        if ssh_window_complete and (not repeat_window or ssh_repeat_complete):
+            self.evidence["ssh"] = guard.Evidence.HEALTHY
+        elif recent_ssh is not None:
+            self.evidence["ssh"] = guard.Evidence.INCOMPLETE
+        for line in events or ():
             if line.lstrip().startswith("Accepted "):
                 continue
             intrusion = SSH_INTRUSION_LOG.search(line)
@@ -2339,7 +2443,7 @@ http {
             if match:
                 record(match[1], "ssh_intrusion" if intrusion else "ssh")
 
-        for line in journal("CONTAINER_NAME=s-ui") if "02-s-ui" in self.stacks() else ():
+        for line in (journal("CONTAINER_NAME=s-ui") or ()) if "02-s-ui" in self.stacks() else ():
             if "REALITY: processed invalid connection" in line:
                 match = SUI_PEER_LOG.search(line)
                 if match:
@@ -2459,6 +2563,8 @@ http {
             recent_bans=recent_bans,
             repeat_safe_ips=repeat_safe,
             repeat_window_complete=repeat_window_complete,
+            ssh_window_complete=ssh_window_complete,
+            ssh_repeat_complete=ssh_repeat_complete,
         )
 
     def _subnet_suggestions(self, intel, min_ips):
@@ -2633,19 +2739,28 @@ http {
             if not self.features()["auto_blacklist"] or not self.features()["blacklist"]:
                 return []
         promote = include_ips and source is None and repeat_bans > 0
-        intel = self._collect_security_intel(hours=hours, require_access_logs=True, repeat_window=promote)
+        repeat_window = promote or days == 0
+        intel = self._collect_security_intel(hours=hours, require_access_logs=True, repeat_window=repeat_window)
         if not self.plan.web:
-            require(all(intel["evidence"][source] == guard.Evidence.HEALTHY
-                        for source in ("ssh", "kernel", "fail2ban")), "宿主机日志不完整，跳过自动拉黑")
+            require(all(intel["evidence"][key] == guard.Evidence.HEALTHY
+                        for key in ("kernel", "fail2ban")), "宿主机日志不完整，跳过自动拉黑")
+        if not intel["ssh_window_complete"]:
+            print("WARN SSH 日志未覆盖所需回溯窗口，本轮跳过新增自动拉黑。")
+        elif repeat_window and not intel["ssh_repeat_complete"]:
+            print("WARN SSH 日志未覆盖 7 天回溯窗口，本轮跳过累犯永久拉黑。")
         if not intel["access_window_complete"]:
             print("WARN 访问日志回溯窗口中存在无法识别来源的记录，本轮跳过新增自动拉黑。")
-        elif promote and not intel["repeat_window_complete"]:
+        elif repeat_window and not intel["repeat_window_complete"]:
             print("WARN 7 天访问日志回溯窗口中存在无法识别来源的记录，本轮跳过累犯永久拉黑。")
-        ranked = self._subnet_suggestions(intel, min_ips)
+        can_add = intel["ssh_window_complete"]
+        if days == 0:
+            can_add = can_add and intel["ssh_repeat_complete"] and intel["repeat_window_complete"]
+            intel["active_safe_ips"].update(intel["repeat_safe_ips"])
+        ranked = self._subnet_suggestions(intel, min_ips) if can_add else []
         if source is not None:
             ranked = [row for row in ranked if row["cidr"] == source]
             require(ranked, "source is no longer an automatic candidate")
-        ranked_ips = self._ip_suggestions(intel) if include_ips else []
+        ranked_ips = self._ip_suggestions(intel) if include_ips and can_add else []
         path = self.sources / "source-blacklist.conf"
         raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
         now = time.time()
@@ -2706,7 +2821,7 @@ http {
         subnet_count = len(added)
         promoted = 0
         replaced = set()
-        if promote and intel["repeat_window_complete"]:
+        if promote and intel["repeat_window_complete"] and intel["ssh_repeat_complete"]:
             excluded = [*intel["hard_safe_nets"], *manual_nets]
             for addr, count in sorted(intel["recent_bans"].items(), key=lambda item: (-item[1], item[0].version, item[0])):
                 if count < repeat_bans or promoted == max_add:
@@ -2800,22 +2915,22 @@ http {
         if self.standalone:
             require(source != "shield" or self.plan.shield, "unmanaged ticket source")
             require(kind in self.plan.ban_kinds or self.plan.web and op == "unban", "unmanaged ticket kind")
+        protected = None
         if self.standalone and op == "ban":
             features = self.features()
             if (kind in ("portscan", "recidive") and not features[kind]
                     or jail and jail.startswith(("ufw-", "firewalld-")) and not features["portscan"]):
                 return
             require(jail is None or jail in self.plan.jails, "unmanaged jail")
-            c = self.conf()
-            dynamic = self.protected(c) if not self.offline else map(ip.ip_network, c["protected"])
-            protected = [*PROTECTED, *dynamic, *map(ip.ip_network, self._active_whitelist_nets(c, strict=True))]
-            if in_networks(ip.ip_address(addr), protected):
+            protected = self._ticket_protected(self.conf())
+            if in_networks(peer_address(addr), protected):
                 return
         claim = source if jail is None else f"f2b:{jail}"
         addr = str(ip.ip_address(addr))
         with lock(self.state / "tickets.lock"):
             # Rollback preserves a frozen inventory while Fail2ban restores the old actions.
-            if (self.state / "rollback.json").exists():
+            if (self.state / "rollback.json").exists() or (
+                    self.standalone and not self.offline and not (self.state / "enabled").exists()):
                 return
             now = int(time.time())
             live = read_json(self.state / "tickets.json", {})
@@ -2836,7 +2951,7 @@ http {
                 live[key] = slots
             else:
                 live.pop(key, None)
-            self.write_ticket(kind, addr, live, now)
+            self.write_ticket(kind, addr, live, now, protected=protected)
             atomic(self.state / "tickets.json", live)
 
     @staticmethod
@@ -2844,24 +2959,34 @@ http {
         value = live.get(key, {})
         return {"fail2ban": value} if isinstance(value, int) else value.copy()
 
-    def write_ticket(self, kind, addr, live, now):
+    def _ticket_protected(self, c):
+        dynamic = self.protected(c) if not self.offline else map(ip.ip_network, c["protected"])
+        nets = {*PROTECTED, *dynamic, *map(ip.ip_network, self._active_whitelist_nets(c, strict=True))}
+        if not self.standalone or self.offline:
+            nets.update(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=not self.offline)))
+        if c.get("bridge_gateway"):
+            nets.add(ip.ip_network(c["bridge_gateway"]))
+        return nets
+
+    def write_ticket(self, kind, addr, live, now, *, protected=None):
         if kind == "proxy" and "02-s-ui" not in self.stacks():
             return
         key = f"{kind}/{addr}"
         deadlines = [0, *self._ticket_slots(live, key).values()]
-        for r in read_json(self.state / "handoff.json", []):
-            if r["kind"] == kind and r["ip"] == addr:
-                deadlines.append(r["expiry"])
         transfer = read_json(self.state / "rollback.json", {})
-        deadlines.extend(
-            int(r["expiry"]) for r in transfer.get("bans", []) if r["kind"] == kind and r["ip"] == addr
-        )
+        residual = [int(r["expiry"]) for r in chain(read_json(self.state / "handoff.json", []),
+                                                   transfer.get("bans", []))
+                    if r["kind"] == kind and r["ip"] == addr]
+        deadlines.extend(residual)
         expiry = -1 if -1 in deadlines else max(deadlines)
         name = f"f2b_{kind}_v{ip.ip_address(addr).version}"
         batch = f"destroy element {TABLE} {name} {{ {addr} }}\n"
         if expiry == -1 or expiry > now:
-            ttl = "" if expiry == -1 else f" timeout {expiry - now}s"
-            batch += f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
+            if protected is None and (self.standalone or residual):
+                protected = self._ticket_protected(self.conf())
+            if protected is None or not in_networks(peer_address(addr), protected):
+                ttl = "" if expiry == -1 else f" timeout {expiry - now}s"
+                batch += f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
         self._nft(batch)
 
     def replay_legacy(self, previous=()):
@@ -2871,9 +2996,14 @@ http {
             live = read_json(self.state / "tickets.json", {})
             keys = {(r["kind"], r["ip"]) for r in [*previous, *records, *transfer]}
             keys.update(tuple(key.split("/", 1)) for key in live)
+            kinds = self.jails().values()
+            keys = {(kind, addr) for kind, addr in keys if kind in kinds}
+            if not keys:
+                return
+            protected = self._ticket_protected(self.conf())
             now = int(time.time())
             for kind, addr in sorted(keys):
-                self.write_ticket(kind, addr, live, now)
+                self.write_ticket(kind, addr, live, now, protected=protected)
 
     def bans(self):
         result = []
@@ -3049,8 +3179,7 @@ http {
         records = [*old, *self.legacy(include_retired=True)]
         if not records:
             return
-        protected = {*PROTECTED, *self.protected(cfg),
-                     *map(ip.ip_network, self._active_whitelist_nets(cfg, strict=True))}
+        protected = self._ticket_protected(cfg)
         now = time.time()
         retained = {}
         for record in records:
@@ -3077,9 +3206,11 @@ http {
     def verify_handoff(self, records):
         if not records:
             return
+        protected = self._ticket_protected(self.conf())
         current = {(r["kind"], r["ip"]): r["expiry"] for r in self.bans()}
         for r in records:
-            if r["expiry"] == -1 or r["expiry"] > time.time() + 2:
+            if (r["expiry"] == -1 or r["expiry"] > time.time() + 2) and not in_networks(
+                    peer_address(r["ip"]), protected):
                 expires = current.get((r["kind"], r["ip"]), 0)
                 require(ticket_covers(expires, r["expiry"]), "handoff TTL mismatch")
 
@@ -3419,8 +3550,8 @@ http {
         if self.standalone:
             missing = [name for name, ok in guard.probe_nft_features(run).items() if not ok]
             require(not missing, "缺少 nft 功能 " + ", ".join(missing))
-            require(not read_json(self.state / "migration.json", {}).get("web_pending"),
-                    "请先核验 Web 日志并执行 --edge-migrate --commit")
+            require(not self._web_policy_pending(),
+                    "请先启动 npmplus、核验日志并准备 Country.mmdb，再执行 --edge-migrate --commit")
         journal_path = self.state / "upgrade.json"
         step = "读取配置并生成候选文件"
         recorded = False
@@ -3731,6 +3862,9 @@ http {
                 raise
 
         def detach_shield_origin():
+            host = host_manifest.resolve_host(self.root)
+            if host["mode"] == "managed" and not host["capabilities"]["shield"]:
+                return
             base = self.ng / "http-base.conf"
             if not base.is_file() or self.shield_host():
                 return

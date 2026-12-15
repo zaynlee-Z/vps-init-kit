@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location('backup_policy', ROOT / 'lib/backu
 policy = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = policy
 spec.loader.exec_module(policy)
+import host_manifest
 
 
 class Sandbox:
@@ -445,6 +446,36 @@ printf 'SNAP:%s\n' "$CURRENT_BACKUP_DIR"
         result = subprocess.run(['bash', str(ROOT / 'vpskit.sh'), '--help'], env=b.env, text=True, capture_output=True)
         for flag in ('--prune-backups', '--keep <N>', '--keep-archives <M>', '--dry-run'):
             self.assertIn(flag, result.stdout)
+
+    def test_prune_cli_limits_explicit_host_only_profiles_to_snapshots(self):
+        b = self.box
+        archive = b.file('var/backups/vps-init-kit/archives/vpskit-srv-backup-20261206-120000.tar.gz.gpg')
+        archive.chmod(0o600)
+        info = archive.stat()
+        os.setxattr(archive, policy.ARCHIVE_ORIGIN, f"1:{info.st_size}:{info.st_mtime_ns}".encode())
+        cpa = b.file('srv/data/cpa/config.yaml.bak.1')
+        b.env.update(VPSKIT_HOST_ROOT=str(b.fs), MOCK_DOCKER_FAIL='1')
+        script = (ROOT / 'vpskit.sh').read_text().removesuffix('main "$@"\n')
+        script = script.replace('readonly VPSKIT_ROOT="$(_resolve_root_dir)"',
+                                'readonly VPSKIT_ROOT=' + shlex.quote(str(ROOT)))
+        script += '\nrequire_root() { :; }\nmain "$@"\n'
+
+        for profile in ('guard-only', 'bootstrap-only'):
+            with self.subTest(profile=profile):
+                host_manifest.write_manifest(b.fs, host_manifest.expand_profile(profile))
+                snapshot = b.snapshot(1)
+                for options in (['--dry-run'], ['-y']):
+                    result = subprocess.run(['bash', '-c', script, 'prune', '--prune-backups',
+                                             '--keep', '0', '--keep-archives', '0', *options],
+                                            env=b.env, cwd=ROOT, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(str(snapshot), result.stdout)
+                    self.assertNotIn(str(archive), result.stdout)
+                    self.assertNotIn(str(cpa), result.stdout)
+                    self.assertEqual(snapshot.exists(), options == ['--dry-run'])
+                    self.assertTrue(archive.exists())
+                    self.assertTrue(cpa.exists())
+                self.assertNotIn('docker', b.calls())
 
     def test_cpa_noop_does_not_accumulate_baks(self):
         b = self.box

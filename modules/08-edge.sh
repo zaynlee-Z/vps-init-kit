@@ -14,6 +14,11 @@ edge_cli() {
 
 _edge_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
 
+_edge_web_pending() {
+    grep -qsE '"web_pending"[[:space:]]*:[[:space:]]*true' \
+        "${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}/state/migration.json"
+}
+
 shield_cli() {
     PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/shield_cli.py" "$@"
 }
@@ -90,7 +95,9 @@ edge_status_summary_line() {
     fi
 
     local geo_desc="未知地区451"
-    if [[ -f /srv/ops/geo-deny-countries.conf ]]; then
+    if _edge_web_pending; then
+        geo_desc="Web 待接入"
+    elif [[ -f /srv/ops/geo-deny-countries.conf ]]; then
         local geo_raw
         geo_raw="$(edge_cli --geo list 2>/dev/null || true)"
         if [[ "$geo_raw" == mode:\ allow-only* ]]; then
@@ -217,7 +224,9 @@ _edge_print_dashboard() {
     fi
 
     local geo_line="(未初始化)"
-    if [[ -f /srv/ops/geo-deny-countries.conf ]]; then
+    if _edge_web_pending; then
+        geo_line="Web 待接入，SSH 白名单可独立同步"
+    elif [[ -f /srv/ops/geo-deny-countries.conf ]]; then
         geo_line="$(edge_cli --geo list 2>/dev/null || echo "读取异常")"
     fi
 
@@ -356,7 +365,7 @@ _edge_menu_wl() {
             2|del) _edge_menu_wl_del || true ;;
             3|edit) _edge_menu_wl_edit || true ;;
             5|sync)
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已同步生效。"
+                _edge_run_ui --sync-whitelist && log_ok "白名单已校验并同步。"
                 ;;
             4)
                 prompt_input "输入要解封并加白的单个 IP（留空取消）" "" target
@@ -421,7 +430,7 @@ _edge_menu_wl_select() {
         return 1
     fi
 
-    local entries=() line src idx=0
+    local entries=() line src idx=0 match=""
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         entries+=("$line")
@@ -440,12 +449,15 @@ _edge_menu_wl_select() {
     for line in "${entries[@]}"; do
         src="${line%% *}"
         if [[ "$target" == "$src" || "$src" == "$target/32" || "$src" == "$target/128" ]]; then
-            wl_selection="$line"
-            return 0
+            if [[ -n "$match" ]]; then
+                log_warn "该来源有多个条目，请用序号选择目标。"
+                return 1
+            fi
+            match="$line"
         fi
     done
-    if [[ "$verb" == "删除" ]]; then
-        wl_selection="$target"
+    if [[ -n "$match" ]]; then
+        wl_selection="$match"
         return 0
     fi
     log_warn "未找到白名单条目：$target"
@@ -453,23 +465,25 @@ _edge_menu_wl_select() {
 }
 
 _edge_menu_wl_del() {
-    local wl_selection="" target=""
+    local wl_selection="" source="" scope="" expiry="" fields="" target=public-web
     _edge_menu_wl_select "删除" || return 0
-    target="${wl_selection%% *}"
-    if prompt_confirm "确认从白名单移除 ${target} 吗？" "y"; then
-        _edge_run_ui --wl del "$target" && log_ok "已移除白名单条目: ${target}"
+    read -r source scope expiry fields <<< "$wl_selection"
+    [[ "$fields" != target=* ]] || target="${fields%% *}" target="${target#target=}"
+    if prompt_confirm "确认移除白名单条目 $source（$target）？" "n"; then
+        _edge_run_ui --wl del "$source" --target "$target" && log_ok "已移除 $source（$target）。"
     fi
 }
 
 _edge_menu_wl_edit() {
-    local wl_selection="" old="" scope="" expiry="" comment=""
+    local wl_selection="" old="" scope="" expiry="" comment="" target=public-web
     _edge_menu_wl_select "修改" || return 0
     read -r old scope expiry comment <<< "$wl_selection"
     local src="" scope_choice="" duration="" note="" default_scope="1"
     [[ "$scope" == "scope=source-exempt" ]] && default_scope="2"
     prompt_input "新的 IP / CIDR / DDNS" "$old" src
     local scope_label="Web"
-    if [[ "$comment" == target=ssh* || "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then scope_label=SSH; fi
+    [[ "$comment" != target=* ]] || target="${comment%% *}" target="${target#target=}"
+    if [[ "$target" == ssh || "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then scope_label=SSH; fi
     if [[ "$comment" == target=* ]]; then comment="${comment#target=* }"; [[ "$comment" != target=* ]] || comment=""; fi
     prompt_input "豁免范围（1 普通，2 同时豁免 $scope_label DROP）" "$default_scope" scope_choice
     prompt_input "有效期（keep 保持当前，permanent 永久，或输入 1–365 天）" "keep" duration
@@ -493,6 +507,7 @@ _edge_menu_wl_edit() {
             ;;
     esac
     [[ "$note" == "-" ]] || args+=(--note "$note")
+    args+=(--old-target "$target")
     if prompt_confirm "保存并同步白名单条目 ${old} 的修改？" "n"; then
         _edge_run_ui "${args[@]}" && log_ok "白名单条目已更新并同步。"
     fi
@@ -530,14 +545,14 @@ _edge_menu_upgrade_and_sync() {
                 fi
                 ;;
             2)
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
+                _edge_run_ui --sync-whitelist && log_ok "白名单已校验并同步。"
                 ;;
             3)
                 _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已更新。"
                 ;;
             4)
                 _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已更新。"
-                _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
+                _edge_run_ui --sync-whitelist && log_ok "白名单已校验并同步。"
                 ;;
             5)
                 if prompt_confirm_yes "确认探测 SSH 监听并同步 Guard 启动规则与内核集合"; then
@@ -1040,12 +1055,7 @@ _edge_menu_lifecycle() {
                 fi
                 ;;
             6)
-                log_warn "应急强制卸表会直接移除 inet vpskit_edge，请务必确认云安全组或 UFW 已兜底！"
-                if prompt_confirm_yes "确认执行应急强制卸表" "FORCE"; then
-                    _edge_run_ui --edge-rollback --force && log_ok "已完成应急强制卸表，请立即核查 SSH 与后台端口。"
-                else
-                    log_info "输入不匹配，已取消应急强制卸表。"
-                fi
+                _edge_menu_force_rollback
                 ;;
             0|q|Q)
                 return 0
@@ -1350,11 +1360,21 @@ run_module_edge_menu() {
     done
 }
 
+_edge_menu_force_rollback() {
+    log_warn "应急卸表会清理 Guard 运行票据。请先确认云安全组或宿主机防火墙能够接管。"
+    if prompt_confirm_yes "确认执行应急强制卸表" "FORCE"; then
+        _edge_run_ui --edge-rollback --force && log_ok "已完成应急卸表，请立即核查 SSH 与宿主机防护。"
+    else
+        log_info "输入不匹配，已取消应急强制卸表。"
+    fi
+}
+
 guard_backup_menu() {
     local op="" archive=""
     echo "  [1] 宿主机配置备份    [2] 恢复策略配置"
     if cap_enabled host_guard; then
         echo "  [3] 受控回滚防护    [4] 核验旧侧接管后收尾卸表    [5] 重新探测并初始化"
+        echo "  [6] 应急强制卸表（需输入 FORCE）"
     fi
     prompt_input "请选择（0 返回）" 0 op
     case "$op" in
@@ -1373,6 +1393,7 @@ guard_backup_menu() {
                    5) _edge_run_ui --edge-init ;;
                esac
            fi ;;
+        6) cap_enabled host_guard && _edge_menu_force_rollback ;;
     esac
 }
 

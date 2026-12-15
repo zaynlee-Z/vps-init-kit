@@ -93,6 +93,8 @@ def main(argv):
             if operation == "edit":
                 command.add_argument("old_source")
                 command.add_argument("--source", help="replacement IP, CIDR or DDNS name")
+                command.add_argument("--old-target", choices=("ssh", "public-web"),
+                                     help="select the original entry when a source has both targets")
             else:
                 command.add_argument("source")
                 command.add_argument("--no-sync", action="store_true")
@@ -105,6 +107,8 @@ def main(argv):
             command.add_argument("--note", default="", help="optional entry note")
         del_p = sub.add_parser("del")
         del_p.add_argument("source")
+        del_p.add_argument("--target", choices=("ssh", "public-web"),
+                           help="remove only this target (default: remove both targets for the source)")
         del_p.add_argument("--no-sync", action="store_true")
     elif action == "bl":
         sub = parser.add_subparsers(dest="op", required=True)
@@ -235,38 +239,28 @@ def main(argv):
         )
         return
     emergency = action == "edge-rollback" and args.force
-    if action == "edge-rollback" and edge.plan.web and (edge.shield_enabled() or any(
-        (edge.etc / "systemd/system" / unit).is_file() for unit in shield_lifecycle.UNITS
-    )):
-        try:
-            shield_lifecycle.stop(run, remove=args.finish or args.force, root=root)
-        except (OSError, RuntimeError) as error:
-            if not emergency:
-                raise
-            print(f"WARN Shield 回滚：{error}", file=sys.stderr)
-    if emergency and not edge.standalone:
+    if action == "edge-rollback":
+        host = host_manifest.resolve_host(root)
+        shield_units = any((edge.etc / "systemd/system" / unit).is_file()
+                           for unit in shield_lifecycle.UNITS)
+        if host["mode"] == "managed" and not host["capabilities"]["shield"]:
+            if shield_units:
+                print("检测到历史 Shield 单元。如需移除，请单独运行 vpskit --panel rollback --yes。",
+                      file=sys.stderr)
+        elif edge.plan.web and (edge.shield_enabled() or shield_units):
+            try:
+                shield_lifecycle.stop(run, remove=args.finish or args.force, root=root)
+            except (OSError, RuntimeError) as error:
+                if not emergency:
+                    raise
+                print(f"WARN Shield 回滚：{error}", file=sys.stderr)
+    if emergency:
         try:
             edge.state.mkdir(mode=0o700, parents=True, exist_ok=True)
             with lock(edge.state / "publish.lock", emergency=True):
                 edge.rollback(args.finish, True)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
-            print(f"WARN 应急回滚清单或状态异常：{error}", file=sys.stderr)
-            for unit in (
-                "vpskit-whitelist-sync.timer",
-                "vpskit-drop-sync.timer",
-                "vpskit-blacklist-auto.timer",
-                "vpskit-edge-nft.service",
-            ):
-                try:
-                    run("systemctl", "disable", "--now", unit)
-                except (RuntimeError, OSError) as failure:
-                    print(f"WARN {failure}", file=sys.stderr)
-            # Independent of damaged JSON, missing backups or publication locks.
-            run("nft", "destroy", "table", "inet", "vpskit_edge")
-            print(
-                "已应急卸载自有表；请从 C1 备份恢复旧 jail、systemd 依赖与后台端口防护。",
-                file=sys.stderr,
-            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+            edge.emergency_rollback(error)
         return
     with lock(edge.state / "publish.lock"):
         if action in ("sync-drop", "sync-whitelist", "edge-migrate", "edge-upgrade") and not edge.offline and not (
@@ -369,6 +363,7 @@ def main(argv):
                 edge.policy_transaction("source-whitelist.conf", lambda: edge.wl(
                     "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
                     expires=args.expires, note=args.note, old_source=args.old_source, target_scope=args.target,
+                    old_target=args.old_target,
                 ))
             else:
                 edge.wl(args.op, getattr(args, "source", None), exempt=getattr(args, "exempt", False),
