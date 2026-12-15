@@ -103,17 +103,23 @@ run_module_status() {
     local komari_status="${C_YELLOW}未安装${C_RESET}"
     if ! _status_cap komari_agent; then
         komari_status="$disabled"
-    elif systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
-        if systemctl is-active --quiet komari-agent 2>/dev/null; then
-            local k_pid k_rss_kb k_mem=""
-            k_pid="$(systemctl show -p MainPID --value komari-agent 2>/dev/null || echo 0)"
-            k_rss_kb="$(ps -o rss= -p "$k_pid" 2>/dev/null | tr -d ' ' || true)"
-            if [[ -n "$k_rss_kb" && "$k_rss_kb" =~ ^[0-9]+$ ]] && (( k_rss_kb > 0 )); then
-                k_mem=" (RSS: $(awk -v k="$k_rss_kb" 'BEGIN {printf "%.2f MB", k/1024}'))"
-            fi
-            komari_status="${C_GREEN}运行中${C_RESET}${k_mem}"
-        else
+    elif systemctl is-active --quiet komari-agent.service 2>/dev/null; then
+        local k_pid k_rss_kb k_mem=""
+        k_pid="$(systemctl show -p MainPID --value komari-agent.service 2>/dev/null || echo 0)"
+        k_rss_kb="$(ps -o rss= -p "$k_pid" 2>/dev/null | tr -d ' ' || true)"
+        if [[ -n "$k_rss_kb" && "$k_rss_kb" =~ ^[0-9]+$ ]] && (( k_rss_kb > 0 )); then
+            k_mem=" (RSS: $(awk -v k="$k_rss_kb" 'BEGIN {printf "%.2f MB", k/1024}'))"
+        fi
+        komari_status="${C_GREEN}运行中${C_RESET}${k_mem}"
+    else
+        local load_state
+        load_state="$(systemctl show -p LoadState --value komari-agent.service 2>/dev/null || true)"
+        if [[ "$load_state" == loaded ]]; then
             komari_status="${C_RED}已停止${C_RESET}"
+        elif [[ -n "$load_state" && "$load_state" != not-found ]]; then
+            komari_status="${C_RED}已停止 (${load_state})${C_RESET}"
+        else
+            komari_status="${C_YELLOW}未安装${C_RESET}"
         fi
     fi
 

@@ -250,11 +250,15 @@ run_module_komari() {
             "管理轻量 Zig 探针接入、平滑替换与运行状态。" \
             "vpskit -m komari"
         local status_line="${C_YELLOW}未安装${C_RESET}"
-        if systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q "komari-agent"; then
-            if systemctl is-active --quiet komari-agent 2>/dev/null; then
-                status_line="${C_GREEN}运行中 (komari-agent.service)${C_RESET}"
-            else
+        if systemctl is-active --quiet komari-agent.service 2>/dev/null; then
+            status_line="${C_GREEN}运行中 (komari-agent.service)${C_RESET}"
+        else
+            local load_state
+            load_state="$(systemctl show -p LoadState --value komari-agent.service 2>/dev/null || true)"
+            if [[ "$load_state" == loaded ]]; then
                 status_line="${C_RED}已停止 (komari-agent.service)${C_RESET}"
+            elif [[ -n "$load_state" && "$load_state" != not-found ]]; then
+                status_line="${C_RED}已停止 (komari-agent.service, ${load_state})${C_RESET}"
             fi
         fi
         printf '  本机探针状态: %b\n' "$status_line"

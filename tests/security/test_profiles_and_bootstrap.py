@@ -519,5 +519,123 @@ main --self-update "$@"
         self.assertIn("sync test", self.shell(script, CURRENT="", VPSKIT_BRANCH="test"))
 
 
+class SystemdStatusTests(unittest.TestCase):
+    def run_bash(self, script):
+        result = subprocess.run(
+            ["bash", "-c", "set -Eeuo pipefail\n" + script], cwd=ROOT,
+            env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def test_komari_module_states(self):
+        cases = {
+            "active": "运行中 (komari-agent.service)",
+            "loaded": "已停止 (komari-agent.service)",
+            "masked": "已停止 (komari-agent.service, masked)",
+            "bad-setting": "已停止 (komari-agent.service, bad-setting)",
+            "not-found": "未安装",
+            "failed": "未安装",
+        }
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                out = self.run_bash(r'''
+C_GREEN='<green>'; C_RED='<red>'; C_YELLOW='<yellow>'; C_RESET=''
+source modules/06-komari.sh
+require_root() { :; }
+ui_screen_header() { :; }
+prompt_input() { printf -v "$3" '%s' 0; }
+systemctl() {
+    if [[ "$SYSTEMD_STATE" == failed ]]; then echo 'Failed to connect to bus' >&2; return 1; fi
+    if [[ "$1" == is-active ]]; then [[ "$SYSTEMD_STATE" == active ]]; return; fi
+    [[ "$5" == komari-agent.service ]] || return 1
+    printf '%s' "$SYSTEMD_STATE"
+}
+SYSTEMD_STATE=''' + state + r'''
+run_module_komari
+''')
+                self.assertIn(expected, out)
+
+    def test_status_dashboard_komari_states(self):
+        cases = {
+            "active": "<green>运行中",
+            "loaded": "<red>已停止",
+            "masked": "<red>已停止 (masked)",
+            "bad-setting": "<red>已停止 (bad-setting)",
+            "not-found": "<yellow>未安装",
+            "failed": "<yellow>未安装",
+        }
+        for state, expected in cases.items():
+            with self.subTest(state=state):
+                out = self.run_bash(r'''
+C_GREEN='<green>'; C_RED='<red>'; C_YELLOW='<yellow>'; C_CYAN='<cyan>'; C_BOLD='<bold>'; C_RESET=''
+source modules/99-status.sh
+_status_cap() { [[ "$1" == komari_agent ]]; }
+log_step() { :; }
+detect_os() { OS_ID=test; OS_VERSION_ID=1; OS_CODENAME=test; CPU_ARCH=test; }
+detect_virt() { VIRT_TYPE=test; }
+detect_ssh_state() { CURRENT_SSH_PORT=22; CURRENT_SSH_PORTS=(22); }
+detect_network() { PUBLIC_IPV4=; PUBLIC_IPV6=; }
+_ssh_isolation_status() { :; }
+edge_status_summary_line() { :; }
+systemctl() {
+    if [[ "$SYSTEMD_STATE" == failed ]]; then echo 'Failed to connect to bus' >&2; return 1; fi
+    if [[ "$1" == is-active ]]; then [[ "$SYSTEMD_STATE" == active ]]; return; fi
+    case "$*" in
+        'show -p MainPID --value komari-agent.service') echo 1 ;;
+        'show -p LoadState --value komari-agent.service') echo "$SYSTEMD_STATE" ;;
+        *) return 1 ;;
+    esac
+}
+ps() { echo 1024; }
+uname() { echo test-kernel; }
+uptime() { echo 'up 1 minute'; }
+timedatectl() { echo UTC; }
+free() { echo 'Mem: 1 1 1'; echo 'Swap: 0 0'; }
+df() { echo 'Filesystem Size Used Avail Use%'; echo '/dev/test 1G 1G 0 100%'; }
+sysctl() { echo cubic; }
+sshd() { echo 'passwordauthentication no'; echo 'permitrootlogin no'; }
+SYSTEMD_STATE=''' + state + r'''
+run_module_status
+''')
+                line = next(line for line in out.splitlines() if "Komari 探针" in line)
+                self.assertIn(expected, line)
+                if state == "active":
+                    self.assertIn("RSS: 1.00 MB", line)
+                elif state == "loaded":
+                    self.assertNotIn("(", line)
+
+    def test_cloud_agent_process_skips_unit_lookup(self):
+        out = self.run_bash(r'''
+source lib/detect.sh
+pgrep() { [[ "$*" == "-f aliyun-service" ]]; }
+systemctl() {
+    if [[ "$3" == 'aliyun-service*' ]]; then echo "unexpected systemctl" >&3; fi
+}
+detect_cloud_agents 3>&1
+''')
+        self.assertEqual(out, "阿里云助手(aliyun-service)")
+
+    def test_cloud_agent_detection_large_unit_output(self):
+        script = r'''
+source lib/detect.sh
+pgrep() { return 1; }
+systemctl() {
+    if [[ "$MATCH_UNITS" == yes && "$3" == 'aliyun-service*' ]]; then
+        python3 -c 'print("aliyun-service.service enabled"); print("other.service disabled\n" * 8000)'
+    fi
+}
+MATCH_UNITS=yes
+out="$(detect_cloud_agents)"
+[[ "$out" == *'阿里云助手(aliyun-service)'* ]]
+MATCH_UNITS=no
+out="$(detect_cloud_agents)"
+[[ -z "$out" ]]
+'''
+        self.run_bash(script)
+
+
 if __name__ == "__main__":
     unittest.main()

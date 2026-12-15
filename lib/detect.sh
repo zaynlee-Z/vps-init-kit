@@ -135,11 +135,16 @@ detect_cloud_agents() {
         "oracle-cloud-agent:甲骨文云Agent"
         "hostguard:华为云主机安全"
     )
-    local item proc_name label
+    local item proc_name label units
     for item in "${candidates[@]}"; do
         proc_name="${item%%:*}"
         label="${item#*:}"
-        if pgrep -f "$proc_name" >/dev/null 2>&1 || systemctl list-unit-files "${proc_name}*" 2>/dev/null | grep -q "$proc_name"; then
+        if pgrep -f "$proc_name" >/dev/null 2>&1; then
+            found+=("${label}(${proc_name})")
+            continue
+        fi
+        units="$(systemctl list-unit-files --no-legend "${proc_name}*" 2>/dev/null || true)"
+        if [[ "$units" == *"$proc_name"* ]]; then
             found+=("${label}(${proc_name})")
         fi
     done
