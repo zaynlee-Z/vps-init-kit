@@ -33,6 +33,8 @@ source "${VPSKIT_ROOT}/config/defaults.conf"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/common.sh"
 # shellcheck disable=SC1091
+source "${VPSKIT_ROOT}/lib/os_compat.sh"
+# shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/detect.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/lib/backup.sh"
