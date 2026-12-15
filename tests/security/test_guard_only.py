@@ -325,6 +325,40 @@ main "$@"
         self.assertEqual([s.name for s in sources], ["ssh", "fw", "f2b"])
         self.no_web()
 
+    def test_ssh_sync_updates_live_set_and_boot_files_and_recovers_from_nft_failure(self):
+        self.init()
+        edge = self.edge
+        (edge.state / "enabled").touch()
+        before = edge.paths.nft.read_text()
+        with patch.object(runtime, "nft") as nft:
+            edge.sync_ssh_ports([22224, 22222, 22222])
+        batch = ("flush set inet vpskit_edge ssh_ports\n"
+                 "add element inet vpskit_edge ssh_ports { 22222, 22224 }\n")
+        self.assertEqual(len(nft.call_args_list), 2)
+        self.assertEqual(nft.call_args_list[0].args, (batch,))
+        self.assertTrue(nft.call_args_list[0].kwargs["check"])
+        self.assertEqual(nft.call_args_list[1].args, (batch,))
+        self.assertFalse(nft.call_args_list[1].kwargs["check"])
+        self.assertEqual(edge.conf()["ssh_tcp"], [22222, 22224])
+        self.assertEqual(edge.paths.nft.read_text(),
+                         before.replace(policy.nft_set("ssh_ports", "inet_service", [22]),
+                                        policy.nft_set("ssh_ports", "inet_service", [22222, 22224])))
+
+        files = {path: path.read_bytes() for path in (edge.topology, edge.paths.nft)}
+        with patch.object(runtime, "nft", side_effect=[None, RuntimeError("nft publication failed")]):
+            with self.assertRaisesRegex(RuntimeError, "publication failed"):
+                edge.sync_ssh_ports([22225])
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+        self.cli("--edge-sync-ssh", "22226")
+        self.assertEqual(edge.conf()["ssh_tcp"], [22226])
+        menu = self.shell(script=r'''
+prompt_confirm_yes() { :; }
+edge_cli() { echo "menu invoked $*"; }
+_edge_menu_upgrade_and_sync
+''', answer="5\n0\n")
+        self.assertIn("menu invoked --edge-sync-ssh", menu)
+
     def test_online_publish_and_add_web_before_container_start(self):
         self.logs()
         self.init()
@@ -359,11 +393,23 @@ main "$@"
             self.no_web()
 
         self.declare("no-panel", stacks=["01-npmplus"])
-        with (patch.object(runtime, "run", side_effect=command), patch.object(runtime, "nft") as nft,
+        def changed_ssh(*args, **options):
+            if args == ("ss", "-tlnp"):
+                return 'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=42,fd=4))\n'
+            if args == ("sshd", "-T"):
+                return "port 22\n"
+            return command(*args, **options)
+
+        with (patch.object(runtime, "run", side_effect=changed_ssh), patch.object(runtime, "nft") as nft,
               patch.object(runtime, "table_exists", return_value=True), patch("builtins.print")):
             self.edge.init_from_srv(web_override=[("ens7", "192.0.2.4")])
             self.assertTrue(policy.read_json(e.state / "migration.json")["web_pending"])
             self.assertIn("admin_tcp", e.paths.nft.read_text())
+            self.assertEqual(policy.read_json(e.topology)["ssh_tcp"], [22222])
+            self.assertEqual(policy.read_json(self.edge.topology)["ssh_tcp"], [22222])
+            self.assertIn(policy.nft_set("ssh_ports", "inet_service", [22222]), e.paths.nft.read_text())
+            self.assertTrue(any("add element inet vpskit_edge ssh_ports { 22222 }" in call.args[0]
+                                for call in nft.call_args_list))
             self.assertNotRegex(str(nft.call_args_list), r"delete table|flush table")
             jail = e.etc / "fail2ban/jail.d/99-vpskit-edge.local"
             self.assertNotIn("npmplus", jail.read_text())

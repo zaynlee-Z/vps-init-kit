@@ -16,6 +16,7 @@ import tarfile
 
 from cpa_config import CPA_UID, init_dirs as init_cpa_dirs
 from edge_policy import parse_ports_env
+from py_compat import rmtree_at
 from safe_paths import (absolute_parts, apply_metadata, directory, ensure_dir, lock_tree,
                         private_directory, regular, replace_file, set_file, trusted)
 
@@ -638,7 +639,7 @@ def main(action, *args):
                             try:
                                 os.unlink(name, dir_fd=runtime)
                             except IsADirectoryError:
-                                shutil.rmtree(name, dir_fd=runtime)
+                                rmtree_at(runtime, name)
                             except FileNotFoundError:
                                 pass
                         try:
@@ -648,7 +649,7 @@ def main(action, *args):
                                         try:
                                             os.unlink(name, dir_fd=nginx)
                                         except IsADirectoryError:
-                                            shutil.rmtree(name, dir_fd=nginx)
+                                            rmtree_at(nginx, name)
                         except FileNotFoundError:
                             pass
                 except FileNotFoundError:

@@ -29,7 +29,7 @@ _ssh_tx_timer_unit() {
 _ssh_tx_start_timer() {
     local state="$1" seconds="$2" unit lib_dir="${_SSH_TRANSACTION_HELPER%/*}"
     # Pin the rollback code alongside the snapshot while the confirmation is pending.
-    cp -- "$_SSH_TRANSACTION_HELPER" "$lib_dir"/{common.sh,os_compat.sh,backup.sh,backup_restore.py,safe_paths.py} "$state/" || return 1
+    cp -- "$_SSH_TRANSACTION_HELPER" "$lib_dir"/{common.sh,os_compat.sh,backup.sh,backup_restore.py,py_compat.py,safe_paths.py} "$state/" || return 1
     unit="$(_ssh_tx_timer_unit "$state")"
     if command -v systemd-run >/dev/null 2>&1; then
         touch "$state/systemd-timer" || return 1
@@ -106,14 +106,20 @@ _ssh_tx_rollback_locked() {
         [[ "$(_ssh_tx_ufw_state)" == active ]]; then
         ufw --force disable || status=1
     fi
-    BACKUP_ROOT_DIR="$root" backup_restore_snapshot "$snapshot" --files-only || status=1
+    # Firewalld zones are restored by the rule journal after SSH is healthy.
+    BACKUP_ROOT_DIR="$root" backup_restore_snapshot "$snapshot" --files-only --keep-firewalld-zones || status=1
     local mode owner group path
     while IFS=$'\t' read -r mode owner group path; do
         [[ -d "$path" && ! -L "$path" ]] || continue
         chown -- "$owner:$group" "$path" && chmod -- "$mode" "$path" || status=1
     done < "$state/directories"
 
-    if [[ -f "$state/ssh-changed" ]]; then
+    if [[ -f "$state/ssh-changed" ]] && (( status == 0 )); then
+        if ! sshd -t; then
+            status=1
+        fi
+    fi
+    if [[ -f "$state/ssh-changed" ]] && (( status == 0 )); then
         # Release the standalone listener before reactivating an original socket.
         if [[ "$socket_active" == true ]] || [[ "$service_active" == false ]]; then
             systemctl stop "${SSH_SERVICE:-ssh.service}" || status=1
@@ -125,19 +131,20 @@ _ssh_tx_rollback_locked() {
             systemctl start "${SSH_SOCKET:-ssh.socket}" || status=1
         fi
         if [[ "$service_active" == true ]]; then
-            if sshd -t; then
-                systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}" || status=1
-            else
-                status=1
-            fi
+            systemctl reload-or-restart "${SSH_SERVICE:-ssh.service}" || status=1
         fi
+    fi
+    if (( status != 0 )); then
+        log_err "未能恢复原 SSH 监听，已保留救援端口及 SELinux 标签。快照 ${snapshot}，事务状态 ${state}。"
+        return "$status"
     fi
     # Restore the saved unit and only undo rules created or removed in this transaction.
     if [[ -f "$state/firewalld-undo" ]]; then
-        local scope action rule
+        local scope action rule zone
         local -a flags
-        while read -r scope action rule; do
+        while read -r scope action rule zone; do
             flags=()
+            [[ -z "$zone" ]] || flags+=("--zone=$zone")
             [[ "$scope" != permanent ]] || flags+=(--permanent)
             firewall-cmd "${flags[@]}" "--$action-$rule" || status=1
         done < <(tac "$state/firewalld-undo")
@@ -146,9 +153,12 @@ _ssh_tx_rollback_locked() {
         systemctl stop firewalld || status=1
     fi
     if [[ -f "$state/offline-added" ]]; then
-        local port
-        while read -r port; do
-            firewall-offline-cmd --remove-port="$port/tcp" || status=1
+        local port offline_zone
+        local -a offline_flags
+        while read -r port offline_zone; do
+            offline_flags=()
+            [[ -z "$offline_zone" ]] || offline_flags+=("--zone=$offline_zone")
+            firewall-offline-cmd "${offline_flags[@]}" --remove-port="$port/tcp" || status=1
         done < "$state/offline-added"
     fi
     if [[ -f "$state/firewalld-enabled" ]]; then

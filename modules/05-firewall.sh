@@ -9,33 +9,34 @@
 # ==============================================================================
 
 _firewall_setup_firewalld() {
-    local port zone active=false
+    local port zones zone active=false cmd=firewall-cmd
     if ! command -v firewall-cmd >/dev/null; then
         pkg_install firewalld || return 1
     fi
     os_firewall_is_active && active=true
-    # Keep the permanent zone for later snapshot restores. The SSH watchdog
+    [[ "$active" == true ]] || cmd=firewall-offline-cmd
+    zones="$(os_firewalld_wan_zones "$cmd")" || return 1
+    # Keep the permanent zones for later snapshot restores. The SSH watchdog
     # separately tracks runtime-only rules and the original service state.
     if [[ -n "${CURRENT_BACKUP_DIR:-}" ]]; then
-        if [[ "$active" == true ]]; then
-            zone="$(firewall-cmd --get-default-zone)" || return 1
-        else
-            zone="$(firewall-offline-cmd --get-default-zone)" || return 1
-        fi
-        [[ "$zone" =~ ^[a-zA-Z0-9_-]+$ && ! -L "/etc/firewalld/zones/$zone.xml" ]] || return 1
-        backup_register_target "/etc/firewalld/zones/$zone.xml" || return 1
+        for zone in $zones; do
+            [[ ! -L "/etc/firewalld/zones/$zone.xml" ]] || return 1
+            backup_register_target "/etc/firewalld/zones/$zone.xml" || return 1
+        done
     fi
     # Pre-open existing listeners before the first activation (including non-standard SSH).
     if [[ "$active" != true ]]; then
-        for port in "$@"; do
-            _os_valid_port "$port" || return 1
-            if firewall-offline-cmd --query-port="$port/tcp" >/dev/null; then
-                continue
-            else
-                [[ $? == 1 ]] || return 1
-                [[ -z "${SSH_TX_DIR:-}" ]] || echo "$port" >> "$SSH_TX_DIR/offline-added" || return 1
-                firewall-offline-cmd --add-port="$port/tcp" || return 1
-            fi
+        for zone in $zones; do
+            for port in "$@"; do
+                _os_valid_port "$port" || return 1
+                if firewall-offline-cmd "--zone=$zone" --query-port="$port/tcp" >/dev/null; then
+                    continue
+                else
+                    [[ $? == 1 ]] || return 1
+                    [[ -z "${SSH_TX_DIR:-}" ]] || printf '%s %s\n' "$port" "$zone" >> "$SSH_TX_DIR/offline-added" || return 1
+                    firewall-offline-cmd "--zone=$zone" --add-port="$port/tcp" || return 1
+                fi
+            done
         done
         [[ -z "${SSH_TX_DIR:-}" ]] || touch "$SSH_TX_DIR/firewalld-started" || return 1
         systemctl start firewalld || return 1
@@ -48,7 +49,7 @@ _firewall_setup_firewalld() {
         os_firewall_allow_tcp_port "$port" || return 1
     done
     for port in "${GUARD_BUSINESS_PORTS[@]}"; do
-        firewall-cmd --add-port="$port" && firewall-cmd --permanent --add-port="$port" || return 1
+        _os_firewalld_change add "port=$port" || return 1
     done
     if declare -F cap_enabled >/dev/null && cap_enabled docker_firewall &&
         systemctl is-active --quiet docker; then
@@ -60,27 +61,31 @@ _firewall_setup_firewalld() {
 # Docker creates the docker zone and a permissive forwarding policy. Put the
 # external-zone deny policy first. Keep administrator port exceptions on reruns.
 _firewalld_docker_policy() {
-    local zone file=/etc/firewalld/policies/vpskit-docker.xml
-    zone="$(firewall-cmd --get-default-zone)" || return 1
-    [[ "$zone" =~ ^[a-zA-Z0-9_-]+$ && "$zone" != docker ]] || return 1
+    local zones zone file=/etc/firewalld/policies/vpskit-docker.xml
+    zones="$(os_firewalld_wan_zones)" || return 1
+    for zone in $zones; do
+        [[ "$zone" != docker ]] || return 1
+    done
     if ! firewall-cmd --permanent --get-zones | grep -qw docker; then
         _docker_restart_and_reload_ufw || return 1
         firewall-cmd --permanent --get-zones | grep -qw docker || return 1
     fi
     if [[ ! -e "$file" ]]; then
         [[ ! -L "$file" ]] || return 1
-        write_file_idempotent "$file" 0644 --ok-if-unchanged <<EOF || return 1
-<?xml version="1.0" encoding="utf-8"?>
-<policy target="DROP" priority="-500">
-  <ingress-zone name="$zone"/>
-  <egress-zone name="docker"/>
-</policy>
-EOF
+        {
+            printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<policy target="DROP" priority="-500">'
+            for zone in $zones; do
+                printf '  <ingress-zone name="%s"/>\n' "$zone"
+            done
+            printf '%s\n' '  <egress-zone name="docker"/>' '</policy>'
+        } | write_file_idempotent "$file" 0644 --ok-if-unchanged || return 1
         firewall-cmd --check-config || return 1
         firewall-cmd --reload || return 1
     fi
-    firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" &&
-        firewall-cmd --policy=vpskit-docker --query-egress-zone=docker &&
+    for zone in $zones; do
+        firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" || return 1
+    done
+    firewall-cmd --policy=vpskit-docker --query-egress-zone=docker &&
         firewall-cmd --permanent --policy=vpskit-docker --get-target | grep -qx DROP
 }
 

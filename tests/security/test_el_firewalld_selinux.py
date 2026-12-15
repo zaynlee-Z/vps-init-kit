@@ -360,10 +360,20 @@ semanage() {
     if [[ "$MOCK_SSH_PORT" == true ]]; then printf 'ssh_port_t tcp 22224\n'; fi
     printf 'http_port_t udp 22224\n'
 }
+ip() {
+    case "$*" in
+        '-4 route show default') echo 'default dev wan4' ;;
+        '-6 route show default') echo 'default dev wan6' ;;
+    esac
+}
 firewall-cmd() {
-    case "$1" in
+    case "$*" in
         --state) echo running ;;
         --get-log-denied) echo "$MOCK_LOG_DENIED" ;;
+        --get-zone-of-interface=wan4) echo external ;;
+        --get-zone-of-interface=wan6) echo ipv6-public ;;
+        --zone=ipv6-public*--query-port=22224/tcp) [[ "$MOCK_ZONE_PORT" == true ]] ;;
+        *--query-port=*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -386,10 +396,11 @@ fi
                        VPSKIT_HOST_MODE="managed", OS_RELEASE_FILE=str(root / "etc/os-release"),
                        PYTHONDONTWRITEBYTECODE="1", VPSKIT_LOG_FILE=str(root / "vpskit.log"))
 
-            def shell(arg, *, docker="false", denied="unicast", ssh_port="true"):
+            def shell(arg, *, docker="false", denied="unicast", ssh_port="true", zone_port="true"):
                 return subprocess.run(["bash", "-c", script, "test-el", arg], cwd=ROOT,
                                       env=dict(env, MOCK_DOCKER=docker, MOCK_LOG_DENIED=denied,
-                                               MOCK_SSH_PORT=ssh_port), text=True, capture_output=True, timeout=10)
+                                               MOCK_SSH_PORT=ssh_port, MOCK_ZONE_PORT=zone_port),
+                                      text=True, capture_output=True, timeout=10)
 
             with self.subTest(distro=distro, version=version):
                 clean = shell("--audit")
@@ -398,6 +409,8 @@ fi
                 self.assertIn("[PASS] firewalld LogDenied=unicast", clean.stdout)
                 self.assertIn("[PASS] SELinux Enforcing", clean.stdout)
                 self.assertIn("[PASS] SELinux ssh_port_t 已覆盖 22222/tcp", clean.stdout)
+                self.assertIn("[PASS] firewalld external (runtime) 已放行 SSH 22222/tcp", clean.stdout)
+                self.assertIn("[PASS] firewalld ipv6-public (permanent) 已放行 SSH 22224/tcp", clean.stdout)
                 self.assertNotIn("Docker 转发隔离", clean.stdout)
                 docker = shell("--audit", docker="true")
                 self.assertEqual(docker.returncode, 0, docker.stdout + docker.stderr)
@@ -407,10 +420,58 @@ fi
                 self.assertNotEqual(unsafe.returncode, 0, unsafe.stdout)
                 self.assertIn("[FAIL] firewalld LogDenied=off", unsafe.stdout)
                 self.assertIn("[FAIL] 无法确认 SELinux ssh_port_t 已覆盖 22224/tcp", unsafe.stdout)
+                wrong_zone = shell("--audit", zone_port="false")
+                self.assertNotEqual(wrong_zone.returncode, 0)
+                self.assertIn("[FAIL] firewalld ipv6-public (runtime) 缺少 SSH 22224/tcp", wrong_zone.stdout)
+                self.assertIn("[PASS] firewalld external (runtime) 已放行 SSH 22224/tcp", wrong_zone.stdout)
                 self.assertNotIn("unexpected ufw", clean.stdout + docker.stdout + unsafe.stdout)
                 context = shell("--context")
                 self.assertEqual(context.returncode, 0, context.stderr)
                 self.assertIn("label -RF /etc/ssh/sshd_config.d/00-vpskit-hardening.conf", context.stdout)
+
+    def test_ssh_rules_follow_ipv4_ipv6_zones_with_default_only_for_unbound_interface(self):
+        script = r"""
+source lib/os_compat.sh
+source modules/05-firewall.sh
+FIREWALL_BACKEND=firewalld
+SSH_TX_DIR="$1"
+ip() {
+    case "$*" in
+        '-4 route show default') echo 'default via 192.0.2.1 dev wan4' ;;
+        '-6 route show default') printf 'default dev wan4\ndefault dev wan6\ndefault dev unbound\n' ;;
+        *) return 1 ;;
+    esac
+}
+firewall-cmd() {
+    case "$*" in
+        --state) echo running ;;
+        --get-zone-of-interface=wan4) echo external ;;
+        --get-zone-of-interface=wan6) echo ipv6-public ;;
+        --get-zone-of-interface=unbound) echo 'no zone'; return 2 ;;
+        --get-default-zone) echo public ;;
+        *--query-port=22222/tcp) return 1 ;;
+        *--query-port=22/tcp|*--query-service=ssh) return 0 ;;
+        *) echo "$*" ;;
+    esac
+}
+os_firewalld_wan_zones
+os_firewall_allow_tcp_port 22222
+firewall_cleanup_old_ssh_port 22 22222
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script, "el-zones", tmp],
+                                    cwd=ROOT, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = result.stdout.splitlines()
+            self.assertEqual(output[:3], ["external", "ipv6-public", "public"])
+            undo = (Path(tmp) / "firewalld-undo").read_text().splitlines()
+            for zone in output[:3]:
+                for scope, flags in (("runtime", ""), ("permanent", " --permanent")):
+                    for command in ("add-port=22222/tcp", "remove-port=22/tcp", "remove-service=ssh"):
+                        self.assertEqual(output.count(f"--zone={zone}{flags} --{command}"), 1)
+                    self.assertIn(f"{scope} remove port=22222/tcp {zone}", undo)
+                    self.assertIn(f"{scope} add port=22/tcp {zone}", undo)
+                    self.assertIn(f"{scope} add service=ssh {zone}", undo)
 
 
 if __name__ == "__main__":

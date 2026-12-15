@@ -8,7 +8,7 @@ import sys
 import time
 
 from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require, srv_domain
-from edge_runtime import Edge, lock, run
+from edge_runtime import Edge, listening_ssh_ports, lock, run
 import guard_engine
 import host_manifest
 import shield_lifecycle
@@ -53,6 +53,8 @@ def main(argv):
         parser.add_argument("--no-units", action="store_true")
     elif action == "edge-migrate":
         parser.add_argument("--commit", action="store_true")
+    elif action == "edge-sync-ssh":
+        parser.add_argument("ports", nargs="*", type=int, help="SSH listener ports (default: discover active sshd listeners)")
     elif action == "edge-rollback":
         parser.add_argument("--force", action="store_true")
         parser.add_argument("--finish", action="store_true")
@@ -167,6 +169,11 @@ def main(argv):
                                     publish=action == "edge-init" and not args.no_units)
             print(edge.topology, cfg["wan"], cfg["ssh_tcp"], "离线" if edge.offline else "")
             return
+    if action == "edge-sync-ssh":
+        require(not preview or args.ports, "离线同步须显式指定 SSH 端口")
+        edge.sync_ssh_ports(args.ports or listening_ssh_ports())
+        print("Guard SSH 端口已同步。")
+        return
     if action == "edge-render":
         domain = args.domain or srv_domain(root) or "example.com"
         edge.render(args.config, domain)

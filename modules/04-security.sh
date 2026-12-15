@@ -187,8 +187,17 @@ _run_ssh_security_transaction() (
 
     touch "$SSH_TX_DIR/committed" || return 1
     _ssh_tx_disarm "$SSH_TX_DIR" || return 1
-    flock -u "$ssh_tx_lock" || return 1
     trap - EXIT HUP INT TERM
+
+    local guard_sync_status=0 host_root="${VPSKIT_HOST_ROOT:-/}"
+    if { declare -F edge_managed >/dev/null && edge_managed; } ||
+        [[ -f "${host_root%/}/var/lib/vpskit/guard/state/enabled" ]]; then
+        if ! edge_cli --edge-sync-ssh "${SSH_LISTENING_PORTS[@]}"; then
+            log_err "SSH 端口已提交，Guard 同步失败。请运行 sudo vpskit --edge-sync-ssh 重试。"
+            guard_sync_status=1
+        fi
+    fi
+    flock -u "$ssh_tx_lock" || return 1
 
     if [[ -n "${SSH_PREVIOUS_JUMP_USER:-}" && "$SSH_PREVIOUS_JUMP_USER" != "$SSH_JUMP_USER" ]]; then
         _ssh_cleanup_previous_account "$SSH_PREVIOUS_JUMP_USER" || return 1
@@ -200,6 +209,7 @@ _run_ssh_security_transaction() (
     fi
     _harden_sensitive_directories || return 1
     _harden_security_kernel || return 1
+    (( guard_sync_status == 0 )) || return "$guard_sync_status"
     log_ok "SSH 密钥加固与端口迁移 (${target_port}) 已确认。"
 )
 

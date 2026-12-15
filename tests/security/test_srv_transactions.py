@@ -1,6 +1,7 @@
 """Offline checks for /srv archive publication, recovery and port allocation."""
 
 import io
+import json
 import os
 from pathlib import Path
 import shlex
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lib"))
 import srv_restore
 import safe_paths
+import host_manifest
 
 
 class SrvTransactions(unittest.TestCase):
@@ -57,14 +59,18 @@ docker() {
     record "docker $*"
     case "$1 $2" in
         "ps -q") printf '%s\n' aaa bbb ;;
-        "ps --no-trunc") printf '%s\n' 'aaa cpa' 'bbb npmplus' 'other foreign' ;;
+        "ps --no-trunc")
+            printf '%s\n' 'aaa cpa' 'bbb npmplus' 'other foreign'
+            if [[ -f "$T/srv/data/subboost/db/state" ]]; then echo 'db subboost-db'; fi
+            ;;
         "stop -t")
             if [[ "$4" == bbb && "$FAIL" == stop ]]; then return 1; fi
             touch "$T/stopped-$4"
+            if [[ "$4" == db ]]; then echo 'final database write' >> "$T/srv/data/subboost/db/state"; fi
             if [[ "$4" == bbb && "$FAIL" == stop-after-change ]]; then return 1; fi
             ;;
         "inspect -f") if [[ -e "$T/stopped-$4" ]]; then echo false; else echo true; fi ;;
-        "start aaa"|"start bbb") rm -f "$T/stopped-$2" ;;
+        "start aaa"|"start bbb"|"start db") rm -f "$T/stopped-$2" ;;
         "network inspect")
             if [[ -f "$T/ipam" ]]; then cat "$T/ipam"; else return 1; fi
             ;;
@@ -236,6 +242,68 @@ _generate_srv_runbook() { printf 'new runbook' > "$SRV_ROOT/README.md"; [[ "$FAI
         self.assertFalse((self.base / "ipam").exists())
         self.assertEqual(list(self.base.glob("stopped-*")), [])
         self.assertFalse(list(self.live.glob(".vpskit-restore.*")))
+
+    def test_partial_restore_quiesces_unselected_database_before_copy_and_resumes_on_rollback(self):
+        manifest = json.dumps({"schema_version": 2, "stacks": ["01-npmplus"], "integrations": {}})
+        self.make_archive(extra={"ops/stack-manifest.json": manifest})
+        database = self.live / "data/subboost/db/state"
+        database.parent.mkdir(parents=True)
+        database.write_text("existing data\n")
+
+        for path in ("preflight", "rollback", "success"):
+            with self.subTest(path=path):
+                (self.base / "calls").unlink(missing_ok=True)
+                database.write_text("existing data\n")
+                ipam = self.base / "ipam"
+                if path == "preflight":
+                    ipam.write_text('[{"Subnet":"172.22.0.0/24","Gateway":"172.22.0.1"}]')
+                result = self.restore(acceptance_failure=path == "rollback")
+                self.assertEqual(result.returncode == 0, path == "success", result.stderr + result.stdout)
+                events = self.events()
+                if path == "preflight":
+                    ipam.unlink()
+                    self.assertNotIn("docker stop -t 20 db", events)
+                    self.assertEqual(database.read_text(), "existing data\n")
+                    continue
+                self.assertIn("docker stop -t 20 db", events)
+                self.assertNotIn("docker stop -t 20 other", events)
+                self.assertEqual(database.read_text(), "existing data\nfinal database write\n")
+                if path == "rollback":
+                    self.assertEqual([event for event in events if event.startswith("docker start ")],
+                                     ["docker start bbb", "docker start db", "docker start aaa"])
+                    self.assertFalse(list(self.base.glob("stopped-*")))
+                else:
+                    self.assertFalse(any(event.startswith("docker start ") for event in events))
+
+    def test_managed_backup_rejects_partial_restore_manifest_and_includes_all_declared_stacks(self):
+        declared = ["01-npmplus", "09-subboost"]
+        host_manifest.write_manifest(self.base, host_manifest.expand_profile("no-panel", stacks=declared))
+        srv_restore.registry.write_stack_manifest(self.live, ["01-npmplus"], {})
+        ports = self.live / "ops/ports.env"
+        ports.write_text(self.ports)
+        ports.chmod(0o600)
+        database = self.live / "data/subboost/db/state"
+        database.parent.mkdir(parents=True)
+        database.write_text("enabled stack data\n")
+        script = r'''
+VPSKIT_HOST_ROOT="$T"
+source "$VPSKIT_ROOT/lib/capabilities.sh"
+vpskit_load_capabilities
+CLI_BACKUP_SRV_PATH="$T/output/backup.tar.gz"
+FAIL=
+srv_backup_archive
+'''
+        drift = self.shell(script)
+        self.assertNotEqual(drift.returncode, 0, drift.stdout)
+        self.assertIn("stack-manifest.json differs from host.json", drift.stderr)
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertFalse(any(event.startswith("docker ") for event in self.events()))
+
+        srv_restore.registry.write_stack_manifest(self.live, declared, {})
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        with tarfile.open(self.output / "backup.tar.gz") as archive:
+            self.assertIn(b"enabled stack data", archive.extractfile("srv/data/subboost/db/state").read())
 
     def test_partial_rename_commit_restores_original_tree(self):
         self.make_archive()

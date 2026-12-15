@@ -2,11 +2,11 @@
 
 import os
 import re
-import shutil
 import stat
 import sys
 from contextlib import ExitStack
 
+from py_compat import rmtree_at
 from safe_paths import absolute_parts, directory, regular, replace_file, trusted
 
 
@@ -50,7 +50,7 @@ def read_records(snapshot, root_parts):
     return records
 
 
-def restore(root, snapshot):
+def restore(root, snapshot, *, keep_firewalld_zones=False):
     root_parts = absolute_parts(root.rstrip("/"))
     if not snapshot.startswith("/"):
         snapshot = os.getcwd() + "/" + snapshot.removeprefix("./")
@@ -63,6 +63,9 @@ def restore(root, snapshot):
         trusted(os.fstat(base))
         snap = stack.enter_context(directory(snap_parts[len(root_parts):], parent=base, check=trusted))
         records = read_records(snap, root_parts)
+        if keep_firewalld_zones:
+            records = [(parts, fields) for parts, fields in records
+                       if parts[:3] != ("etc", "firewalld", "zones")]
         payloads = None
         for _, fields in records:
             if fields[0] == "EXISTS":
@@ -81,7 +84,7 @@ def restore(root, snapshot):
                         try:
                             os.unlink(parts[-1], dir_fd=parent)
                         except IsADirectoryError:
-                            shutil.rmtree(parts[-1], dir_fd=parent)
+                            rmtree_at(parent, parts[-1])
                         print(f"已移除新增文件: {target}")
                         continue
                     with os.fdopen(regular(payload, payloads), "rb") as source:
@@ -99,6 +102,9 @@ def restore(root, snapshot):
 
 if __name__ == "__main__":
     try:
-        restore(*sys.argv[1:])
+        root, snapshot, *options = sys.argv[1:]
+        if options not in ([], ["--keep-firewalld-zones"]):
+            raise ValueError("invalid snapshot restore option")
+        restore(root, snapshot, keep_firewalld_zones=bool(options))
     except (OSError, ValueError) as error:
         sys.exit(f"快照校验或恢复失败: {error}")

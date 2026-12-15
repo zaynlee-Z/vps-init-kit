@@ -126,6 +126,10 @@ backup_restore_snapshot() {
     local root_dir="${BACKUP_ROOT_DIR:-/var/backups/vps-init-kit}"
 
     local restore_helper="${_BACKUP_POLICY_PY%/*}/backup_restore.py"
+    local -a restore_args=()
+    if [[ "${3:-}" == --keep-firewalld-zones ]]; then
+        restore_args+=(--keep-firewalld-zones)
+    fi
 
     if [[ -z "$snap_dir" ]]; then
         if [[ -n "$CURRENT_BACKUP_DIR" ]] && _backup_is_snapshot_dir "$CURRENT_BACKUP_DIR"; then
@@ -148,7 +152,7 @@ backup_restore_snapshot() {
     fi
 
     log_step "正在从快照回滚配置: ${snap_dir}"
-    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "$restore_helper" "$root_dir" "$snap_dir" || return 1
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "$restore_helper" "$root_dir" "$snap_dir" "${restore_args[@]}" || return 1
 
     [[ "${2:-}" != --files-only ]] || return 0
 

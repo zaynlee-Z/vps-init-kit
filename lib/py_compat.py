@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 import hashlib
+import os
 
 
 def parse_iso_utc(text):
@@ -56,3 +57,22 @@ def file_sha256(path_or_stream):
     while chunk := path_or_stream.read(64 * 1024):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def rmtree_at(parent_fd, name):
+    """Remove one directory entry relative to an open parent without following links."""
+    if name in ("", ".", "..") or "/" in name:
+        raise ValueError("expected a single directory name")
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    rmtree_at(fd, entry.name)
+                else:
+                    os.unlink(entry.name, dir_fd=fd)
+        if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)):
+            raise OSError(f"directory changed during removal: {name}")
+        os.rmdir(name, dir_fd=parent_fd)
+    finally:
+        os.close(fd)

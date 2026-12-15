@@ -509,6 +509,7 @@ _edge_menu_upgrade_and_sync() {
         echo "  [2] 同步白名单与访问策略"
         echo "  [3] 更新 Spamhaus DROP 情报"
         echo "  [4] 一键全部同步"
+        echo "  [5] 将当前 SSH 监听端口同步到 Guard"
         echo "  [0] 返回上级"
         echo ""
         s_choice=""
@@ -537,6 +538,11 @@ _edge_menu_upgrade_and_sync() {
             4)
                 _edge_run_ui --sync-drop && log_ok "Spamhaus DROP 双栈情报集已更新。"
                 _edge_run_ui --sync-whitelist && log_ok "白名单、DDNS 与地区策略已完成校验与热切换。"
+                ;;
+            5)
+                if prompt_confirm_yes "确认探测 SSH 监听并同步 Guard 启动规则与内核集合"; then
+                    _edge_run_ui --edge-sync-ssh
+                fi
                 ;;
             0|q|Q)
                 return 0

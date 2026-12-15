@@ -161,6 +161,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --edge-render [--root DIR] [--config JSON]  渲染边缘组件，按目标目录的 host.json 决定是否安装 Shield
   --edge-restore | --sync-drop | --sync-whitelist
+  --edge-sync-ssh [PORT ...]                同步 Guard SSH 端口至内核与启动规则，默认探测活跃监听
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
                                               收尾前按清单使用 --edge-unban IP 解封永久票据
                                               --force 强制卸表并保留交接清单与核验结果
@@ -1108,7 +1109,7 @@ main() {
             edge_init_from_srv_wizard "$@"
             return
             ;;
-        --upgrade|--backup-host|--restore-host|--edge-init|--edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
+        --upgrade|--backup-host|--restore-host|--edge-init|--edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-sync-ssh|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
             trap - ERR
             edge_cli "$@"
             return

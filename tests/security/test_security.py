@@ -225,6 +225,11 @@ firewall_setup_ufw() {
     printf 'allow %s/tcp\n' 22222 2200 >> "$T/etc/ufw/user.rules"
 }
 firewall_cleanup_old_ssh_port() { record "cleanup $*"; }
+VPSKIT_HOST_ROOT="$T"
+mkdir -p "$T/var/lib/vpskit/guard/state"
+touch "$T/var/lib/vpskit/guard/state/enabled"
+edge_managed() { return 1; }
+edge_cli() { record "edge_cli $*"; }
 gpasswd() {
     record "gpasswd $*"
     if [[ "$1" == -a ]]; then
@@ -253,9 +258,12 @@ run_module_security true
                                      ['Port 45678'])
                     self.assertIn('cleanup 22222 45678', calls)
                     self.assertIn('cleanup 2200 45678', calls)
+                    self.assertIn('edge_cli --edge-sync-ssh 45678', calls)
+                    self.assertGreater(calls.index('edge_cli --edge-sync-ssh'), calls.index('cleanup 2200'))
                     self.assertFalse(list((box.root / 'ssh-transactions').glob('transaction.*')))
                     continue
                 self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn('edge_cli --edge-sync-ssh', calls)
                 if failure == 'skip':
                     self.assertIn('必须在新窗口验证登录', result.stderr)
                     self.assertNotIn('transition ', calls)

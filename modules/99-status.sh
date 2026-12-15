@@ -212,12 +212,33 @@ run_module_security_audit() {
 
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
     local ufw_out="" active=false
+    local wan_zones="" zone port scope
     if ! _status_cap firewall && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
         _audit_skip "防火墙未纳管"
     elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
         if os_firewall_is_active; then
             _audit_pass "firewalld 防火墙处于激活状态"
             active=true
+            if wan_zones="$(os_firewalld_wan_zones)"; then
+                local -a zone_args
+                for zone in $wan_zones; do
+                    for port in "${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}"; do
+                        for scope in runtime permanent; do
+                            zone_args=("--zone=$zone")
+                            [[ "$scope" != permanent ]] || zone_args+=(--permanent)
+                            if firewall-cmd "${zone_args[@]}" --query-port="$port/tcp" >/dev/null 2>&1 ||
+                                { [[ "$port" == 22 ]] &&
+                                  firewall-cmd "${zone_args[@]}" --query-service=ssh >/dev/null 2>&1; }; then
+                                _audit_pass "firewalld $zone ($scope) 已放行 SSH $port/tcp"
+                            else
+                                _audit_fail "firewalld $zone ($scope) 缺少 SSH $port/tcp 放行规则"
+                            fi
+                        done
+                    done
+                done
+            else
+                _audit_fail "无法识别 firewalld 公网接口所属 zone"
+            fi
             local denied
             denied="$(firewall-cmd --get-log-denied 2>/dev/null)" || denied=未知
             if [[ "$denied" == all || "$denied" == unicast ]]; then
@@ -236,7 +257,6 @@ run_module_security_audit() {
         _audit_fail "UFW 防火墙未启用！"
     fi
     if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
-        local port
         if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
             _audit_pass "SELinux Enforcing"
             for port in "${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}"; do
@@ -269,10 +289,14 @@ run_module_security_audit() {
         fi
     elif [[ "$active" == true ]]; then
         if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
-            local zone
-            zone="$(firewall-cmd --get-default-zone)" || zone=""
-            if [[ -n "$zone" ]] &&
-                firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" >/dev/null 2>&1 &&
+            local docker_zones_ok=true
+            [[ -n "$wan_zones" ]] || docker_zones_ok=false
+            for zone in $wan_zones; do
+                if ! firewall-cmd --policy=vpskit-docker --query-ingress-zone="$zone" >/dev/null 2>&1; then
+                    docker_zones_ok=false
+                fi
+            done
+            if [[ "$docker_zones_ok" == true ]] &&
                 firewall-cmd --policy=vpskit-docker --query-egress-zone=docker >/dev/null 2>&1 &&
                 firewall-cmd --permanent --policy=vpskit-docker --get-target 2>/dev/null | grep -qx DROP; then
                 _audit_pass "firewalld Docker 转发保护已激活"

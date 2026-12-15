@@ -167,7 +167,15 @@ pgrep() { return 1; }
 docker() { return 1; }
 sshd() { echo 'passwordauthentication no'; }
 ufw() { echo 'Status: active'; }
-firewall-cmd() { echo running; }
+ip() { if [[ "$1" == -4 ]]; then echo 'default dev wan0'; fi; }
+firewall-cmd() {
+    case "$*" in
+        --state) echo running ;;
+        --get-zone-of-interface=wan0) echo external ;;
+        *--query-port=22222/tcp) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 ss() { :; }
 main --audit
 run_module_status
@@ -299,10 +307,11 @@ os_selinux_register_ssh_port 2200
 [[ ! -e "$SSH_TX_DIR/selinux-added" ]]
 if os_selinux_register_ssh_port 8081; then exit 12; fi
 os_selinux_register_ssh_port 22222
+ip() { if [[ "$1" == -4 ]]; then echo 'default dev wan0'; fi; }
 firewall-cmd() {
     case "$*" in
         --state) echo running ;;
-        --get-default-zone) echo public ;;
+        --get-zone-of-interface=wan0) echo external ;;
         *--query-port=22/tcp) return 0 ;;
         *--query-port=*) return 1 ;;
         *) echo "firewall $*" ;;
@@ -325,10 +334,44 @@ _ssh_tx_rollback_locked "$SSH_TX_DIR"
         self.assertIn("semanage port -d -p tcp 22222", out)
         self.assertNotIn("-d -p tcp 2200", out)
         self.assertIn("systemctl reload-or-restart sshd.service", out)
-        self.assertIn("backup /etc/firewalld/zones/public.xml", out)
+        self.assertIn("backup /etc/firewalld/zones/external.xml", out)
         self.assertIn("--permanent --add-port=22222/tcp", out)
         self.assertIn("--remove-port=22222/tcp", out)
         self.assertNotIn("--remove-port=22/tcp", out)
+
+    def test_ssh_rollback_failure_keeps_rescue_port_and_selinux_label(self):
+        script = r"""
+SSH_TX_DIR="$VPSKIT_HOST_ROOT/tx-$FAIL_AT"
+mkdir "$SSH_TX_DIR"
+touch "$SSH_TX_DIR"/{armed,ssh-changed,directories,firewalld-started,firewalld-enabled}
+printf '%s\n' snap root false disabled true enabled active sshd.service sshd.socket enforcing > "$SSH_TX_DIR/original"
+printf '22\n' > "$SSH_TX_DIR/ports"
+printf '22222\n' > "$SSH_TX_DIR/selinux-added"
+printf 'runtime remove port=22222/tcp external\n' > "$SSH_TX_DIR/firewalld-undo"
+printf '22222 external\n' > "$SSH_TX_DIR/offline-added"
+backup_restore_snapshot() { echo "snapshot $*"; [[ "$FAIL_AT" != snapshot ]]; }
+sshd() { echo "sshd $*"; [[ "$FAIL_AT" != syntax ]]; }
+_ssh_tx_restore_unit_enabled() { :; }
+systemctl() { echo "systemctl $*"; [[ "$FAIL_AT:$*" != 'reload:reload-or-restart sshd.service' ]]; }
+firewall-cmd() { echo "runtime $*"; }
+firewall-offline-cmd() { echo "offline $*"; }
+semanage() { echo "label $*"; }
+_ssh_tx_rollback_locked "$SSH_TX_DIR"
+"""
+        for failure in ("snapshot", "syntax", "reload"):
+            with self.subTest(failure=failure):
+                out = self.shell(script, FAIL_AT=failure, ok=False)
+                self.assertIn("--files-only --keep-firewalld-zones", out)
+                self.assertIn("已保留救援端口及 SELinux 标签", out)
+                self.assertNotIn("--remove-port", out)
+                self.assertNotIn("label port -d", out)
+                self.assertNotIn("systemctl stop firewalld", out)
+                self.assertEqual((self.root / f"tx-{failure}/selinux-added").read_text(), "22222\n")
+        out = self.shell(script, FAIL_AT="none")
+        self.assertIn("runtime --zone=external --remove-port=22222/tcp", out)
+        self.assertIn("offline --zone=external --remove-port=22222/tcp", out)
+        self.assertIn("label port -d -p tcp 22222", out)
+        self.assertFalse((self.root / "tx-none").exists())
 
     def test_update_fast_forward_in_local_checkout(self):
         # Reuse existing history in an isolated local remote, without creating commits.
@@ -370,9 +413,11 @@ FIREWALL_BACKEND=firewalld
 pkg_installed() { return 0; }
 pkg_install() { echo "packages $*"; }
 systemctl() { return 0; }
+ip() { if [[ "$1" == -4 ]]; then echo 'default dev wan0'; fi; }
 firewall-cmd() {
     case "$*" in
         --state) echo running ;;
+        --get-zone-of-interface=wan0) echo external ;;
         *--query-*) return 0 ;;
         *) echo "$*" ;;
     esac
@@ -387,6 +432,32 @@ firewall_setup_fail2ban 22222
         self.assertIn("banaction = firewallcmd-rich-rules", out)
         self.assertIn("ignoreip = 127.0.0.0/8 ::1 100.64.0.0/10", out)
         self.assertIn("port = 22222", out)
+
+    def test_self_update_rejects_tag_and_switches_branch_at_same_commit(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], stderr=subprocess.PIPE, text=True).strip()
+
+        remote = self.root / "remote"
+        target = self.root / "target"
+        git("clone", str(ROOT), str(remote))
+        git("-C", remote, "branch", "-f", "batch-a-current", "HEAD")
+        git("-C", remote, "branch", "-f", "batch-a-next", "HEAD")
+        git("-C", remote, "tag", "batch-a-tag", "HEAD")
+        git("clone", "--branch", "batch-a-current", str(remote), str(target))
+        sha = git("-C", target, "rev-parse", "HEAD")
+        script = 'source bootstrap.sh; bootstrap_sync_checkout "$@"'
+        out = self.shell(script, str(target), str(remote), "batch-a-tag", ok=False)
+        self.assertIn("候选检出不是目标分支 batch-a-tag", out)
+        self.assertEqual(git("-C", target, "branch", "--show-current"), "batch-a-current")
+        self.assertFalse(list(self.root.glob("target.prev.*")))
+
+        self.shell(script, str(target), str(remote), "batch-a-next")
+        self.assertEqual(git("-C", target, "rev-parse", "HEAD"), sha)
+        self.assertEqual(git("-C", target, "branch", "--show-current"), "batch-a-next")
+        previous, = self.root.glob("target.prev.*")
+        self.assertEqual(git("-C", previous, "branch", "--show-current"), "batch-a-current")
+        self.shell(script, str(target), str(remote), "batch-a-next")
+        self.assertEqual(list(self.root.glob("target.prev.*")), [previous])
 
     def test_update_branch_selection(self):
         script = r"""

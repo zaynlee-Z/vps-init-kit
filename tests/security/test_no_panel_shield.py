@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lib"))
 import edge_cli
+import backup_restore
 import edge_policy
 import edge_runtime
 import host_manifest
@@ -288,6 +290,38 @@ class CompatibilityTests(unittest.TestCase):
 
         with patch.object(asyncio, "timeout", None, create=True):
             asyncio.run(check())
+
+    def test_python310_directory_rollback_does_not_use_shutil_dir_fd_or_follow_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_root = root / "backups"
+            snapshot = backup_root / "snapshot"
+            snapshot.mkdir(parents=True)
+            created = root / "created"
+            (created / "nested").mkdir(parents=True)
+            (created / "nested/payload").write_text("remove")
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "keep").write_text("safe")
+            (created / "nested/link").symlink_to(outside, target_is_directory=True)
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            parent_fd = os.open(root, os.O_DIRECTORY)
+            try:
+                with self.assertRaises(OSError):
+                    py_compat.rmtree_at(parent_fd, "link")
+                with self.assertRaises(ValueError):
+                    py_compat.rmtree_at(parent_fd, "link/keep")
+            finally:
+                os.close(parent_fd)
+            (snapshot / "manifest.tsv").write_text(f"CREATED\t{created}\t-\n")
+            # Python 3.10's shutil.rmtree has no dir_fd keyword.
+            def rmtree_310(path):
+                self.fail(f"rollback unexpectedly called shutil.rmtree({path})")
+
+            with patch.object(shutil, "rmtree", rmtree_310):
+                backup_restore.restore(str(backup_root), str(snapshot))
+            self.assertFalse(created.exists())
+            self.assertEqual((outside / "keep").read_text(), "safe")
 
     def test_live_whitelist_without_store(self):
         self.assertIs(shield_store.address, edge_policy.address)

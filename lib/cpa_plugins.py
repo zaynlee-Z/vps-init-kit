@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 from zipfile import BadZipFile, ZipFile
 
-from py_compat import file_sha256
+from py_compat import file_sha256, rmtree_at
 from safe_paths import apply_metadata, directory, ensure_dir, regular, replace_file, trusted
 
 PLUGINS = {
@@ -242,12 +242,12 @@ def commit_batch(parent, staging, arch, uid):
                     else:
                         os.unlink(COLLECTOR, dir_fd=binaries)
                 if legacy_dir_created:
-                    shutil.rmtree(COLLECTOR_DIR, dir_fd=old)
+                    rmtree_at(old, COLLECTOR_DIR)
                 raise
 
     finally:
         if not committed:
-            shutil.rmtree(backup, dir_fd=parent)
+            rmtree_at(parent, backup)
     print(f"CPA 插件与 collector 已整批发布。上一代目录：data/cpa/{backup}/plugins")
 
 

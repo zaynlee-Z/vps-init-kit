@@ -51,6 +51,10 @@ bootstrap_sync_checkout() (
     local keep_stage=false
     trap 'if [[ "$keep_stage" == false ]]; then rm -rf -- "$stage"; fi' EXIT
     git clone "${clone_opts[@]}" -- "$repo" "$stage" || return 1
+    if [[ "$(git -C "$stage" symbolic-ref --short -q HEAD)" != "$branch" ]]; then
+        printf '[ERR ] 候选检出不是目标分支 %s。原安装已保留。\n' "$branch" >&2
+        return 1
+    fi
     if [[ ! -f "$stage/vpskit.sh" || -L "$stage/vpskit.sh" ]] || ! bash -n "$stage/vpskit.sh"; then
         echo "[ERR ] 候选 vpskit.sh 缺失或语法检查失败，原安装已保留。" >&2
         return 1
@@ -64,7 +68,7 @@ bootstrap_sync_checkout() (
             echo "[ERR ] 当前版本无法快进到候选版本。请保留原安装并手动处理分支或本地提交。" >&2
             return 1
         fi
-        if [[ "$previous" == "$candidate" ]]; then
+        if [[ "$previous" == "$candidate" && "$(git -C "$target" symbolic-ref --short -q HEAD)" == "$branch" ]]; then
             echo "[ OK ] 当前安装已是候选版本。"
             return 0
         fi

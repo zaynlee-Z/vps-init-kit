@@ -1611,13 +1611,17 @@ _srv_archive_lock() {
 _srv_stop_running_containers() {
     command -v docker >/dev/null 2>&1 || return 0
     local running_list cname id
-    local -a filters=()
+    local -a filters=() stacks=()
     if [[ "${SRV_RETIRING:-false}" == true ]]; then
         filters+=(--filter label=com.docker.compose.project)
     fi
     running_list="$(docker ps --no-trunc "${filters[@]}" --format '{{.ID}} {{.Names}}')" || return 1
-    local order
-    order="$(_srv_registry stop-order --stacks "$(_srv_ids)")" || return 1
+    local order selected
+    if [[ "${1:-}" != all ]]; then
+        selected="$(_srv_ids)" || return 1
+        stacks=(--stacks "$selected")
+    fi
+    order="$(_srv_registry stop-order "${stacks[@]}")" || return 1
     for cname in $order; do
         id="$(awk -v name="$cname" '$2 == name {print $1; exit}' <<< "$running_list")"
         [[ -n "$id" ]] || continue
@@ -1745,16 +1749,24 @@ srv_backup_archive() (
     [[ "${#include_items[@]}" -eq 0 ]] && die "/srv 下无可备份的数据或配置目录。"
 
     local inventory id service rest
-    if [[ "${VPSKIT_HOST_MODE:-}" == managed || -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
+    local declared_srv=false
+    if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && cap_enabled srv; then
+        declared_srv=true
+    fi
+    if [[ "$declared_srv" == true || -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
         local SRV_SELECTION
-        SRV_SELECTION="$(_srv_registry read-manifest --csv --srv-root "$SRV_ROOT")" || return 1
-        if [[ "${VPSKIT_HOST_MODE:-}" == managed ]]; then
+        if [[ "$declared_srv" == true ]]; then
+            SRV_SELECTION="$VPSKIT_HOST_STACKS"
             if [[ ! -f "$SRV_ROOT/ops/stack-manifest.json" ]]; then
-                SRV_SELECTION="$VPSKIT_HOST_STACKS"
                 _srv_write_manifest || return 1
             fi
+        else
+            SRV_SELECTION="$(_srv_registry read-manifest --csv --srv-root "$SRV_ROOT")" || return 1
         fi
-        _srv_state audit "$SRV_ROOT" "$SRV_SELECTION" || return 1
+        if ! _srv_state audit "$SRV_ROOT" "$SRV_SELECTION"; then
+            log_err "/srv 清单或端口配置校验失败，已中止备份。请核对 host.json、stack-manifest.json 和 ports.env。"
+            return 1
+        fi
         inventory="$(_srv_registry inventory --stacks "$SRV_SELECTION")" || return 1
         include_items=(srv/ops)
         while read -r id service rest; do
@@ -1978,7 +1990,8 @@ srv_restore_archive() (
         fi
     fi
 
-    _srv_stop_running_containers || return 1
+    # prepare-commit copies the live tree, including stacks absent from the archive.
+    _srv_stop_running_containers all || return 1
     if [[ ! -d "$SRV_ROOT" ]]; then
         mkdir -m 0750 -- "$SRV_ROOT" || return 1
         root_created=true

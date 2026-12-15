@@ -56,9 +56,11 @@ from edge_policy import (
     lines,
     manual_block_drop_rules,
     memberships,
+    nft_set,
     parse_bans,
     parse_ip_addr_json,
     parse_ports_env,
+    port_list,
     portscan_drop_rules,
     proxy_drop_rules,
     read_json,
@@ -241,6 +243,19 @@ def replacement(name, nets):
     if nets:
         batch += f"add element {TABLE} {name} {{ " + ", ".join(nets) + " }\n"
     return batch
+
+
+def listening_ssh_ports():
+    ports = []
+    with contextlib.suppress(OSError, RuntimeError):
+        listeners = run("ss", "-tlnp")
+        ports.extend(re.findall(r'(?m)^LISTEN\s+\d+\s+\d+\s+\S+:(\d+)\s+[^\n]*"sshd(?:-session)?"', listeners))
+    for socket in ("ssh.socket", "sshd.socket"):
+        with contextlib.suppress(OSError, RuntimeError):
+            run("systemctl", "is-active", "--quiet", socket)
+            listeners = run("systemctl", "show", "-p", "Listen", "--value", socket)
+            ports.extend(re.findall(r"(?:^|\s)(?:\S+:)?(\d+) \(Stream\)", listeners))
+    return port_list(list(map(int, ports)))
 
 
 def static_batch(prefix, nets):
@@ -614,6 +629,42 @@ class Edge:
     def kernel_sets(self):
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
         return {obj["set"]["name"] for obj in objects if "set" in obj}
+
+    def sync_ssh_ports(self, ports):
+        """Update only SSH port policy while preserving the live ban and rescue sets."""
+        ports = port_list(list(ports))
+        require(ports, "无法确认当前 SSH 监听端口")
+        with lock(self.state / "publish.lock"):
+            require((self.state / "enabled").is_file() and not (self.state / "rollback.json").exists(),
+                    "edge inactive or rolling back")
+            guard.private(self.paths.nft)
+            snapshot = self.paths.nft.read_text()
+            rules, count = re.subn(r"(?m)^    set ssh_ports \{[^\n]*\}$",
+                                   nft_set("ssh_ports", "inet_service", ports), snapshot)
+            require(count == 1, "启动规则缺少唯一的 ssh_ports 集合")
+            changes = {}
+            if self.standalone:
+                changes[self.sources / "guard.json"] = guard.GuardConfig(
+                    dict(read_json(self.sources / "guard.json"), ssh_tcp=ports))
+            if self.plan.web and (not self.standalone or "admin_tcp" in snapshot or self.topology.exists()):
+                changes[self.topology] = config(dict(read_json(self.topology), ssh_tcp=ports))
+            changes[self.paths.nft] = rules
+            originals = {}
+            for path in changes:
+                guard.private(path)
+                originals[path] = path.read_bytes()
+            batch = replacement("ssh_ports", list(map(str, ports)))
+            self._nft(batch, check=True)
+            written = []
+            try:
+                for path, value in changes.items():
+                    atomic(path, value)
+                    written.append(path)
+                self._nft(batch)
+            except (OSError, RuntimeError, ValueError):
+                for path in reversed(written):
+                    atomic(path, originals[path])
+                raise
 
     def host_overlay(self):
         jail = (FB / "jail-vpskit-edge.local").read_text()
@@ -1061,23 +1112,16 @@ class Edge:
 
         ssh_ports = []
         try:
-            sshd_out = run("sshd", "-T")
-            for line in sshd_out.splitlines():
-                if line.startswith("port "):
-                    ssh_ports.append(int(line.split()[1]))
-        except (RuntimeError, OSError, ValueError, TypeError, KeyError):
+            ssh_ports = listening_ssh_ports()
+        except (RuntimeError, OSError, ValueError):
             pass
         if not ssh_ports:
             try:
-                ss_out = run("ss", "-tlnp")
-                for line in ss_out.splitlines():
-                    if "sshd" in line:
-                        m = re.search(r":(\d+)\b", line.split()[3])
-                        if m:
-                            ssh_ports.append(int(m.group(1)))
+                ssh_ports = list(map(int, re.findall(r"(?m)^port (\d+)$", run("sshd", "-T"))))
             except (RuntimeError, OSError, ValueError):
                 pass
         if not ssh_ports:
+            require(not (self.state / "enabled").exists(), "无法探测当前 SSH 端口，已保留 Host-Guard 配置")
             ssh_ports = [22]
 
         bridge_gw = "172.22.0.1"
@@ -1155,13 +1199,18 @@ class Edge:
         if self.standalone:
             self.paths.prepare()
             host_path = self.sources / "guard.json"
-            if not host_path.exists():
-                atomic(host_path, guard.GuardConfig(dict(schema_version=1, wan=cfg["wan"],
-                       ssh_tcp=cfg["ssh_tcp"], protected=[], features=dict.fromkeys(guard.FEATURES, True))))
-            host = guard.GuardConfig(read_json(host_path))
-            cfg["ssh_tcp"] = host["ssh_tcp"]
+            host = read_json(host_path, dict(schema_version=1, wan=cfg["wan"], ssh_tcp=cfg["ssh_tcp"],
+                                            protected=[], features=dict.fromkeys(guard.FEATURES, True)))
+            host = guard.GuardConfig(dict(host, ssh_tcp=cfg["ssh_tcp"]))
             cfg["wan"] = sorted(set(host["wan"] + cfg["wan"]))
             config(cfg)
+            if (self.state / "enabled").exists():
+                # Keep the host-only boot snapshot usable until the combined policy is published.
+                host_edge = Edge(self.root, plan=self.plan.host_only(self.root))
+                host_edge.offline = self.offline
+                host_edge.sync_ssh_ports(cfg["ssh_tcp"])
+            else:
+                atomic(host_path, host)
         self.ops.mkdir(mode=0o700, parents=True, exist_ok=True)
         cfg_path = self.ops / "edge.json"
         atomic(cfg_path, cfg, 0o600)

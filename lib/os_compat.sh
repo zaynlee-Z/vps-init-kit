@@ -274,25 +274,53 @@ os_firewall_is_active() {
     fi
 }
 
-# Track runtime and permanent differences separately. Never use --runtime-to-permanent.
-_os_firewalld_change() {
-    local action="$1" rule="$2" scope rc inverse
-    local -a args
-    for scope in permanent runtime; do
-        args=()
-        [[ "$scope" != permanent ]] || args+=(--permanent)
-        rc=0
-        firewall-cmd "${args[@]}" "--query-$rule" >/dev/null || rc=$?
-        case "$action:$rc" in
-            add:0|remove:1) continue ;;
-            add:1) inverse=remove ;;
-            remove:0) inverse=add ;;
-            *) return "$rc" ;;
-        esac
-        if [[ -n "${SSH_TX_DIR:-}" ]]; then
-            printf '%s %s %s\n' "$scope" "$inverse" "$rule" >> "$SSH_TX_DIR/firewalld-undo" || return 1
+os_firewalld_wan_zones() {
+    local cmd="${1:-firewall-cmd}" routes4 routes6 interfaces iface zone default_zone=""
+    local -A seen=()
+    routes4="$(ip -4 route show default)" || return 1
+    routes6="$(ip -6 route show default)" || return 1
+    interfaces="$(awk '{for (i=1; i<NF; ++i) if ($i=="dev" && !seen[$(i+1)]++) print $(i+1)}' <<< "$routes4"$'\n'"$routes6")"
+    [[ -n "$interfaces" ]] || return 1
+    while read -r iface; do
+        if ! zone="$(LC_ALL=C "$cmd" "--get-zone-of-interface=$iface")" && [[ "$zone" != "no zone" ]]; then
+            return 1
         fi
-        firewall-cmd "${args[@]}" "--$action-$rule" || return 1
+        if [[ -z "$zone" || "$zone" == "no zone" ]]; then
+            if [[ -z "$default_zone" ]]; then
+                default_zone="$("$cmd" --get-default-zone)" || return 1
+            fi
+            zone="$default_zone"
+        fi
+        [[ "$zone" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+        if [[ ! -v seen[$zone] ]]; then
+            seen[$zone]=1
+            printf '%s\n' "$zone"
+        fi
+    done <<< "$interfaces"
+}
+
+# Track each WAN zone's runtime and permanent differences separately.
+_os_firewalld_change() {
+    local action="$1" rule="$2" zones zone scope rc inverse
+    local -a args
+    zones="$(os_firewalld_wan_zones)" || return 1
+    for zone in $zones; do
+        for scope in permanent runtime; do
+            args=("--zone=$zone")
+            [[ "$scope" != permanent ]] || args+=(--permanent)
+            rc=0
+            firewall-cmd "${args[@]}" "--query-$rule" >/dev/null || rc=$?
+            case "$action:$rc" in
+                add:0|remove:1) continue ;;
+                add:1) inverse=remove ;;
+                remove:0) inverse=add ;;
+                *) return "$rc" ;;
+            esac
+            if [[ -n "${SSH_TX_DIR:-}" ]]; then
+                printf '%s %s %s %s\n' "$scope" "$inverse" "$rule" "$zone" >> "$SSH_TX_DIR/firewalld-undo" || return 1
+            fi
+            firewall-cmd "${args[@]}" "--$action-$rule" || return 1
+        done
     done
 }
 
