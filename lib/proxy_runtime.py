@@ -42,6 +42,7 @@ HOST = Path("etc/vpskit/host.json")
 TAILSCALE = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 RESCUE = ("127.0.0.0/8", "::1/128", *TAILSCALE)
 PORTS = ("sui_panel_port", "reality_port")
+DEFAULT_REALITY_PORT = 18475
 CONFIG_OPTIONS = {
     "firewall-mode": "firewall_mode",
     "ssh-allowlist": "ssh_allowlist", "sui-allowlist": "sui_admin_allowlist",
@@ -415,11 +416,18 @@ def ensure_instance(root, plan, *, extra_ports=(), gen_keys=False, mark_step=Non
         if any(k not in state for k in PORTS):
             used = used_ports(root, extra_ports) | {state.get(k) for k in PORTS}
             available = [p for p in range(plan["port_min"], plan["port_max"] + 1) if p not in used]
-            for key in PORTS:
-                if key not in state:
-                    if not available:
-                        raise ValueError("insufficient free ports")
-                    state[key] = available.pop(secrets.randbelow(len(available)))
+            if "reality_port" not in state:
+                if not available:
+                    raise ValueError("insufficient free ports")
+                if DEFAULT_REALITY_PORT in available:
+                    state["reality_port"] = DEFAULT_REALITY_PORT
+                    available.remove(DEFAULT_REALITY_PORT)
+                else:
+                    state["reality_port"] = available.pop(secrets.randbelow(len(available)))
+            if "sui_panel_port" not in state:
+                if not available:
+                    raise ValueError("insufficient free ports")
+                state["sui_panel_port"] = available.pop(secrets.randbelow(len(available)))
         if "sui_admin_password" not in state:
             state["sui_admin_password"] = secrets.token_urlsafe(18)
         if "reality_uuid" not in state:
@@ -440,6 +448,26 @@ def ensure_instance(root, plan, *, extra_ports=(), gen_keys=False, mark_step=Non
             _export(export, state, plan)
         return {**{k: state[k] for k in PORTS}, "steps_completed": steps,
                 "keys_ready": _validate_keys(state), "instance": str(root / STATE / "instance.json")}
+
+
+def set_reality_port(root, port, *, extra_ports=(), check_only=False):
+    if type(port) is not int or not 10000 <= port <= 60000 or port in (22, 2096, 41641):
+        raise ValueError("REALITY port must be between 10000 and 60000")
+    with _locked(root):
+        state = _load(root)
+        _validate_state(state, require_complete=True)
+        if port == state["sui_panel_port"]:
+            raise ValueError("REALITY port conflicts with S-UI panel port")
+        old_port = state["reality_port"]
+        if port == old_port:
+            return {"changed": False, "old_port": old_port, "reality_port": port}
+        used = used_ports(root, extra_ports) - {old_port}
+        if port in used:
+            raise ValueError(f"port {port} is already in use")
+        if not check_only:
+            state["reality_port"] = port
+            _save(root, state)
+        return {"changed": True, "old_port": old_port, "reality_port": port}
 
 
 def verify_sni(sni, fallbacks=(), timeout=5):
@@ -568,7 +596,7 @@ def _client_detail(api, row):
     return {**row, **records[0]}
 
 
-def _ensure_object(api, kind, desired):
+def _ensure_object(api, kind, desired, *, allow_port_update=False):
     key = "tag" if kind == "inbounds" else "name"
     for attempt in range(2):
         rows = api.records(kind)
@@ -584,6 +612,12 @@ def _ensure_object(api, kind, desired):
                         "inbounds": ("type", "enable", "listen", "listen_port", "tls_id"),
                         "clients": ("enable", "config", "inbounds")}[kind]
             if len(found) != 1 or not _matches(found[0], {k: desired[k] for k in required}):
+                if (kind == "inbounds" and allow_port_update and attempt == 0 and len(found) == 1
+                        and "listen_port" in found[0]
+                        and _matches(found[0], {k: desired[k] for k in required if k != "listen_port"})):
+                    updated = {**found[0], "listen_port": desired["listen_port"]}
+                    api.save("inbounds", updated, action="edit")
+                    continue
                 raise ValueError(f"conflicting S-UI {kind} record")
             if kind == "clients":
                 return
@@ -612,18 +646,18 @@ def _expected_sui_objects(plan, state):
     return tls, inbound, client
 
 
-def _provision_records(api, plan, state, remark):
+def _provision_records(api, plan, state, remark, *, update_reality_port=False):
     tls, inbound, client = _expected_sui_objects(plan, state)
     tls["server"]["reality"].update(handshake={"server": tls["server"]["server_name"], "server_port": 443},
                                     private_key=state["reality_private_key"], max_time_difference="1m")
     tls_id = _ensure_object(api, "tls", tls)
     inbound.update(listen="::", tls_id=tls_id, addrs=[], out_json={})
-    inbound_id = _ensure_object(api, "inbounds", inbound)
+    inbound_id = _ensure_object(api, "inbounds", inbound, allow_port_update=update_reality_port)
     client["config"]["vless"]["name"] = client["name"]
     client.update(inbounds=[inbound_id], links=[], volume=0, expiry=0,
                   desc="Managed by vps-init-kit proxy profile", group="proxy", remark=remark)
     _ensure_object(api, "clients", client)
-    if not api.running():
+    if update_reality_port or not api.running():
         api.request("restartSb", {})
         for _ in range(10):
             if api.running():
@@ -721,7 +755,7 @@ exec ./sui admin -username "$3" -password "$pw"
             time.sleep(0.5)
 
 
-def provision_sui(root, plan, *, host=None, base_url=None, configure_panel=False):
+def provision_sui(root, plan, *, host=None, base_url=None, configure_panel=False, update_reality_port=False):
     with _locked(root):
         state = _load(root)
         server = _server_name(host or state.get("server") or socket.gethostname())
@@ -735,7 +769,7 @@ def provision_sui(root, plan, *, host=None, base_url=None, configure_panel=False
             state["reality_private_key"], state["reality_public_key"] = api.keypair()
             _validate_keys(state)
             _save(root, state)
-        state["inbound_id"] = _provision_records(api, plan, state, remark)
+        state["inbound_id"] = _provision_records(api, plan, state, remark, update_reality_port=update_reality_port)
         state.update(server=server, config=_settings(plan))
         _save(root, state)
         delivery = _delivery(plan, state, server, remark)
@@ -1476,6 +1510,10 @@ def parser():
     instance.add_argument("--gen-keys", action="store_true", help="use OpenSSL instead of deferring to S-UI")
     instance.add_argument("--mark-step")
     instance.add_argument("--export-shell-safe", type=Path, help="private 0600 shell export")
+    set_port = command("set-reality-port", "validate or save a new REALITY port in instance state", config=False)
+    set_port.add_argument("--port", required=True, type=int, help="new REALITY port (10000–60000)")
+    set_port.add_argument("--used-ports", action="append", default=[], help="additional occupied ports, CSV")
+    set_port.add_argument("--check-only", action="store_true", help="check availability without saving")
     sni = command("verify-sni", "verify TLS 1.3 and ALPN", config=False)
     sni.add_argument("--sni", required=True)
     sni.add_argument("--fallbacks", default="")
@@ -1485,6 +1523,8 @@ def parser():
     provision.add_argument("--base-url", help="loopback test URL including panel path")
     provision.add_argument("--public-host", "--public-ip", "--server", "--host", help="client-facing DNS name or IP")
     provision.add_argument("--configure-panel", action="store_true", help="initialize fresh live panel settings and admin")
+    provision.add_argument("--update-reality-port", action="store_true",
+                           help="apply the saved REALITY port to the managed inbound and restart sing-box")
     command("firewall-plan", "print UFW and cloud ingress plans without changing host rules")
     ufw = command("check-ufw", "verify effective ingress rules from ufw status verbose")
     ufw.add_argument("--rules-tsv", type=Path, help="expected chain, port, protocol, CIDR and tag columns")
@@ -1519,6 +1559,8 @@ def main():
         result = validate_archive(root, args.archive)
     elif cmd == "verify-sni":
         result = verify_sni(args.sni, _list(args.fallbacks), args.timeout)
+    elif cmd == "set-reality-port":
+        result = set_reality_port(root, args.port, extra_ports=args.used_ports, check_only=args.check_only)
     else:
         state = {}
         if cmd == "verify-host":
@@ -1543,7 +1585,7 @@ def main():
             result = render_compose(root, plan, state)
         elif cmd == "provision-sui":
             result = provision_sui(root, plan, host=args.public_host, base_url=args.base_url,
-                                   configure_panel=args.configure_panel)
+                                   configure_panel=args.configure_panel, update_reality_port=args.update_reality_port)
         elif cmd == "firewall-plan":
             result = firewall_plan(plan, state)
         elif cmd == "check-ufw":

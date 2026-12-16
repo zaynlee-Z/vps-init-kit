@@ -150,6 +150,10 @@ sudo vpskit --stacks enable 06-filebrowser
 
 适用于 Debian 12（2C2G）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 512 MB Swap，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，默认不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec；可选开启下述独立 Host-Guard。
 
+新部署默认使用 **18475/tcp** 作为 REALITY 端口，多台临时 VPS 可共用同一云安全组模板，无需开放大范围端口；S-UI 面板端口仍随机生成。如果默认端口已被占用，REALITY 端口会改用随机可用端口。
+
+部署后可通过交互工具箱 `sudo vpskit` → `[p]` 临时代理管理 → `[14] 修改 REALITY 端口`，或执行 `sudo vpskit --proxy set-reality-port <端口>` 修改。操作会自动备份、更新 S-UI 和交付链接、同步防火墙或 Host-Guard，失败时自动回滚；使用云安全组时还需同步修改云端规则。
+
 #### 首次交互式部署
 
 ```bash

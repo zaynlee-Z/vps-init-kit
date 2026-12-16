@@ -301,10 +301,52 @@ class InstanceTests(ProxySandbox):
             occupied = proxy.used_ports(self.root, ["10000,10005"])
             proxy.ensure_instance(self.root, self.plan, extra_ports=["10000,10005"])
         self.assertTrue({22, 41641, 2096, *range(10000, 10006)} <= occupied)
-        self.assertEqual(random.call_count, 2)
+        self.assertEqual(random.call_count, 1)
         state = self.state()
-        self.assertEqual((state["sui_panel_port"], state["reality_port"]), (10006, 10007))
+        self.assertEqual((state["sui_panel_port"], state["reality_port"]), (10006, 18475))
         self.assertTrue(all(10000 <= state[k] <= 60000 and state[k] not in occupied for k in proxy.PORTS))
+
+    def test_occupied_default_reality_port_falls_back_to_random(self):
+        self.file("srv/ops/ports.env", "EXISTING_PORT=10001\n")
+        self.file("etc/ssh/sshd_config.d/custom.conf", "Port 10002\nPort=10003\n")
+        raw = b"tcp LISTEN 0 128 0.0.0.0:10004 0.0.0.0:*\n"
+        extra = ["10000,10005,18475"]
+        with mock.patch.object(proxy, "_run", return_value=raw), \
+                mock.patch.object(proxy.secrets, "randbelow", return_value=0) as random:
+            occupied = proxy.used_ports(self.root, extra)
+            proxy.ensure_instance(self.root, self.plan, extra_ports=extra)
+        state = self.state()
+        self.assertEqual(random.call_count, 2)
+        self.assertEqual((state["reality_port"], state["sui_panel_port"]), (10006, 10007))
+        self.assertTrue(all(state[k] not in occupied for k in proxy.PORTS))
+
+    def test_set_reality_port_python_and_cli_validation(self):
+        original = self.ensure()
+        path = self.root / proxy.STATE / "instance.json"
+        raw = path.read_bytes()
+        with mock.patch.object(proxy, "used_ports", return_value={28444}):
+            self.assertTrue(proxy.set_reality_port(self.root, 28443, check_only=True)["changed"])
+            self.assertEqual(path.read_bytes(), raw)
+            for port in (9999, 60001, original["sui_panel_port"], 28444):
+                with self.subTest(api="python", port=port), self.assertRaises(ValueError):
+                    proxy.set_reality_port(self.root, port)
+            self.assertFalse(proxy.set_reality_port(self.root, original["reality_port"])["changed"])
+        self.assertEqual(path.read_bytes(), raw)
+        checked = self.cli("set-reality-port", "--port", 28443, "--check-only")
+        self.assertTrue(json.loads(checked.stdout)["changed"])
+        self.assertEqual(path.read_bytes(), raw)
+        for port in (9999, 60001, original["sui_panel_port"], 28444):
+            with self.subTest(api="cli", port=port):
+                self.cli("set-reality-port", "--port", port, "--used-ports", "28444", ok=False)
+                self.assertEqual(path.read_bytes(), raw)
+        changed = self.cli("set-reality-port", "--port", 28443)
+        self.assertTrue(json.loads(changed.stdout)["changed"])
+        self.assertEqual(self.state(), original | {"reality_port": 28443})
+        same = self.cli("set-reality-port", "--port", 28443)
+        self.assertFalse(json.loads(same.stdout)["changed"])
+        with mock.patch.object(proxy, "used_ports", return_value=set()):
+            self.assertTrue(proxy.set_reality_port(self.root, 28445)["changed"])
+        self.assertEqual(self.state(), original | {"reality_port": 28445})
 
     def test_cli_instance_reruns_never_regenerate_and_checkpoints_are_idempotent(self):
         first = self.cli("ensure-instance", "--gen-keys", "--mark-step", "clean_base")
@@ -381,14 +423,22 @@ def official_sui_server():
                 return self.reply(None, login=True)
             if self.headers.get("Cookie") != "session=offline":
                 return self.reject("missing session")
+            if self.path == "/app/api/restartSb":
+                return self.reply(None)
             if self.path != "/app/api/save" or set(form) != {"object", "action", "data"}:
                 return self.reject("unknown POST")
             kind, action = form["object"][0], form["action"][0]
-            if kind not in records or action != "new":
+            if kind not in records or action not in ("new", "edit"):
                 return self.reject("unexpected edit or object")
             data = json.loads(form["data"][0])
-            data["id"] = len(records[kind]) + 1
-            records[kind].append(data)
+            if action == "edit":
+                matches = [i for i, row in enumerate(records[kind]) if row["id"] == data.get("id")]
+                if kind != "inbounds" or len(matches) != 1:
+                    return self.reject("invalid edit")
+                records[kind][matches[0]] = data
+            else:
+                data["id"] = len(records[kind]) + 1
+                records[kind].append(data)
             saves.append((kind, copy.deepcopy(data)))
             self.reply(data["id"])
 
@@ -502,6 +552,31 @@ class SuiAPITests(ProxySandbox):
                 self.assertEqual(requests.count(("GET", "/app/api/keypairs?k=reality")), 1)
                 self.assertEqual(requests.count(("POST", "/app/api/login")), 2)
                 self.assertEqual(errors, [])
+
+    def test_reality_port_update_edits_inbound_and_delivery(self):
+        original = self.ensure()
+        with official_sui_server() as (url, rows, saves, requests, errors):
+            proxy.provision_sui(self.root, self.plan, host="198.51.100.1", base_url=url)
+            previous = copy.deepcopy(rows)
+            self.cli("set-reality-port", "--port", 28443)
+            with self.assertRaisesRegex(ValueError, "conflicting S-UI inbounds"):
+                proxy.provision_sui(self.root, self.plan, host="198.51.100.1", base_url=url)
+            self.assertEqual(rows, previous)
+            proxy.provision_sui(self.root, self.plan, host="198.51.100.1", base_url=url,
+                                update_reality_port=True)
+            self.assertTrue(rows["inbounds"][0]["tag"].startswith("vpskit-"))
+            self.assertEqual(rows["inbounds"][0], previous["inbounds"][0] | {"listen_port": 28443})
+            self.assertEqual(rows["tls"], previous["tls"])
+            self.assertEqual(rows["clients"], previous["clients"])
+            self.assertEqual(len(saves), 4)
+            self.assertEqual(saves[-1], ("inbounds", rows["inbounds"][0]))
+            self.assertIn(("POST", "/app/api/restartSb"), requests)
+            for key in (*SECRET_FIELDS, "reality_public_key", "reality_short_id", "sui_panel_port"):
+                self.assertEqual(self.state()[key], original[key])
+            delivery = json.loads((self.root / proxy.STATE / "delivery.json").read_text())
+            self.assertEqual(urlsplit(delivery["vless_uri"]).port, 28443)
+            self.assertIn(delivery["vless_uri"], (self.root / proxy.STATE / "delivery.txt").read_text())
+            self.assertEqual(errors, [])
 
     def test_conflicting_existing_client_is_not_overwritten(self):
         self.ensure()
@@ -1758,6 +1833,81 @@ proxy_command "$ACTION" "$ARG"
         self.assertEqual(stat.S_IMODE(archives[0].stat().st_mode), 0o600)
         with tarfile.open(archives[0]) as tar:
             self.assertEqual(tar.extractfile(str(proxy.ARCHIVE_DB)).read(), original_db)
+
+
+class RealityPortToolboxTests(ProxySandbox):
+    def setUp(self):
+        super().setUp()
+        self.original = self.ensure()
+
+    def test_cli_parser_and_profile_rejects_custom_port(self):
+        self.shell(r'''
+parse_args --proxy set-reality-port 28443
+[[ "$ACTION_MODE" == proxy && "$PROXY_ACTION" == set-reality-port && "$PROXY_ACTION_ARG" == 28443 ]]
+''')
+        result = self.shell('parse_args --profile apply proxy --reality-port 28443', ok=False)
+        self.assertIn('--reality-port', result.stdout + result.stderr)
+
+    def test_toolbox_menu_prompts_confirms_and_dispatches(self):
+        result = self.shell(r'''
+ui_screen_header() { :; }
+cap_enabled() { return 1; }
+prompt_input() {
+    record "prompt $1"
+    local answer; read -r answer
+    printf -v "$3" '%s' "$answer"
+}
+prompt_confirm_yes() { record "confirm $1"; return 0; }
+proxy_command() { record "dispatch $*"; }
+proxy_manage_menu
+''', stdin="14\n28443\n0\n")
+        self.assertIn('[14] 修改 REALITY 端口', result.stdout)
+        calls = self.calls()
+        self.assertTrue(any('请输入新的 REALITY 端口' in call for call in calls))
+        self.assertTrue(any(call.startswith('confirm ') and '28443/tcp' in call for call in calls))
+        self.assertIn('dispatch set-reality-port 28443', calls)
+
+    def test_port_change_lifecycle_and_rollback(self):
+        for mode in ("host-ufw", "cloud-sg"):
+            for failure in ("", "provision"):
+                with self.subTest(mode=mode, failure=failure):
+                    (self.root / "calls").unlink(missing_ok=True)
+                    (self.root / proxy.STATE / "instance.json").write_text(json.dumps(self.original))
+                    self.shell(r'''
+_proxy_lock() { :; }
+_proxy_backup() { record backup; printf '%s\n' "$T/backup.tar.gz"; }
+_proxy_restore() { record "restore $*"; }
+_proxy_firewall_mode() { printf '%s\n' "$MODE"; }
+cap_enabled() { [[ "$1" == host_guard ]]; }
+_proxy_compose() { record "compose $*"; }
+_proxy_wait_sui() { record health; }
+_proxy_firewall() { record firewall; }
+_proxy_configure_guard_ufw() { record "guard $*"; }
+proxy_verify_and_report() { record verify; }
+_proxy_rt() {
+    record "runtime $*"
+    if [[ "$1" == provision-sui ]]; then
+        [[ "$FAIL_AT" != provision ]]
+    else
+        python3 -B "$VPSKIT_ROOT/lib/proxy_runtime.py" "$@"
+    fi
+}
+proxy_command set-reality-port 28443
+''', MODE=mode, FAIL_AT=failure, ok=not failure)
+                    calls = self.calls()
+                    self.assertIn('backup', calls)
+                    self.assertTrue(any('set-reality-port' in c and '--check-only' in c for c in calls))
+                    self.assertTrue(any('render-compose' in c for c in calls))
+                    self.assertIn('compose up -d --force-recreate', calls)
+                    self.assertTrue(any('provision-sui' in c and '--update-reality-port' in c for c in calls))
+                    if failure:
+                        self.assertIn('restore ' + str(self.root / 'backup.tar.gz'), calls)
+                        self.assertNotIn('verify', calls)
+                    else:
+                        self.assertFalse(any(c.startswith('restore ') for c in calls))
+                        self.assertIn('verify', calls)
+                        self.assertIn('firewall' if mode == 'host-ufw' else
+                                      f"guard cloud-sg {self.original['sui_panel_port']} 28443", calls)
 
 
 class StandaloneProxyTests(ProxySandbox):

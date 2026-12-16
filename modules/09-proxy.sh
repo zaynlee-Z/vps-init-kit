@@ -892,6 +892,51 @@ PY
     log_ok "S-UI 已升级，面板健康检查及 sing-box 运行状态正常。"
 )
 
+_proxy_set_reality_port() (
+    local new_port="$1" old_port fw_mode panel_port archive committed=false
+    [[ "$new_port" =~ ^[0-9]+$ ]] && (( new_port >= 10000 && new_port <= 60000 )) || {
+        log_err "REALITY 端口须为 10000–60000 的整数。"
+        return 1
+    }
+    old_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
+    if [[ "$new_port" == "$old_port" ]]; then
+        log_info "REALITY 端口已是 ${new_port}/tcp，无需变更。"
+        return 0
+    fi
+    # Reject conflicts before the backup briefly stops S-UI.
+    _proxy_rt set-reality-port --root "$root" --port "$new_port" --check-only >/dev/null || return 1
+    _proxy_rt parse-config --root "$root" --plan "$state/instance.json" > "$plan" || return 1
+    fw_mode="$(_proxy_firewall_mode "$plan")" || return 1
+    panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
+    archive="$(_proxy_backup)" || return 1
+    printf '变更前备份（0600）  %s\n' "$archive"
+    _proxy_set_port_exit() {
+        local rc=$?
+        trap - EXIT INT TERM HUP
+        if [[ "$committed" != true ]]; then
+            log_warn "REALITY 端口变更未完成，正在从备份恢复原端口、Compose、数据库与防火墙。"
+            _proxy_restore "$archive" || exit 1
+        fi
+        exit "$rc"
+    }
+    trap _proxy_set_port_exit EXIT
+    trap 'exit 130' INT TERM HUP
+    _proxy_rt set-reality-port --root "$root" --port "$new_port" >/dev/null || return 1
+    _proxy_rt render-compose --root "$root" --plan "$plan" >/dev/null || return 1
+    _proxy_compose up -d --force-recreate && _proxy_wait_sui || return 1
+    _proxy_rt provision-sui --root "$root" --plan "$plan" --update-reality-port >/dev/null || return 1
+    if [[ "$fw_mode" != cloud-sg ]]; then
+        _proxy_firewall || return 1
+    else
+        if cap_enabled host_guard; then
+            _proxy_configure_guard_ufw cloud-sg "$panel_port" "$new_port" || return 1
+        fi
+        log_info "请同步在云安全组放行新的 REALITY 端口 ${new_port}/tcp（并移除旧端口 ${old_port}/tcp）。"
+    fi
+    committed=true
+    log_ok "REALITY 端口已从 ${old_port}/tcp 更新为 ${new_port}/tcp，已同步更新交付文件与节点配置。"
+)
+
 proxy_command() (
     set -o pipefail
     local root="${VPSKIT_HOST_ROOT:-/}" action="${1:-status}" arg="${2:-}" proxy_lock_fd
@@ -922,7 +967,7 @@ proxy_command() (
             return ;;
         verify) proxy_verify_and_report; return ;;
         report) _proxy_report; return ;;
-        sync-firewall|enable-guard|backup|restore|upgrade|uninstall) ;;
+        sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall) ;;
         *) log_err "未知代理操作：$action"; return 1 ;;
     esac
     require_root || return 1
@@ -956,6 +1001,9 @@ proxy_command() (
             log_info "即将同步代理防火墙，以下为有效白名单（caller_covered 表示当前 SSH 来源是否已覆盖）："
             _proxy_preview "$(firewall_detect_caller_ip)" sync < "$plan" || return 1
             _proxy_sync ;;
+        set-reality-port)
+            [[ -n "$arg" ]] || { log_err "请指定新的 REALITY 端口（10000–60000）。"; return 1; }
+            _proxy_set_reality_port "$arg" && proxy_verify_and_report ;;
         backup)
             archive="$(_proxy_backup "$arg")" || return 1
             printf '代理备份（0600）  %s\n' "$archive" ;;
@@ -1012,6 +1060,7 @@ proxy_manage_menu() {
         else
             echo '  [13] 开启独立安全防护 (Host-Guard，无 Web 面板)'
         fi
+        echo '  [14] 修改 REALITY 端口'
         echo '  [0] 返回'
         prompt_input "请选择操作" "0" choice || return 1
         case "$choice" in
@@ -1036,6 +1085,13 @@ proxy_manage_menu() {
                     run_module_edge_menu
                 elif prompt_confirm_yes "开启独立 Host-Guard 防护（复用现有 nftables + Fail2ban 规则，不安装 Web 面板）"; then
                     if proxy_command enable-guard; then vpskit_load_capabilities || true; fi
+                fi ;;
+            14) local cur_port
+                cur_port="$(_proxy_field reality_port "${VPSKIT_HOST_ROOT:-/}/etc/vpskit/proxy/instance.json" 2>/dev/null || true)"
+                if [[ -n "$cur_port" ]]; then printf '当前 REALITY 端口：%s/tcp\n' "$cur_port"; fi
+                prompt_input "请输入新的 REALITY 端口（10000–60000，留空取消）" "" arg
+                if [[ -n "$arg" ]] && prompt_confirm_yes "将 REALITY 端口修改为 ${arg}/tcp（自动备份并同步防火墙）"; then
+                    proxy_command set-reality-port "$arg"
                 fi ;;
             *) log_warn "无效选项。" ;;
         esac || log_warn "操作已取消或未完成。"

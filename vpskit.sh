@@ -157,9 +157,11 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
   --profile plan proxy | --profile apply proxy
                                               预览或部署临时代理 S-UI VLESS + REALITY + Vision
-  --proxy <init-config|status|verify|report|sync-firewall|enable-guard|backup|restore|upgrade|uninstall>
+  --proxy <init-config|status|verify|report|sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall>
                                               生成配置、查看状态、核验或维护临时代理
                                               init-config 和 backup 可选输出路径，restore 接收备份路径
+                                              set-reality-port <PORT> 修改已部署的 REALITY 端口
+                                              新部署默认 18475/tcp，可通过工具箱 [p] -> [14] 或 --proxy set-reality-port <PORT> 修改
   --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
   --edge-init [--root DIR] [--wan IFACE]     按 host.json 探测拓扑，初始化独立 Guard 或 Web-Edge
                                               EL 9/10 独立 Guard 使用 firewalld 与内核拒绝日志
@@ -364,7 +366,7 @@ parse_args() {
                 PROXY_ACTION_ARG=""
                 shift 2
                 case "$PROXY_ACTION" in
-                    init-config|backup|restore)
+                    init-config|backup|restore|set-reality-port)
                         if [[ -n "${1:-}" && "$1" != -* ]]; then
                             PROXY_ACTION_ARG="$1"
                             shift
