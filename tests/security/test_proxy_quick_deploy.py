@@ -30,6 +30,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lib"))
+import edge_runtime as runtime
+import guard_engine as guard
 import host_manifest as host
 import proxy_runtime as proxy
 
@@ -2561,6 +2563,84 @@ esac
 class ProxyHostGuardTests(ProxySandbox):
     def declare(self):
         host.write_manifest(self.root, host.expand_profile("proxy", with_guard=True))
+
+    def test_publish_guard_requires_only_debian_12_nft_features(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        edge.paths.prepare()
+        runtime.atomic(edge.topology, guard.GuardConfig.discover(None, ["eth0"], offline=True))
+        features = {"nft -j": True, "fib daddr type local": True, "auto-merge": True,
+                    "timeout": True, "destroy element": False}
+        with (mock.patch.object(guard, "probe_nft_features", return_value=features),
+              mock.patch.object(runtime, "table_exists", return_value=False),
+              mock.patch.object(edge, "ssh_rescue", return_value=""),
+              mock.patch.object(edge, "_fail2ban_overlay", return_value={}),
+              mock.patch.object(edge, "_nft") as nft,
+              mock.patch.object(edge, "_preflight_upgrade") as preflight,
+              mock.patch("builtins.print")):
+            edge.publish_guard(preview=True)
+            self.assertTrue(nft.call_args.kwargs["check"])
+            for name in ("nft -j", "fib daddr type local", "auto-merge", "timeout"):
+                with self.subTest(feature=name), mock.patch.dict(features, {name: False}):
+                    with self.assertRaisesRegex(ValueError, f"不支持 {name}"):
+                        edge.publish_guard(preview=True)
+            preflight.assert_called_once()
+            nft.assert_called_once()
+
+    def test_write_ticket_falls_back_to_delete_then_add_on_debian_12(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        edge.state.mkdir(mode=0o700, parents=True)
+        addr = "192.0.2.7"
+        destroy = f"destroy element inet vpskit_edge f2b_ssh_v4 {{ {addr} }}\n"
+        delete = f"delete element inet vpskit_edge f2b_ssh_v4 {{ {addr} }}\n"
+        add = f"add element inet vpskit_edge f2b_ssh_v4 {{ {addr} timeout 60s }}\n"
+        command = ("nft", "-f", "-")
+        ok = subprocess.CompletedProcess(command, 0, "", "")
+        unsupported = subprocess.CompletedProcess(command, 1, "", f"Error: syntax error, unexpected element\n{destroy}")
+        absent = subprocess.CompletedProcess(command, 1, "", "Error: Could not process rule: No such file or directory")
+        for results, batches in (([unsupported, absent, ok], [destroy + add, delete, add]),
+                                 ([ok], [destroy + add])):
+            with mock.patch.object(runtime.subprocess, "run", side_effect=results) as run:
+                edge.write_ticket("ssh", addr, {f"ssh/{addr}": 160}, 100, protected=[])
+                self.assertEqual([call.args[0] for call in run.call_args_list], [command] * len(batches))
+                self.assertEqual([call.kwargs["input"] for call in run.call_args_list], [batch + "\n" for batch in batches])
+
+    def test_unban_deletes_elements_individually_on_debian_12(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        rows = [{"kind": "ssh", "ip": "192.0.2.7"}, {"kind": "recidive", "ip": "2001:db8::7"}]
+        elements = ["inet vpskit_edge f2b_ssh_v4 { 192.0.2.7 }\n",
+                    "inet vpskit_edge f2b_recidive_v6 { 2001:db8::7 }\n"]
+        expected = [mock.call("".join(f"destroy element {element}" for element in elements)),
+                    *(mock.call(f"delete element {element}") for element in elements)]
+        unsupported = RuntimeError("destroy element: Syntax error")
+        absent = RuntimeError("ENOENT")
+        denied = RuntimeError("Operation not permitted")
+        with (mock.patch.object(runtime, "run", return_value=""),
+              mock.patch.object(edge, "bans", return_value=rows),
+              mock.patch.object(edge, "_nft", side_effect=[unsupported, absent, None]) as nft):
+            edge.unban("all")
+            self.assertEqual(nft.call_args_list, expected)
+
+            nft.reset_mock(side_effect=True)
+            nft.side_effect = [unsupported, absent, denied]
+            with self.assertRaisesRegex(RuntimeError, "Operation not permitted"):
+                edge.unban("all")
+            self.assertEqual(nft.call_args_list, expected)
+
+    def test_destroy_table_deletes_only_an_existing_table_on_debian_12(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        destroy = mock.call("nft", "destroy", "table", "inet", "vpskit_edge")
+        delete = mock.call("nft", "delete", "table", "inet", "vpskit_edge")
+        for exists in (True, False):
+            with (self.subTest(exists=exists),
+                  mock.patch.object(runtime, "run", side_effect=[RuntimeError("destroy table: unexpected table"), ""]) as run,
+                  mock.patch.object(runtime, "table_exists", return_value=exists) as table_exists):
+                edge._destroy_table()
+                table_exists.assert_called_once_with()
+                self.assertEqual(run.call_args_list, [destroy, delete] if exists else [destroy])
 
     def test_manifest_defaults_guard_and_cli_plan_write(self):
         default = host.expand_profile("proxy")

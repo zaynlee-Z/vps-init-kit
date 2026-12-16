@@ -168,6 +168,17 @@ def ticket_covers(actual, expected):
     return actual == -1 or expected != -1 and actual >= expected - 2
 
 
+def _nft_destroy_unsupported(exc):
+    message = str(exc).lower()
+    return (("destroy" in message and ("syntax error" in message or "unexpected" in message))
+            or "operation not supported" in message or "eopnotsupp" in message)
+
+
+def _nft_missing_element(exc):
+    message = str(exc).lower()
+    return any(detail in message for detail in ("no such file or directory", "element does not exist", "enoent"))
+
+
 def run(*args, data=None, timeout=90):
     try:
         p = subprocess.run(
@@ -182,7 +193,16 @@ def run(*args, data=None, timeout=90):
         raise RuntimeError(f"{args[0]} {args[1]} timed out") from None
     # nginx -T and Fail2ban diagnostics can contain credentials. Never echo stdout/stderr.
     if p.returncode:
-        raise RuntimeError(f"{args[0]} {args[1]} failed ({p.returncode})")
+        message = f"{args[0]} {args[1]} failed ({p.returncode})"
+        if args[0] == "nft":
+            # Preserve the error categories needed by the compatibility fallback.
+            batch = data or ""
+            destroy = args[1] == "destroy" or batch.startswith("destroy element ")
+            if destroy and _nft_destroy_unsupported(p.stderr):
+                message += ": destroy operation not supported"
+            elif batch.startswith("delete element ") and _nft_missing_element(p.stderr):
+                message += ": element does not exist"
+        raise RuntimeError(message)
     return p.stdout
 
 
@@ -499,6 +519,31 @@ class Edge:
         else:
             nft(batch)
 
+    def _destroy_table(self):
+        try:
+            run("nft", "destroy", "table", "inet", "vpskit_edge")
+        except RuntimeError as exc:
+            if not _nft_destroy_unsupported(exc):
+                raise
+            if table_exists():
+                run("nft", "delete", "table", "inet", "vpskit_edge")
+
+    def _replace_elements(self, removals, add_batch=""):
+        batch = "".join(f"destroy element {TABLE} {name} {{ {addr} }}\n" for name, addr in removals) + add_batch
+        try:
+            self._nft(batch)
+        except RuntimeError as exc:
+            if not _nft_destroy_unsupported(exc):
+                raise
+            for name, addr in removals:
+                try:
+                    self._nft(f"delete element {TABLE} {name} {{ {addr} }}\n")
+                except RuntimeError as del_exc:
+                    if not _nft_missing_element(del_exc):
+                        raise
+            if add_batch:
+                self._nft(add_batch)
+
     def _policy_path(self, name):
         return (self.sources if name.startswith("source-") else self.ops) / name
 
@@ -748,7 +793,8 @@ class Edge:
         require(not existing or (self.state / "enabled").exists() or (self.state / "restoring").exists(),
                 "existing table without ownership marker")
         if not self.offline:
-            missing = [name for name, ok in guard.probe_nft_features(run).items() if not ok]
+            features = guard.probe_nft_features(run)
+            missing = [name for name in guard.REQUIRED_NFT_FEATURES if not features.get(name)]
             require(not missing, "nft 不支持 " + ", ".join(missing) + "，请先升级 nftables 和内核")
         delta = guard.online_delta(rules, self.kernel_sets()) if existing else rules
         overlay = publisher._fail2ban_overlay(update_cache=False, candidate=candidate)
@@ -864,7 +910,7 @@ class Edge:
             if force:
                 if run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
                     run("systemctl", "stop", guard.SERVICE)
-                run("nft", "destroy", "table", "inet", "vpskit_edge")
+                self._destroy_table()
             elif table_exists():
                 require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
                         "refusing to remove unowned table")
@@ -908,7 +954,7 @@ class Edge:
                 stop("disable", "--now", timer)
                 stop("stop", timer.removesuffix(".timer") + ".service")
             stop("disable", "--now", guard.SERVICE)
-            run("nft", "destroy", "table", "inet", "vpskit_edge")
+            self._destroy_table()
         if self.standalone:
             self._clear_guard_state(clear_tickets=True, emergency=True)
             manifest = self.state / "backup-manifest.json"
@@ -2998,14 +3044,14 @@ http {
         deadlines.extend(residual)
         expiry = -1 if -1 in deadlines else max(deadlines)
         name = f"f2b_{kind}_v{ip.ip_address(addr).version}"
-        batch = f"destroy element {TABLE} {name} {{ {addr} }}\n"
+        add_batch = ""
         if expiry == -1 or expiry > now:
             if protected is None and (self.standalone or residual):
                 protected = self._ticket_protected(self.conf())
             if protected is None or not in_networks(peer_address(addr), protected):
                 ttl = "" if expiry == -1 else f" timeout {expiry - now}s"
-                batch += f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
-        self._nft(batch)
+                add_batch = f"add element {TABLE} {name} {{ {addr}{ttl} }}\n"
+        self._replace_elements([(name, addr)], add_batch)
 
     def replay_legacy(self, previous=(), *, resolve_ddns=True):
         with lock(self.state / "tickets.lock"):
@@ -3142,13 +3188,13 @@ http {
                     transfer["bans"] = [r for r in transfer["bans"] if addr is not None and r["ip"] != addr]
                     transfer.setdefault("released", []).extend(released)
                     atomic(path, transfer)
-            batch = []
+            removals = []
             for r in rows:
                 if addr is None or addr == r["ip"]:
                     name = f"f2b_{r['kind']}_v{ip.ip_address(r['ip']).version}"
-                    batch.append(f"destroy element {TABLE} {name} {{ {r['ip']} }}\n")
-            if batch:
-                self._nft("".join(batch))
+                    removals.append((name, r["ip"]))
+            if removals:
+                self._replace_elements(removals)
             if transfer is not None:
                 require(not any(addr is None or r["ip"] == addr for r in self.bans()),
                         "rollback unban: kernel readback still contains the released address")
@@ -3571,7 +3617,8 @@ http {
                 finish(updated)
             return
         if self.standalone:
-            missing = [name for name, ok in guard.probe_nft_features(run).items() if not ok]
+            features = guard.probe_nft_features(run)
+            missing = [name for name in guard.REQUIRED_NFT_FEATURES if not features.get(name)]
             require(not missing, "缺少 nft 功能 " + ", ".join(missing))
             require(not self._web_policy_pending(),
                     "请先启动 npmplus、核验日志并准备 Country.mmdb，再执行 --edge-migrate --commit")
@@ -3954,7 +4001,7 @@ http {
         step(detach_shield_origin)
         step(lambda: run("systemctl", "disable", "--now", "vpskit-edge-nft.service"))
         if force:
-            run("nft", "destroy", "table", "inet", "vpskit_edge")
+            self._destroy_table()
         elif table_exists():
             self._nft("delete table " + TABLE)
         (self.state / "enabled").unlink(missing_ok=True)

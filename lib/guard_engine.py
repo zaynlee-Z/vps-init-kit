@@ -36,6 +36,7 @@ UFW_JAILS = {name: kind for name, kind in JAILS.items() if not name.startswith("
 HOST_KINDS = ("ssh", "portscan", "recidive")
 TIMERS = ("vpskit-whitelist-sync.timer", "vpskit-drop-sync.timer", "vpskit-blacklist-auto.timer")
 FEATURES = ("drop", "blacklist", "whitelist", "portscan", "recidive", "auto_blacklist")
+REQUIRED_NFT_FEATURES = ("nft -j", "fib daddr type local", "auto-merge", "timeout")
 POLICIES = ("guard.json", "source-whitelist.conf", "source-blacklist.conf")
 SERVICE = "vpskit-edge-nft.service"
 TRAP_PORTS = {21, 22, 23, 25, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017}
