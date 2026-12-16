@@ -86,6 +86,11 @@ def check_elf(source, arch, kind):
     source.seek(0)
 
 
+def expected_library_pattern(names, arch):
+    stems = "|".join(map(re.escape, sorted(names)))
+    return re.compile(rf"(?:{stems})(?:[-_]v?[0-9][a-zA-Z0-9.+-]*)?(?:[-_]linux[-_]{re.escape(arch)})?\.so")
+
+
 def unpack_plugin(path, output, expected, arch):
     with ZipFile(path) as archive:
         libraries = [member for member in archive.infolist()
@@ -95,7 +100,9 @@ def unpack_plugin(path, output, expected, arch):
         member = libraries[0]
         name = PurePosixPath(member.filename)
         mode = stat.S_IFMT(member.external_attr >> 16)
-        if (name.name not in expected or member.is_dir() or name.is_absolute() or ".." in name.parts
+        matched = (bool(expected.fullmatch(name.name)) if isinstance(expected, re.Pattern)
+                   else name.name in expected)
+        if (not matched or member.is_dir() or name.is_absolute() or ".." in name.parts
                 or "\\" in member.filename or mode not in (0, stat.S_IFREG)):
             raise ValueError(f"{path.name}: unexpected .so filename or type")
         # Only the approved member is read. Archive paths never become filesystem paths.
@@ -123,7 +130,7 @@ def stage_releases(staging, arch):
         checksums = b"\n".join(curl(assets[key]) for key in ("SHA256SUMS", "checksums.txt") if key in assets)
         path = staging / name
         download_verified(assets, name, checksums, path)
-        expected = {f"{stem}.so" for stem in (*names, *(f"{n}_linux_{arch}" for n in names), name[:-4])}
+        expected = expected_library_pattern(names, arch)
         unpack_plugin(path, staging / f"{plugin}.so", expected, arch)
         path.unlink()
         if plugin == "cpa-session-archive":

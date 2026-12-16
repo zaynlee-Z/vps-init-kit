@@ -228,6 +228,19 @@ class CPAPluginTests(unittest.TestCase):
         archive.write_bytes(zip_libraries(("out/keeper.so", elf(183))))
         cpa.unpack_plugin(archive, output, {"keeper.so"}, "arm64")
         self.assertEqual(output.read_bytes(), elf(183))
+        output.unlink()
+
+        pattern = cpa.expected_library_pattern({"lamplighter", "cpa-plugin-lamplighter"}, "amd64")
+        for valid_name in ("lamplighter-v0.8.8.so", "lamplighter_0.8.8_linux_amd64.so"):
+            archive.write_bytes(zip_libraries((valid_name, elf())))
+            cpa.unpack_plugin(archive, output, pattern, "amd64")
+            self.assertEqual(output.read_bytes(), elf())
+            output.unlink()
+        for invalid_name in ("lamplighter-evil.so", "other-v0.8.8.so"):
+            archive.write_bytes(zip_libraries((invalid_name, elf())))
+            with self.assertRaises(ValueError):
+                cpa.unpack_plugin(archive, output, pattern, "amd64")
+            output.unlink(missing_ok=True)
 
     def sync(self, *, bad_collector=False, bad_digest=False, missing_collector=False):
         responses = {}
