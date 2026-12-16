@@ -369,7 +369,7 @@ parse_args() {
                             PROXY_ACTION_ARG="$1"
                             shift
                         fi ;;
-                    status|verify|report|sync-firewall|upgrade|uninstall) ;;
+                    status|verify|report|sync-firewall|enable-guard|upgrade|uninstall) ;;
                     *) die "未知 --proxy 子命令: $PROXY_ACTION（请使用 --help 查看支持的选项）" ;;
                 esac
                 ;;

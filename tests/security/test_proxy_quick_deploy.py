@@ -2531,6 +2531,23 @@ _proxy_configure_guard_ufw cloud-sg 20001 20002
         self.assertEqual(self.calls(), ["ufw status verbose", "ufw logging low"])
         self.assertEqual((self.root / "ufw-state.json").read_text(), original)
 
+    def test_enable_guard_cli_updates_host_manifest(self):
+        self.ensure()
+        host.write_manifest(self.root, host.expand_profile("proxy"))
+
+        result = self.shell("main --proxy enable-guard")
+        self.assertNotIn("未知 --proxy 子命令", result.stdout + result.stderr)
+        self.assertIn("独立 Host-Guard 已启用", result.stdout)
+        data = json.loads((self.root / proxy.HOST).read_text())
+        self.assertIs(data["capabilities"]["host_guard"], True)
+        self.assertIs(data["capabilities"]["fail2ban"], True)
+        self.assertEqual(data["guard_layout"], "standalone")
+
+        self.shell(r'''
+parse_args --proxy enable-guard
+[[ "$ACTION_MODE" == proxy && "$PROXY_ACTION" == enable-guard && -z "$PROXY_ACTION_ARG" ]]
+''')
+
     def test_enable_guard_unlocks_only_guard_menus(self):
         self.ensure()
         host.write_manifest(self.root, host.expand_profile("proxy"))
