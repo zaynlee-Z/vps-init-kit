@@ -51,6 +51,16 @@ def validate_manifest(data):
     if (not isinstance(stacks, list) or any(s not in STACKS for s in stacks)
             or len(set(stacks)) != len(stacks)):
         raise ValueError("invalid or duplicate stack")
+    if data["profile"] == "proxy":
+        excluded = ("srv", "web_edge", "geoip", "shield", "komari_server")
+        layout = data["guard_layout"]
+        valid_guard = (
+            (not caps["host_guard"] and layout == "none")
+            or (caps["host_guard"] and caps["fail2ban"] and layout == "standalone")
+        )
+        if (not all(caps[k] for k in PROXY_REQUIRED) or any(caps[k] for k in excluded)
+                or stacks or not valid_guard):
+            raise ValueError("invalid proxy capabilities, stacks or guard layout")
     for name, parents in DEPENDENCIES.items():
         for parent in parents:
             if caps[name] and not caps[parent]:
@@ -70,18 +80,13 @@ def validate_manifest(data):
         raise ValueError("guard-only requires host_guard")
     if data["profile"] == "bootstrap-only" and caps["host_guard"]:
         raise ValueError("bootstrap-only cannot manage Guard")
-    if data["profile"] == "proxy":
-        excluded = ("srv", "host_guard", "web_edge", "geoip", "shield", "komari_server")
-        if (not all(caps[k] for k in PROXY_REQUIRED) or any(caps[k] for k in excluded)
-                or stacks or data["guard_layout"] != "none"):
-            raise ValueError("invalid proxy capabilities, stacks or guard layout")
     if data["profile"] == "no-panel" and (caps["shield"] or any(s in stacks for s in PANELS)):
         raise ValueError("no-panel excludes Shield, 00-dockge and 04-komari. 请改用 custom 或 full")
     return data
 
 
 def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
-                   with_bootstrap=False, stacks=None, os_tier="1", guard_layout=None):
+                   with_bootstrap=False, with_guard=False, stacks=None, os_tier="1", guard_layout=None):
     if profile not in PROFILES:
         raise ValueError("unknown profile")
     if stacks is None:
@@ -97,6 +102,8 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
         enabled = PROXY_REQUIRED | {"komari_agent"}
     if profile in ("full", "no-panel", "guard-only"):
         enabled.add("host_guard")
+    if with_guard:
+        enabled.update(("fail2ban", "host_guard"))
     if profile in ("full", "no-panel", "bootstrap-only") or with_bootstrap:
         enabled.add("bootstrap")
     if profile in ("full", "no-panel"):
@@ -290,6 +297,7 @@ def main():
             sub.add_argument("--with-docker", action="store_true")
             sub.add_argument("--with-komari-agent", action="store_true")
             sub.add_argument("--with-bootstrap", action="store_true")
+            sub.add_argument("--with-guard", action="store_true", help="enable Host-Guard and Fail2ban")
             sub.add_argument("--stacks")
             sub.add_argument("--guard-layout", choices=("standalone", "srv", "none"))
             if command == "plan":
@@ -305,7 +313,8 @@ def main():
         current = resolve_host(args.root)
         if args.profile == "no-panel" and current.get("profile") == "full" and args.stacks is None:
             args.stacks = [k for k in current["stacks"] if k not in PANELS]
-        if current.get("guard_layout") == "standalone" and args.profile in ("full", "no-panel", "guard-only"):
+        if current.get("guard_layout") == "standalone" and (
+                args.profile in ("full", "no-panel", "guard-only") or (args.profile == "proxy" and args.with_guard)):
             if args.guard_layout not in (None, "standalone"):
                 raise ValueError("不能迁移已有 standalone Guard 状态")
             args.guard_layout = "standalone"
@@ -315,7 +324,7 @@ def main():
             args.with_komari_agent |= current["capabilities"]["komari_agent"]
         result = expand_profile(args.profile, guard_layout=args.guard_layout, with_docker=args.with_docker,
                                 with_komari_agent=args.with_komari_agent, with_bootstrap=args.with_bootstrap,
-                                stacks=args.stacks, os_tier=args.os_tier)
+                                with_guard=args.with_guard, stacks=args.stacks, os_tier=args.os_tier)
         if args.command == "write":
             write_manifest(args.root, result, bootstrap_snapshot=args.bootstrap_snapshot)
         else:

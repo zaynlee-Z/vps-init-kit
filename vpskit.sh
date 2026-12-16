@@ -157,7 +157,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
   --profile plan proxy | --profile apply proxy
                                               预览或部署临时代理 S-UI VLESS + REALITY + Vision
-  --proxy <init-config|status|verify|report|sync-firewall|backup|restore|upgrade|uninstall>
+  --proxy <init-config|status|verify|report|sync-firewall|enable-guard|backup|restore|upgrade|uninstall>
                                               生成配置、查看状态、核验或维护临时代理
                                               init-config 和 backup 可选输出路径，restore 接收备份路径
   --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
@@ -173,6 +173,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --with-docker                              计划或应用时追加 Docker 与转发防护
   --with-komari-agent                        追加 Zig Agent，使用 --komari-endpoint 和 --komari-token
   --with-bootstrap                           在 guard-only / custom 计划中追加系统开荒
+  --with-guard                               为 proxy 启用独立 Host-Guard，无 Web 面板
   --stacks <csv>                             配合 --init-srv 或 --profile plan/apply 指定栈（如 01-npmplus,03-cpa）
   --stacks list                              查看全部栈、分类、启用状态与容器状态（仅启用 /srv 的主机）
   --stacks plan [STACK_ID...]                预览当前选择或新增栈所需资源
@@ -394,6 +395,7 @@ parse_args() {
                 PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
             --with-docker|--with-komari-agent|--with-bootstrap)
                 PROFILE_OPTIONS+=("$1"); shift ;;
+            --with-guard) PROFILE_OPTIONS+=(--with-guard); shift ;;
             --stacks)
                 [[ -n "${2:-}" && "$2" != -* && -z "$CLI_SRV_STACKS$STACK_ACTION" ]] || die "--stacks 需要唯一的操作或栈 ID 列表"
                 case "$2" in

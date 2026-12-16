@@ -251,7 +251,7 @@ run_module_security_audit() {
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
     local ufw_out="" active=false
     local wan_zones="" zone port scope
-    if [[ "$cloud_proxy" == true ]]; then
+    if [[ "$cloud_proxy" == true ]] && ! _status_cap host_guard; then
         _audit_warn "代理实例采用 cloud-sg 模式（由云厂商安全组托管，未启用本机 UFW）"
     elif ! _status_cap firewall && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
         _audit_skip "防火墙未纳管"
@@ -320,7 +320,7 @@ run_module_security_audit() {
             _audit_warn "SELinux 当前模式为 ${SELINUX_MODE:-disabled}"
         fi
     fi
-    if [[ "$cloud_proxy" == true ]]; then
+    if [[ "$cloud_proxy" == true ]] && ! _status_cap host_guard; then
         _audit_skip "本机 DOCKER-USER 未纳管（cloud-sg）"
     elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]] && ! _status_cap docker_firewall; then
         if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
@@ -512,7 +512,8 @@ except (OSError, RuntimeError, ValueError) as exc:
         proxy_audit_check || _audit_fail "临时代理合规审计未通过"
     fi
 
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only || "${VPSKIT_HOST_MODE:-}" == orphaned-guard ]]; then
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only || "${VPSKIT_HOST_MODE:-}" == orphaned-guard ]] ||
+        { _status_cap host_guard && ! _status_cap web_edge; }; then
         edge_cli --edge-audit && _audit_pass "独立 Guard 配置和防护检查" || _audit_fail "独立 Guard 审计失败"
     elif _status_cap web_edge && edge_managed; then
         edge_cli --edge-audit || _audit_fail "边缘运行态审计未通过"

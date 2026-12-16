@@ -76,6 +76,105 @@ print(p.get("config", p).get("firewall_mode", "host-ufw"))
 ' < "$path"
 }
 
+# Keep only current service ports, or remove service grants on uninstall.
+# Match exact comments and leave every SSH grant untouched.
+_proxy_prune_guard_ufw_rules() {
+    local panel_port="${1:-}" reality_port="${2:-}" status numbers
+    status="$(LC_ALL=C ufw status numbered)" || return 1
+    numbers="$(awk -v panel="$panel_port" -v reality="$reality_port" '
+        /^\[[ 0-9]+\]/ {
+            i=index($0, "#"); if (!i) next
+            tag=substr($0,i+1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", tag)
+            if (tag != "VPSKit Proxy Guard S-UI Panel" && tag != "VPSKit Proxy Guard REALITY") next
+            wanted=(tag == "VPSKit Proxy Guard S-UI Panel" ? panel : reality)
+            rule=$0; sub(/^\[[ 0-9]+\][[:space:]]*/, "", rule)
+            split(rule, fields, /[[:space:]]+/)
+            if (wanted != "" && (fields[1] == wanted || fields[1] == wanted "/tcp")) next
+            n=$0; sub(/^\[ */, "", n); sub(/\].*/, "", n); ids[++count]=n+0
+        }
+        END {for (i=count;i>0;i--) print ids[i]}
+    ' <<< "$status")" || return 1
+    _firewall_ufw_delete_numbers <<< "$numbers"
+}
+
+_proxy_configure_guard_ufw() {
+    local fw_mode="$1" panel_port="$2" reality_port="$3" ssh_port status
+    if [[ "$fw_mode" == cloud-sg ]]; then
+        if [[ -z "${CURRENT_SSH_PORTS[*]:-}" ]]; then detect_ssh_state || return 1; fi
+        _firewall_proxy_ipv6 || return 1
+        for ssh_port in "${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}"; do
+            ufw allow "${ssh_port}/tcp" comment 'VPSKit Proxy Guard SSH' >/dev/null || return 1
+        done
+        ufw allow "${panel_port}/tcp" comment 'VPSKit Proxy Guard S-UI Panel' >/dev/null || return 1
+        ufw route allow proto tcp from any to any port "$panel_port" comment 'VPSKit Proxy Guard S-UI Panel' >/dev/null || return 1
+        ufw allow "${reality_port}/tcp" comment 'VPSKit Proxy Guard REALITY' >/dev/null || return 1
+        ufw route allow proto tcp from any to any port "$reality_port" comment 'VPSKit Proxy Guard REALITY' >/dev/null || return 1
+        ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null || return 1
+        _inject_ufw_docker_rules && _inject_ufw_docker_ipv6_rules || return 1
+        ufw logging low >/dev/null || return 1
+        ufw --force enable >/dev/null || return 1
+        _proxy_prune_guard_ufw_rules "$panel_port" "$reality_port" || return 1
+        ufw reload >/dev/null || return 1
+    else
+        status="$(LC_ALL=C ufw status verbose)" || return 1
+        if ! grep -q '^Status: active$' <<< "$status"; then
+            log_err "host-ufw 模式需要已启用的 UFW，请先运行 --proxy sync-firewall。"
+            return 1
+        fi
+        if ! grep -qE '^Logging: on([[:space:]]|$)' <<< "$status"; then
+            ufw logging low >/dev/null || return 1
+        fi
+    fi
+}
+
+_proxy_enable_guard() {
+    local root="${VPSKIT_HOST_ROOT:-/}" fw_mode panel_port reality_port
+    local state="${root%/}/etc/vpskit/proxy"
+    require_root || return 1
+    [[ "${OS_TIER:-}" == 1 ]] || { log_err "独立 Host-Guard 代理模式需要 Tier 1 主机。"; return 1; }
+    [[ "$(host_profile)" == proxy ]] || { log_err "仅支持在 proxy 主机启用独立 Host-Guard。"; return 1; }
+    [[ -f "$state/instance.json" ]] || { log_err "缺少代理实例。"; return 1; }
+    fw_mode="$(_proxy_firewall_mode "$state/instance.json")" || return 1
+    panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
+    reality_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
+    if [[ "$root" == / ]]; then
+        command -v ufw >/dev/null || pkg_install ufw || return 1
+        command -v nft >/dev/null || pkg_install nftables || return 1
+        [[ -x /usr/local/bin/vpskit ]] || install_global_cli || return 1
+        _proxy_configure_guard_ufw "$fw_mode" "$panel_port" "$reality_port" || return 1
+        if [[ ! -f "${root%/}/var/lib/vpskit/guard/state/enabled" ]] || ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+            if [[ -z "${CURRENT_SSH_PORTS[*]:-}" ]]; then detect_ssh_state || return 1; fi
+            firewall_setup_fail2ban "${CURRENT_SSH_PORTS[0]:-${CURRENT_SSH_PORT:-22}}" || return 1
+        fi
+    fi
+    # First deployment already publishes the manifest with its bootstrap snapshot.
+    if [[ "${1:-}" != --manifest-written ]]; then
+        _host_manifest write proxy --with-guard --root "$root" --os-tier "$OS_TIER" >/dev/null || return 1
+    fi
+    vpskit_load_capabilities || return 1
+    if [[ "$root" == / ]]; then
+        edge_cli --edge-init || return 1
+        edge_cli --edge-audit || return 1
+    fi
+    log_ok "独立 Host-Guard 已启用，无 Web 面板 / NPMplus / Shield；主菜单 [1]/[2]/[4] 已解锁。"
+    log_info "可使用 --bans / --unban / --wl / --bl / --edge-audit / --edge-rollback 管理防护。"
+}
+
+# Read the restored declaration, rather than capabilities cached before restore.
+_proxy_restore_guard_ufw() {
+    local root="${VPSKIT_HOST_ROOT:-/}" enabled panel_port reality_port
+    local state="${root%/}/etc/vpskit/proxy" host="${root%/}/etc/vpskit/host.json"
+    [[ -f "$host" ]] || return 0
+    enabled="$("${VPSKIT_PYTHON:-python3}" -c '
+import json, sys
+print(str(json.load(sys.stdin)["capabilities"]["host_guard"]).lower())
+' < "$host")" || return 1
+    [[ "$enabled" == true ]] || return 0
+    panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
+    reality_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
+    _proxy_configure_guard_ufw cloud-sg "$panel_port" "$reality_port"
+}
+
 _proxy_preview() {
     "${VPSKIT_PYTHON:-python3}" -c '
 import json, sys
@@ -295,12 +394,16 @@ proxy_profile_apply() (
     { set +x; } 2>/dev/null
     require_root || return 1
     [[ "${OS_TIER:-}" == 1 ]] || { log_err "代理模式需要 Tier 1 主机。"; return 1; }
-    local root="${VPSKIT_HOST_ROOT:-/}" proxy_lock_fd work plan profile signature ssh_sources fw_mode
+    local root="${VPSKIT_HOST_ROOT:-/}" proxy_lock_fd work plan profile signature ssh_sources fw_mode option want_guard=false
     local state="${root%/}/etc/vpskit/proxy" CURRENT_BACKUP_DIR=""
     local -a finalize=()
     _proxy_lock || return 1
     if declare -F vpskit_load_capabilities >/dev/null; then vpskit_load_capabilities || return 1; fi
     profile="$(host_profile)" || return 1
+    for option in "$@"; do
+        [[ "$option" != --with-guard ]] || want_guard=true
+    done
+    if [[ "$profile" == proxy ]] && cap_enabled host_guard; then want_guard=true; fi
     case "$profile" in
         proxy|uninitialized) ;;
         legacy)
@@ -437,7 +540,13 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
     _proxy_komari || return 1
     if [[ ! -e "$state/komari-pending-token" ]]; then _proxy_mark komari || return 1; fi
     backup_register_target "${root%/}/etc/vpskit/host.json" || return 1
-    _host_manifest write proxy --root "$root" --os-tier "$OS_TIER" "${finalize[@]}" >/dev/null || return 1
+    if [[ "$want_guard" == true ]]; then
+        _host_manifest write proxy --root "$root" --os-tier "$OS_TIER" --with-guard "${finalize[@]}" >/dev/null || return 1
+        vpskit_load_capabilities || return 1
+        _proxy_enable_guard --manifest-written || return 1
+    else
+        _host_manifest write proxy --root "$root" --os-tier "$OS_TIER" "${finalize[@]}" >/dev/null || return 1
+    fi
     _proxy_mark host_manifest || return 1
     local -a initial_archives
     shopt -s nullglob
@@ -688,6 +797,9 @@ _proxy_restore() (
                 elif [[ "$previous_mode" != cloud-sg ]] && ! _proxy_firewall; then
                     rollback_ok=false
                     log_err "原代理防火墙恢复校验失败，保留快照: $old"
+                elif [[ "$previous_mode" == cloud-sg ]] && ! _proxy_restore_guard_ufw; then
+                    rollback_ok=false
+                    log_err "原代理 Host-Guard 防火墙恢复失败，保留快照: $old"
                 fi
             fi
             # Fail closed: never publish the old container under unchecked rules.
@@ -727,6 +839,7 @@ _proxy_restore() (
     _proxy_rt parse-config --root "$root" --plan "$state/instance.json" > "$plan" || return 1
     restored_mode="$(_proxy_firewall_mode "$plan")" || return 1
     if [[ "$restored_mode" != cloud-sg ]]; then _proxy_firewall || return 1; fi
+    if [[ "$restored_mode" == cloud-sg ]]; then _proxy_restore_guard_ufw || return 1; fi
     _proxy_compose up -d && _proxy_wait_sui || return 1
     _proxy_rt provision-sui --root "$root" --plan "$plan" >/dev/null || return 1
     committed=true
@@ -782,7 +895,7 @@ PY
 proxy_command() (
     set -o pipefail
     local root="${VPSKIT_HOST_ROOT:-/}" action="${1:-status}" arg="${2:-}" proxy_lock_fd
-    local state="${root%/}/etc/vpskit/proxy" work plan archive fw_mode
+    local state="${root%/}/etc/vpskit/proxy" work plan archive fw_mode panel_port reality_port ufw_status
     local -a archives
     case "$action" in
         init-config) _proxy_init_config "$arg"; return ;;
@@ -790,9 +903,17 @@ proxy_command() (
             proxy_status_summary || return 1
             fw_mode="$(_proxy_firewall_mode "$state/instance.json")" || return 1
             if [[ "$fw_mode" == cloud-sg ]]; then
-                printf '%s\n' '防火墙模式  cloud-sg（云厂商安全组托管，未启用本机 UFW）'
+                if cap_enabled host_guard; then
+                    printf '%s\n' '防火墙模式  cloud-sg + 独立 Host-Guard（云安全组托管来源白名单，本机 UFW/nftables/Fail2ban 防护已启用）'
+                    LC_ALL=C ufw status numbered || return 1
+                else
+                    printf '%s\n' '防火墙模式  cloud-sg（云厂商安全组托管，未启用本机 UFW）'
+                fi
             else
                 LC_ALL=C ufw status numbered || return 1
+            fi
+            if cap_enabled host_guard && declare -F edge_status_summary_line >/dev/null; then
+                printf '安全防护  %s\n' "$(edge_status_summary_line)"
             fi
             komari_detect_status && _komari_print_status || return 1
             shopt -s nullglob
@@ -801,12 +922,17 @@ proxy_command() (
             return ;;
         verify) proxy_verify_and_report; return ;;
         report) _proxy_report; return ;;
-        sync-firewall|backup|restore|upgrade|uninstall) ;;
+        sync-firewall|enable-guard|backup|restore|upgrade|uninstall) ;;
         *) log_err "未知代理操作：$action"; return 1 ;;
     esac
     require_root || return 1
     _proxy_lock || return 1
     if [[ "$action" != restore && ! -f "$state/instance.json" ]]; then log_err "缺少代理实例。"; return 1; fi
+    if [[ "$action" == enable-guard ]]; then
+        [[ "$(host_profile)" == proxy ]] || { log_err "仅支持在 proxy 主机启用独立 Host-Guard。"; return 1; }
+        _proxy_enable_guard
+        return
+    fi
     umask 077
     work="$(mktemp -d)" || return 1
     trap 'rm -rf -- "$work"' EXIT
@@ -816,7 +942,14 @@ proxy_command() (
             _proxy_parse_for_sync > "$plan" || return 1
             fw_mode="$(_proxy_firewall_mode "$plan")" || return 1
             if [[ "$fw_mode" == cloud-sg ]]; then
-                log_info "cloud-sg 模式跳过本机 UFW / DOCKER-USER；请在云厂商控制台核对以下云安全组端口清单。"
+                if cap_enabled host_guard; then
+                    panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
+                    reality_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
+                    _proxy_configure_guard_ufw cloud-sg "$panel_port" "$reality_port" || return 1
+                    log_info "独立 Host-Guard UFW 规则已同步；请在云厂商控制台核对以下云安全组端口清单。"
+                else
+                    log_info "cloud-sg 模式跳过本机 UFW / DOCKER-USER；请在云厂商控制台核对以下云安全组端口清单。"
+                fi
                 _proxy_rt firewall-plan --root "$root" --plan "$plan" || return 1
                 return 0
             fi
@@ -838,7 +971,11 @@ proxy_command() (
         uninstall)
             fw_mode="$(_proxy_firewall_mode "$state/instance.json")" || return 1
             if [[ "$fw_mode" == cloud-sg ]]; then
-                prompt_confirm_yes "备份并卸载 S-UI（cloud-sg 模式不修改本机防火墙）" || return 1
+                if cap_enabled host_guard; then
+                    prompt_confirm_yes "备份并卸载 S-UI，清理代理服务 UFW 规则，保留 SSH 与独立 Host-Guard" || return 1
+                else
+                    prompt_confirm_yes "备份并卸载 S-UI（cloud-sg 模式不修改本机防火墙）" || return 1
+                fi
             else
                 prompt_confirm_yes "备份并卸载 S-UI，恢复 22/tcp 访问" || return 1
             fi
@@ -846,11 +983,19 @@ proxy_command() (
             printf '卸载前备份（0600）  %s\n' "$archive"
             _proxy_compose down || return 1
             if [[ "$fw_mode" != cloud-sg ]]; then firewall_remove_proxy_rules true || return 1; fi
+            if [[ "$fw_mode" == cloud-sg ]] && command -v ufw >/dev/null; then
+                _proxy_prune_guard_ufw_rules || return 1
+                ufw_status="$(LC_ALL=C ufw status)" || return 1
+                if grep -q '^Status: active$' <<< "$ufw_status"; then ufw reload >/dev/null || return 1; fi
+            fi
             rm -f -- "$state/ssh-policy.sha256" || return 1
             if [[ "${CLI_PROXY_PURGE_DATA:-false}" == true || "$arg" == --purge-data ]]; then
                 rm -rf -- "${root%/}/srv/data/s-ui" "$state" "${root%/}/srv/proxy/s-ui" || return 1
             fi
-            log_ok "S-UI 已卸载。" ;;
+            log_ok "S-UI 已卸载。"
+            if cap_enabled host_guard; then
+                log_info "独立 Host-Guard 仍在运行；可通过 sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish 受控回滚。"
+            fi ;;
     esac
 )
 
@@ -861,7 +1006,13 @@ proxy_manage_menu() {
         printf '%s\n' '  [1] 初始化配置    [2] 预览计划    [3] 部署 / 继续部署' \
             '  [4] 运行状态      [5] 验证部署    [6] 交付报告' \
             '  [7] 同步防火墙    [8] 备份        [9] 恢复备份' \
-            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理' '  [0] 返回'
+            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理'
+        if cap_enabled host_guard; then
+            echo '  [13] 独立安全防护 (管理 Host-Guard)'
+        else
+            echo '  [13] 开启独立安全防护 (Host-Guard，无 Web 面板)'
+        fi
+        echo '  [0] 返回'
         prompt_input "请选择操作" "0" choice || return 1
         case "$choice" in
             0|q|Q) return 0 ;;
@@ -881,6 +1032,11 @@ proxy_manage_menu() {
                     CLI_PROXY_PURGE_DATA=true proxy_command uninstall
                 else proxy_command uninstall; fi ;;
             12) run_module_komari ;;
+            13) if cap_enabled host_guard; then
+                    run_module_edge_menu
+                elif prompt_confirm_yes "开启独立 Host-Guard 防护（复用现有 nftables + Fail2ban 规则，不安装 Web 面板）"; then
+                    if proxy_command enable-guard; then vpskit_load_capabilities || true; fi
+                fi ;;
             *) log_warn "无效选项。" ;;
         esac || log_warn "操作已取消或未完成。"
     done

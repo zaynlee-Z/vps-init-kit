@@ -2408,6 +2408,228 @@ esac
         self.assertNotIn("[FAIL]", result.stdout + result.stderr)
         self.assertEqual(self.calls(), ["verify"])
 
+class ProxyHostGuardTests(ProxySandbox):
+    def declare(self):
+        host.write_manifest(self.root, host.expand_profile("proxy", with_guard=True))
+
+    def test_manifest_defaults_guard_and_cli_plan_write(self):
+        default = host.expand_profile("proxy")
+        self.assertEqual((default["capabilities"]["host_guard"], default["capabilities"]["fail2ban"],
+                          default["guard_layout"]), (False, False, "none"))
+        expected = host.expand_profile("proxy", with_guard=True)
+        caps = expected["capabilities"]
+        self.assertEqual((caps["host_guard"], caps["fail2ban"], expected["guard_layout"]),
+                         (True, True, "standalone"))
+        self.assertTrue(all(not caps[k] for k in ("web_edge", "geoip", "shield", "srv", "komari_server")))
+        self.assertEqual(expected["stacks"], [])
+        for command in ("plan", "write"):
+            with self.subTest(command=command):
+                result = subprocess.run([sys.executable, "-B", str(ROOT / "lib/host_manifest.py"),
+                                         command, "proxy", "--with-guard", "--root", str(self.root)],
+                                        env=self.env(), capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if command == "plan":
+                    self.assertEqual(json.loads(result.stdout), expected)
+                else:
+                    self.assertEqual(json.loads((self.root / proxy.HOST).read_text()), expected)
+
+    def test_manifest_rejects_incompatible_guard_combinations(self):
+        for layout in ("none", "srv"):
+            with self.subTest(layout=layout), self.assertRaises(ValueError):
+                host.expand_profile("proxy", with_guard=True, guard_layout=layout)
+        for capability in ("web_edge", "shield", "srv"):
+            data = host.expand_profile("proxy", with_guard=True)
+            data["capabilities"][capability] = True
+            with self.subTest(capability=capability), self.assertRaises(ValueError):
+                host.validate_manifest(data)
+        with self.assertRaises(ValueError):
+            host.expand_profile("bootstrap-only", with_guard=True)
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "lib/host_manifest.py"), "plan",
+                                 "bootstrap-only", "--with-guard", "--root", str(self.root)],
+                                env=self.env(), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_standalone_edge_runtime_and_cli_isolation(self):
+        import edge_runtime
+        import guard_engine
+        self.declare()
+        expected = {"sshd", "sshd-intrusion", "ufw-port-scan", "ufw-trap-scan", "ufw-udp-scan", "vpskit-recidive"}
+        self.assertEqual(set(guard_engine.HOST_JAILS), expected)
+        self.assertEqual(set(edge_runtime.managed_jails(self.root)), expected)
+        def edge(*args):
+            return subprocess.run([sys.executable, "-B", str(ROOT / "lib/edge_cli.py"), *args,
+                                   "--root", str(self.root)], env=self.env(), capture_output=True,
+                                  text=True, timeout=30)
+        result = edge("--edge-init", "--wan", "eth0", "--no-units")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        nft, = self.root.rglob("guard.nft")
+        self.assertNotIn("@admin_tcp", nft.read_text())
+        for path in self.root.rglob("*"):
+            self.assertNotRegex(path.name.lower(), r"npmplus|nginx|geoip|shield|country\.mmdb")
+        for command in ("--geo", "--site"):
+            result = edge(command, "list")
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def ufw_fixture(self):
+        self.file("ufw-state.json", json.dumps([
+            "22/tcp ALLOW IN Anywhere # VPSKit Proxy Guard SSH",
+            "2222/tcp ALLOW IN Anywhere # VPSKit Proxy Guard SSH",
+            "19999/tcp ALLOW IN Anywhere # VPSKit Proxy Guard S-UI Panel",
+            "19998/tcp ALLOW FWD Anywhere # VPSKit Proxy Guard REALITY",
+            "443/tcp ALLOW IN Anywhere # unrelated"]))
+        self.file("bin/ufw", "#!" + sys.executable + "\n" + r'''
+import json, os, sys
+from pathlib import Path
+p = Path(os.environ['T']) / 'ufw-state.json'
+rows = json.loads(p.read_text())
+args = sys.argv[1:]
+with (p.parent / 'calls').open('a') as out:
+    out.write('ufw ' + ' '.join(args) + '\n')
+if args[:1] == ['status']:
+    print('Status: ' + os.environ.get('UFW_STATUS', 'active'))
+    print('Logging: ' + os.environ.get('UFW_LOGGING', 'off'))
+    if 'numbered' in args:
+        for i, row in enumerate(rows, 1): print(f'[{i:2}] {row}')
+elif args[:2] == ['--force', 'delete']:
+    rows.pop(int(args[2]) - 1)
+p.write_text(json.dumps(rows))
+''', 0o700)
+
+    def test_cloud_guard_ufw_order_and_pruning(self):
+        self.ufw_fixture()
+        self.shell(r'''
+unset -f ufw
+CURRENT_SSH_PORTS=(22 2222)
+_firewall_proxy_ipv6() { record ipv6; }
+_inject_ufw_docker_rules() { record guard4; }
+_inject_ufw_docker_ipv6_rules() { record guard6; }
+_proxy_configure_guard_ufw cloud-sg 20001 20002
+''')
+        calls = self.calls()
+        for port in (22, 2222):
+            self.assertIn(f"ufw allow {port}/tcp comment VPSKit Proxy Guard SSH", calls)
+        for port, tag in ((20001, "S-UI Panel"), (20002, "REALITY")):
+            self.assertIn(f"ufw allow {port}/tcp comment VPSKit Proxy Guard {tag}", calls)
+            self.assertIn(f"ufw route allow proto tcp from any to any port {port} comment VPSKit Proxy Guard {tag}", calls)
+        for call in ("ufw default deny incoming", "ufw default allow outgoing", "guard4", "guard6", "ufw logging low", "ufw reload"):
+            self.assertIn(call, calls)
+        deletes = [i for i, call in enumerate(calls) if call.startswith("ufw --force delete")]
+        self.assertEqual(len(deletes), 2)
+        self.assertLess(calls.index("ufw --force enable"), min(deletes))
+        self.assertGreater(calls.index("ufw reload"), max(deletes))
+        rows = json.loads((self.root / "ufw-state.json").read_text())
+        self.assertEqual(len([row for row in rows if "Guard SSH" in row]), 2)
+        self.assertFalse(any("Guard S-UI" in row or "Guard REALITY" in row for row in rows))
+
+    def test_host_ufw_requires_active_and_only_enables_logging(self):
+        self.ufw_fixture()
+        self.shell('unset -f ufw; _proxy_configure_guard_ufw host-ufw 20001 20002', ok=False, UFW_STATUS="inactive")
+        self.assertEqual(self.calls(), ["ufw status verbose"])
+        (self.root / "calls").unlink()
+        original = (self.root / "ufw-state.json").read_text()
+        self.shell('unset -f ufw; _proxy_configure_guard_ufw host-ufw 20001 20002', UFW_STATUS="active")
+        self.assertEqual(self.calls(), ["ufw status verbose", "ufw logging low"])
+        self.assertEqual((self.root / "ufw-state.json").read_text(), original)
+
+    def test_enable_guard_unlocks_only_guard_menus(self):
+        self.ensure()
+        host.write_manifest(self.root, host.expand_profile("proxy"))
+        self.shell(r'''
+OS_TIER=1
+vpskit_load_capabilities
+for pair in 'main 1' 'main 2' 'main 4'; do ! _menu_allowed $pair || exit 1; done
+proxy_command enable-guard || exit 1
+vpskit_load_capabilities || exit 1
+for pair in 'main 1' 'main 2' 'main 4'; do _menu_allowed $pair || exit 1; done
+for pair in 'main s' 'init 7' 'init 8'; do ! _menu_allowed $pair || exit 1; done
+''')
+        data = json.loads((self.root / proxy.HOST).read_text())
+        self.assertTrue(data["capabilities"]["host_guard"])
+        self.assertTrue(data["capabilities"]["fail2ban"])
+        self.assertEqual(data["guard_layout"], "standalone")
+
+    def test_proxy_guard_menu_offers_refresh_without_web_profiles(self):
+        self.declare()
+        result = self.shell(r'''
+vpskit_load_capabilities
+_edge_is_standalone_host || exit 1
+_main_menu_edge_brief() { printf offline; }
+prompt_input() { printf -v "$3" '%s' 0; }
+guard_only_menu
+''')
+        self.assertIn("重新探测并刷新 Host-Guard", result.stdout)
+        self.assertNotIn("no-panel", result.stdout)
+        self.assertNotIn("full", result.stdout)
+
+    def test_cloud_uninstall_preserves_ssh_rules(self):
+        self.plan = proxy.parse_config(overrides={"firewall_mode": "cloud-sg"})
+        self.ensure()
+        self.declare()
+        self.ufw_fixture()
+        self.shell(r'''
+unset -f ufw
+vpskit_load_capabilities
+prompt_confirm_yes() { :; }
+_proxy_backup() { printf 'offline-backup\n'; }
+_proxy_compose() { :; }
+proxy_command uninstall
+''')
+        rows = json.loads((self.root / "ufw-state.json").read_text())
+        self.assertEqual(len([row for row in rows if "Guard SSH" in row]), 2)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(any("unrelated" in row for row in rows))
+        self.assertIn("ufw reload", self.calls())
+
+    def test_cloud_guard_audit_checks_ufw_docker_and_edge(self):
+        self.plan = proxy.parse_config(overrides={"firewall_mode": "cloud-sg"})
+        self.ensure()
+        self.declare()
+        self.ufw_fixture()
+        result = self.shell(r'''
+unset -f ufw
+vpskit_load_capabilities
+FIREWALL_BACKEND=ufw
+detect_os() { :; }
+detect_virt() { :; }
+detect_ssh_state() { CURRENT_SSH_PORTS=(22); }
+_audit_docker_user() { record "docker-user $*"; }
+_audit_dns_hostname_warp() { :; }
+proxy_audit_check() { :; }
+edge_cli() { record "edge $*"; }
+run_module_security_audit
+''')
+        self.assertIn("UFW 防火墙处于激活状态", result.stdout)
+        self.assertNotIn("本机 DOCKER-USER 未纳管", result.stdout)
+        self.assertIn("docker-user 4 /etc/ufw/after.rules", self.calls())
+        self.assertIn("docker-user 6 /etc/ufw/after6.rules", self.calls())
+        self.assertIn("edge --edge-audit", self.calls())
+
+    def test_profile_apply_rerun_preserves_guard(self):
+        self.plan = proxy.parse_config(overrides={"firewall_mode": "cloud-sg"})
+        self.ensure()
+        self.declare()
+        self.shell(r'''
+OS_TIER=1
+NON_INTERACTIVE=true
+CLI_PROXY_FIREWALL_MODE=cloud-sg
+CLI_PROXY_SKIP_SNI_CHECK=true
+BACKUP_ROOT_DIR="$T/snapshots"
+_proxy_check_existing_panel() { :; }
+_proxy_deploy_sui() { :; }
+_proxy_komari() { :; }
+_proxy_backup() { :; }
+_proxy_wait_sui() { :; }
+proxy_verify_and_report() { :; }
+run_module_clean() { :; }
+run_module_base() { :; }
+run_module_docker() { :; }
+proxy_profile_apply
+''')
+        data = json.loads((self.root / proxy.HOST).read_text())
+        self.assertTrue(data["capabilities"]["host_guard"])
+        self.assertTrue(data["capabilities"]["fail2ban"])
+        self.assertEqual(data["guard_layout"], "standalone")
+
 
 if __name__ == "__main__":
     unittest.main()

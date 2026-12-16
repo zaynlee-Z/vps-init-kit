@@ -14,6 +14,11 @@ edge_cli() {
 
 _edge_shield_enabled() { ! declare -F cap_enabled >/dev/null || cap_enabled shield; }
 
+_edge_is_standalone_host() {
+    [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] ||
+        { cap_enabled host_guard && ! cap_enabled web_edge; }
+}
+
 _edge_web_pending() {
     grep -qsE '"web_pending"[[:space:]]*:[[:space:]]*true' \
         "${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}/state/migration.json"
@@ -74,7 +79,7 @@ _edge_format_ttl() {
 # 单行状态摘要（供 99-status.sh 全景看板复用）
 edge_status_summary_line() {
     local source_dir="${GUARD_CONFIG_DIR:-/srv/ops}" runtime_dir="${GUARD_RUNTIME_DIR:-/srv/ops/edge-runtime}"
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+    if _edge_is_standalone_host; then
         _main_menu_edge_brief
         if nft list table inet vpskit_edge >/dev/null 2>&1; then printf ' | nft 在线'; else printf ' | nft 离线'; fi
         printf ' | %s' "$(LC_ALL=C ufw status verbose 2>/dev/null | grep '^Logging:' || true)"
@@ -342,7 +347,7 @@ _edge_menu_geo() {
 # 子面板 [2]: 白名单管理
 _edge_menu_wl() {
     local w_choice="" target="" scope_help="手工白名单优先于地区 451 限制，可选同时豁免 Spamhaus DROP 拦截。"
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+    if _edge_is_standalone_host; then
         scope_help="白名单保护来源免于自动封禁。SSH 豁免仅覆盖发往本机 SSH 端口的新连接。"
     fi
     while true; do
@@ -395,7 +400,7 @@ _edge_menu_wl_add() {
 
     echo ""
     echo "  请选择白名单豁免范围："
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+    if _edge_is_standalone_host; then
         echo "  [1] 加入防误封名单    [2] 同时豁免 SSH 新连接 DROP"
     else
         echo "  [1] 仅地区 451    [2] 地区与 Web DROP    [3] 仅 SSH DROP"
@@ -483,7 +488,7 @@ _edge_menu_wl_edit() {
     prompt_input "新的 IP / CIDR / DDNS" "$old" src
     local scope_label="Web"
     [[ "$comment" != target=* ]] || target="${comment%% *}" target="${target#target=}"
-    if [[ "$target" == ssh || "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then scope_label=SSH; fi
+    if [[ "$target" == ssh ]] || _edge_is_standalone_host; then scope_label=SSH; fi
     if [[ "$comment" == target=* ]]; then comment="${comment#target=* }"; [[ "$comment" != target=* ]] || comment=""; fi
     prompt_input "豁免范围（1 普通，2 同时豁免 $scope_label DROP）" "$default_scope" scope_choice
     prompt_input "有效期（keep 保持当前，permanent 永久，或输入 1–365 天）" "keep" duration
@@ -531,7 +536,7 @@ _edge_menu_upgrade_and_sync() {
         prompt_input "请选择操作" "0" s_choice
         case "$s_choice" in
             1)
-                if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+                if _edge_is_standalone_host; then
                     prompt_confirm_yes "确认更新现有 Guard 防护规则" || continue
                 fi
                 if _edge_run_ui --edge-upgrade; then
@@ -1242,7 +1247,7 @@ _edge_menu_bl() {
                         systemctl disable --now vpskit-blacklist-auto.timer && log_ok "已关闭 vpskit-blacklist-auto.timer。"
                     fi
                 elif prompt_confirm_yes "确认开启自动拉黑（每 10 分钟检查，7 天内累计 3 次封禁可永久拉黑单 IP）"; then
-                    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
+                    if _edge_is_standalone_host; then
                         _edge_enable_sync_timer vpskit-blacklist-auto.timer
                         continue
                     fi
@@ -1328,7 +1333,7 @@ _edge_menu_shield() {
 # 模块 08 交互式总入口（主菜单 [4] 访问控制）
 run_module_edge_menu() {
     require_root
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]] || { host_is_uninitialized && ! edge_managed; }; then
+    if _edge_is_standalone_host || { host_is_uninitialized && ! edge_managed; }; then
         guard_only_menu
         return
     fi
@@ -1403,7 +1408,7 @@ guard_only_menu() {
     if [[ -f "$state/rollback.json" ]] || grep -qsE '"phase"[[:space:]]*:[[:space:]]*"(installing|pending)"' "$state/migration.json" ||
         grep -qsE '"status"[[:space:]]*:[[:space:]]*"(running|failed)"' "$state/upgrade.json"; then
         log_warn "检测到未完成 Guard 事务。请核验 SSH 和当前防护状态。"
-        if [[ "$(host_profile)" != guard-only ]]; then
+        if ! _edge_is_standalone_host; then
             log_info "仅允许诊断或救援，请从原有防护入口恢复。"
             return
         fi
@@ -1416,6 +1421,11 @@ guard_only_menu() {
     fi
     case "$(host_profile)" in
         guard-only) ;;
+        proxy)
+            if ! cap_enabled host_guard; then
+                log_info "Host-Guard 尚未启用，请执行 --proxy enable-guard 或从 [p] -> [13] 开启。"
+                return
+            fi ;;
         bootstrap-only|uninitialized) _profile_apply guard-only; return ;;
         full|no-panel|legacy) log_info "本机已有完整边缘防护，保留原入口，不接管其他机器。"; return ;;
         *) log_warn "安装冲突或 orphaned-guard，仅允许只读诊断与救援，请核验 host.json。"
@@ -1431,9 +1441,13 @@ guard_only_menu() {
            esac
            return ;;
     esac
-    while [[ "$(host_profile)" == guard-only ]]; do
+    while _edge_is_standalone_host; do
         echo "  独立 Host-Guard · $(_main_menu_edge_brief)"
-        echo "  [1] 新增防护能力"
+        if [[ "$(host_profile)" == proxy ]]; then
+            echo "  [1] 重新探测并刷新 Host-Guard"
+        else
+            echo "  [1] 新增防护能力"
+        fi
         echo "  [2] 更新现有防护规则"
         echo "  [3] 检查与安全审计"
         echo "  [4] 管理封禁与黑白名单"
@@ -1441,7 +1455,11 @@ guard_only_menu() {
         echo "  [0] 返回"
         prompt_input "请选择操作" 0 choice
         case "$choice" in
-            1) echo "  [1] 业务节点 no-panel    [2] 全套 full    [3] 初始化或重探测 Host-Guard"
+            1) if [[ "$(host_profile)" == proxy ]]; then
+                   if prompt_confirm_yes "确认重新探测 WAN 和 SSH 并发布"; then _edge_run_ui --edge-init || true; fi
+                   continue
+               fi
+               echo "  [1] 业务节点 no-panel    [2] 全套 full    [3] 初始化或重探测 Host-Guard"
                prompt_input "选择增量能力" 0 operation
                case "$operation" in
                    1) _profile_apply no-panel || true ;;

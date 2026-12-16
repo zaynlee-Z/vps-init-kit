@@ -148,7 +148,7 @@ sudo vpskit --stacks enable 06-filebrowser
 
 本分支 `feat/proxy-quick-deploy` 是副机专属独立分支，使用 `git clone -b feat/proxy-quick-deploy --single-branch` 拉取，切勿合入 `main`。
 
-适用于 Debian 12（2C2G）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 512 MB Swap，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec。
+适用于 Debian 12（2C2G）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 512 MB Swap，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，默认不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec；可选开启下述独立 Host-Guard。
 
 #### 首次交互式部署
 
@@ -172,7 +172,22 @@ sudo vpskit --profile apply proxy --firewall-mode cloud-sg -y
 sudo vpskit --profile apply proxy --proxy-config /root/proxy.conf -y
 ```
 
-此模式下未配置 Komari 时自动跳过；配置主控地址和权限为 `0600` 的 Token 文件后自动接入。`status`、`sync-firewall`、`restore`、`uninstall` 和 `--audit` 均不依赖或修改本机 UFW，云安全组访问控制与 SSH 项标记为 `MANUAL_CONFIRM`，请在云控制台核对。
+此模式下未配置 Komari 时自动跳过；配置主控地址和权限为 `0600` 的 Token 文件后自动接入。未开启独立 Host-Guard 时，`status`、`sync-firewall`、`restore`、`uninstall` 和 `--audit` 均不依赖或修改本机 UFW，云安全组访问控制与 SSH 项标记为 `MANUAL_CONFIRM`，请在云控制台核对。
+
+#### 在代理主机开启独立 Host-Guard
+
+已部署的代理主机可通过 `sudo vpskit` → `[p]` 临时代理管理 → `[13]` 开启独立安全防护；开启后主菜单自动解锁 `[1] 封禁管理`、`[2] 异常处置`、`[4] 访问控制`。也可使用命令：
+
+```bash
+# 已部署机器
+sudo vpskit --proxy enable-guard
+# 新机部署时一步开启；也可将 cloud-sg 换成 host-ufw
+sudo vpskit --profile apply proxy --firewall-mode cloud-sg --with-guard
+# 回滚防护
+sudo vpskit --edge-rollback && sudo vpskit --edge-rollback --finish
+```
+
+该功能复用现有独立 Host-Guard 规则（`inet vpskit_edge`、6 个宿主机 Fail2ban 规则和 3 个同步定时器），不改规则，不安装 Web 面板、NPMplus 或 Shield。`cloud-sg` 模式会先放行当前 SSH、S-UI 和 REALITY 端口，再启用本机 UFW 日志与防护；云安全组白名单不受影响。
 
 #### 多机复用配置
 

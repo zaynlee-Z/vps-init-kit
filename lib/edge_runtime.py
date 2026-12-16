@@ -448,7 +448,10 @@ def whitelist_source(source):
 
 
 def managed_jails(root):
-    if host_manifest.resolve_host(root).get("profile") == "guard-only":
+    host = host_manifest.resolve_host(root)
+    if host.get("profile") == "guard-only" or (
+        host.get("guard_layout") == "standalone" and not host.get("capabilities", {}).get("web_edge")
+    ):
         return {name: guard.JAILS[name] for name in guard.GuardPlan.resolve(root).jails}
     ids, _ = host_manifest.runtime_selection(root)
     if ids is None or "02-s-ui" in ids:
