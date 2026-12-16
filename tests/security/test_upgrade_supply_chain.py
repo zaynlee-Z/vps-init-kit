@@ -300,6 +300,129 @@ class CPAPluginTests(unittest.TestCase):
         self.sync()
         self.assertEqual(self.old_col.read_bytes(), elf(kind=2))
 
+    def test_codex_quota_guard_replaces_retired_fleet_manager_and_migrates_config(self):
+        self.assertEqual(cpa.PLUGINS.get("codex-quota-guard"), "TYzzt/codex-quota-guard")
+        self.assertNotIn("codex-fleet-manager", cpa.PLUGINS)
+        self.assertIn("codex-fleet-manager", cpa.RETIRED)
+
+        legacy_cfm = self.live / "plugins/linux/amd64/codex-fleet-manager-v0.5.0.so"
+        legacy_cfm.write_bytes(b"old cfm")
+        self.sync()
+        self.assertFalse(legacy_cfm.exists())
+        self.assertTrue((self.live / "plugins/linux/amd64/codex-quota-guard.so").is_file())
+
+        cfg_path = self.live / "config.yaml"
+        cfg_path.write_text(
+            "plugins:\n"
+            "  enabled: true\n"
+            "  configs:\n"
+            "    codex-fleet-manager:\n"
+            "      enabled: true\n"
+            "      priority: 80\n",
+            encoding="utf-8",
+        )
+        cpa_config.main(str(self.srv), "quota-guard")
+        first = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("    codex-quota-guard:\n", first)
+        self.assertIn("      enabled: true\n", first)
+        self.assertIn("      five_hour_used_percent: 88\n", first)
+        self.assertIn("      weekly_used_percent: 88\n", first)
+        self.assertIn("      refresh_seconds: 15\n", first)
+        self.assertIn("    codex-fleet-manager:\n      enabled: false\n", first)
+        baks_after_first = list(self.live.glob("config.yaml.bak.*"))
+        self.assertEqual(len(baks_after_first), 1)
+
+        # Second run must be a no-op and create no extra .bak.
+        cpa_config.main(str(self.srv), "quota-guard")
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), first)
+        self.assertEqual(len(list(self.live.glob("config.yaml.bak.*"))), 1)
+
+        # Custom user settings must be preserved while missing keys are filled in.
+        cfg_path.write_text(
+            "plugins:\n"
+            "  enabled: true\n"
+            "  configs:\n"
+            "    codex-quota-guard:\n"
+            "      enabled: false\n"
+            "      five_hour_used_percent: 90\n",
+            encoding="utf-8",
+        )
+        cpa_config.main(str(self.srv), "quota-guard")
+        custom = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("      enabled: false\n", custom)
+        self.assertIn("      five_hour_used_percent: 90\n", custom)
+        self.assertIn("      weekly_used_percent: 88\n", custom)
+        self.assertIn("      refresh_seconds: 15\n", custom)
+
+        # Empty inline configs: {} expands cleanly.
+        cfg_path.write_text("plugins:\n  enabled: true\n  configs: {}\n", encoding="utf-8")
+        cpa_config.main(str(self.srv), "quota-guard")
+        expanded = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("  configs:\n    codex-quota-guard:\n", expanded)
+
+    def test_cpa_plugins_pull_flag_and_recreate_flow(self):
+        bad = subprocess.run(
+            ["bash", str(ROOT / "vpskit.sh"), "--pull"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--pull 仅用于 --cpa-plugins", bad.stdout + bad.stderr)
+
+        help_res = subprocess.run(
+            ["bash", str(ROOT / "vpskit.sh"), "--help"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("--cpa-plugins [--pull]", help_res.stdout)
+
+        # Exercise version comparison and pull+recreate flow with mocked docker.
+        stack_dir = self.srv / "stacks/03-cpa"
+        stack_dir.mkdir(parents=True)
+        (stack_dir / "compose.yaml").write_text("services:\n  cpa:\n    image: test\n", encoding="utf-8")
+        (stack_dir / "compose.yaml").chmod(0o644)
+        (stack_dir / ".env").write_text("CLI_PROXY_IMAGE=test\n", encoding="utf-8")
+        log_file = self.root / "docker.log"
+        script = r'''
+source lib/common.sh
+source lib/os_compat.sh
+source lib/capabilities.sh
+source modules/07-srv-stacks.sh
+_srv_cpa_version_lt 8.1.8 8.1.18
+! _srv_cpa_version_lt 8.1.18 8.1.18
+! _srv_cpa_version_lt 8.1.29 8.1.18
+require_root() { :; }
+detect_os() { CPU_ARCH=amd64; }
+_srv_ensure_service_users() { :; }
+_srv_cpa() { echo "cpa:$*" >> "$TEST_LOG"; }
+docker() {
+    echo "docker:$*" >> "$TEST_LOG"
+    case "$*" in
+        "ps --format {{.Names}}") printf 'cpa\ncpa-session-collector\n' ;;
+        "exec cpa ./CLIProxyAPI -h") printf 'CLIProxyAPI Version: v8.1.8\n' ;;
+        *"pull cpa"*) [[ "${FAIL_PULL:-false}" == true ]] && return 1 || return 0 ;;
+    esac
+}
+CLI_CPA_PULL=true
+NON_INTERACTIVE=true
+srv_cpa_sync_plugins
+'''
+        env = dict(os.environ, VPSKIT_ROOT=str(ROOT), VPSKIT_HOST_ROOT=str(self.root), TEST_LOG=str(log_file))
+        res = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT, env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        calls = log_file.read_text(encoding="utf-8")
+        self.assertIn("cpa:plugin-sync amd64", calls)
+        self.assertIn("cpa:quota-guard", calls)
+        self.assertIn("pull cpa", calls)
+        self.assertIn("up -d --no-deps cpa", calls)
+        self.assertIn("docker:restart cpa-session-collector", calls)
+
+        # Pull failure must abort before up -d.
+        log_file.unlink()
+        env["FAIL_PULL"] = "true"
+        fail_res = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT, env=env, text=True, capture_output=True)
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertNotIn("up -d --no-deps cpa", log_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

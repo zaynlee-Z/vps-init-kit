@@ -83,6 +83,58 @@ def viewer(lines):
     return "; ".join(notes)
 
 
+def quota_guard(lines):
+    notes = []
+    # ---- disable retired codex-fleet-manager if still enabled ----
+    cfm_start = next((i for i, l in enumerate(lines) if re.match(r"^\s+codex-fleet-manager:\s*(?:#.*)?$", l)), None)
+    if cfm_start is not None:
+        base = indent_of(lines[cfm_start])
+        end = cfm_start + 1
+        while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
+            m = re.match(r"^(\s+enabled:\s*)true(\s*(?:#.*)?)$", lines[end])
+            if m:
+                lines[end] = f"{m.group(1)}false{m.group(2)}"
+                notes.append("已停用退场插件 codex-fleet-manager")
+                break
+            end += 1
+
+    # ---- plugins.configs.codex-quota-guard ----
+    want = {
+        "enabled": "true",
+        "five_hour_used_percent": "88",
+        "weekly_used_percent": "88",
+        "refresh_seconds": "15",
+    }
+    start = next((i for i, l in enumerate(lines) if re.match(r"^\s+codex-quota-guard:\s*(?:#.*)?$", l)), None)
+    if start is not None:
+        base = indent_of(lines[start])
+        end = start + 1
+        present = set()
+        while end < len(lines) and (not lines[end].strip() or indent_of(lines[end]) > base):
+            m = re.match(r"^\s+([\w-]+):", lines[end])
+            if m:
+                present.add(m.group(1))
+            end += 1
+        while end > start + 1 and not lines[end - 1].strip():
+            end -= 1
+        missing = [k for k in want if k not in present]
+        if missing:
+            lines[end:end] = [f"{' ' * (base + 2)}{k}: {want[k]}" for k in missing]
+            notes.append("已补齐 codex-quota-guard 的 " + "/".join(missing))
+    else:
+        cfgi = next((i for i, l in enumerate(lines) if re.match(r"^\s+configs:\s*(?:\{\}\s*)?(?:#.*)?$", l)), None)
+        if cfgi is not None:
+            if re.match(r"^\s+configs:\s*\{\}\s*(?:#.*)?$", lines[cfgi]):
+                lines[cfgi] = f"{' ' * indent_of(lines[cfgi])}configs:"
+            ind = " " * (indent_of(lines[cfgi]) + 2)
+            block = [f"{ind}codex-quota-guard:"] + [f"{ind}  {k}: {v}" for k, v in want.items()]
+            lines[cfgi + 1:cfgi + 1] = block
+            notes.append("已新增 plugins.configs.codex-quota-guard 块（默认 88%/88% 保留 ≥10% 额度）")
+        else:
+            notes.append("未找到 plugins.configs，请手动添加 codex-quota-guard 配置")
+    return "; ".join(notes)
+
+
 def trusted_proxies(lines, npm_ip):
     cidr = f"{npm_ip}/32"
     tp_idx = next((i for i, l in enumerate(lines) if re.match(r"^\s*trusted-proxies\s*:", l)), None)
@@ -189,7 +241,7 @@ def init_dirs(parent):
     for name in ("auths", "static", "plugin-data"):
         ensure_dir(parent, name, 0o700, CPA_UID)
     with directory(("plugin-data",), parent=parent) as data:
-        for name in ("secret-manager", "codex-fleet-manager", "codex-switch-guard",
+        for name in ("secret-manager", "codex-switch-guard",
                      "lamplighter", "keeper", "archive"):
             ensure_dir(data, name, 0o700, CPA_UID)
         with directory(("keeper",), parent=data) as keeper:
@@ -209,19 +261,23 @@ def plugin_dirs(parent, arch):
             ensure_dir(linux, arch, 0o750, 0, CPA_UID)
 
 
-def viewer_installed(parent):
+def plugin_installed(parent, prefix):
     try:
         with directory(("plugins", "linux"), parent=parent, check=trusted) as linux:
             for arch in ("amd64", "arm64"):
                 try:
                     with directory((arch,), parent=linux, check=trusted) as target:
-                        if any(name.startswith("request-viewer") and name.endswith(".so") for name in os.listdir(target)):
+                        if any(name.startswith(prefix) and name.endswith(".so") for name in os.listdir(target)):
                             return True
                 except FileNotFoundError:
                     continue
     except FileNotFoundError:
         pass
     return False
+
+
+def viewer_installed(parent):
+    return plugin_installed(parent, "request-viewer")
 
 
 def main(root, action, *args):
@@ -270,6 +326,10 @@ def main(root, action, *args):
                     if not viewer_installed(parent):
                         return
                     message = viewer(lines)
+                elif action == "quota-guard":
+                    if not plugin_installed(parent, "codex-quota-guard"):
+                        return
+                    message = quota_guard(lines)
                 elif action == "trusted-proxies":
                     npm_ip = args[0]
                     if not npm_ip:
@@ -288,7 +348,7 @@ def main(root, action, *args):
                     message += update_config(parent, updated, original, info)
                 print(message)
         except FileNotFoundError:
-            if action not in ("viewer", "trusted-proxies"):
+            if action not in ("viewer", "quota-guard", "trusted-proxies"):
                 raise
 
 

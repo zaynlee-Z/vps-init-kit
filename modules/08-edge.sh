@@ -20,7 +20,7 @@ _edge_web_pending() {
 }
 
 shield_cli() {
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/shield_cli.py" "$@"
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/shield_cli.py" "$@"
 }
 
 edge_managed() {
@@ -123,7 +123,7 @@ edge_status_summary_line() {
 
     local drop_desc=""
     if [[ -f $runtime_dir/state/drop-status.json ]]; then
-        drop_desc="$(python3 -c '
+        drop_desc="$("${VPSKIT_PYTHON:-python3}" -c '
 import json,sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -212,7 +212,7 @@ _edge_print_dashboard() {
     elif edge_managed; then
         local mig_phase="unknown"
         if [[ -f $runtime_dir/state/migration.json ]]; then
-            mig_phase="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("phase","unknown"))' "$runtime_dir/state/migration.json" 2>/dev/null || echo "unknown")"
+            mig_phase="$("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("phase","unknown"))' "$runtime_dir/state/migration.json" 2>/dev/null || echo "unknown")"
         fi
         if command -v nft >/dev/null 2>&1 && nft list table inet vpskit_edge >/dev/null 2>&1; then
             phase_str="${C_GREEN}运行中 (${mig_phase})${C_RESET}"
@@ -652,10 +652,10 @@ PY
                 [[ -n "$row_ip" ]] || continue
                 anom_ips+=("$row_ip")
                 anom_prot+=("$row_p")
-            done < <(python3 -c 'import json,sys
+            done < <("${VPSKIT_PYTHON:-python3}" -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("ip_rows", []):
     print(r["ip"], 1 if r.get("protected") else 0, sep="\t")' "$anom_json" 2>/dev/null || true)
-            mapfile -t anom_cidrs < <(python3 -c 'import json,sys
+            mapfile -t anom_cidrs < <("${VPSKIT_PYTHON:-python3}" -c 'import json,sys
 for r in json.loads(sys.argv[1]).get("subnets", [])[:10]:
     print(r["cidr"])' "$anom_json" 2>/dev/null || true)
         elif [[ -n "$anom_json" ]]; then
@@ -875,7 +875,7 @@ edge_init_from_srv_wizard() {
     fi
 
     local preview
-    if ! preview="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" python3 - <<'PYTHON'
+    if ! preview="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" "${VPSKIT_PYTHON:-python3}" - <<'PYTHON'
 from pathlib import Path
 
 from edge_runtime import Edge
@@ -1181,7 +1181,7 @@ _edge_menu_bl() {
                 _edge_run_ui --bl suggest --hours "$hours" --min-ips "$min_ips" || continue
                 sug_json="$(edge_cli --bl suggest --hours "$hours" --min-ips "$min_ips" --json 2>/dev/null || echo '[]')"
                 local -a sug_cidrs=()
-                mapfile -t sug_cidrs < <(python3 -c 'import json,sys; print("\n".join(x["cidr"] for x in json.loads(sys.argv[1])))' "$sug_json" 2>/dev/null || true)
+                mapfile -t sug_cidrs < <("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print("\n".join(x["cidr"] for x in json.loads(sys.argv[1])))' "$sug_json" 2>/dev/null || true)
                 if (( ${#sug_cidrs[@]} == 0 )); then
                     continue
                 fi

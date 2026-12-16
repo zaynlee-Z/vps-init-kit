@@ -160,7 +160,7 @@ _configure_docker_daemon_json() {
     [[ "${IS_CONTAINER:-false}" == "true" ]] && live_restore_bool="false"
 
     local result dns_changed invalid
-    result="$(python3 - "$daemon_file" "${DOCKER_LOG_MAX_SIZE:-10m}" "${DOCKER_LOG_MAX_FILE:-3}" \
+    result="$("${VPSKIT_PYTHON:-python3}" - "$daemon_file" "${DOCKER_LOG_MAX_SIZE:-10m}" "${DOCKER_LOG_MAX_FILE:-3}" \
         "${DOCKER_DNS_SERVERS-1.1.1.1,8.8.8.8}" "$live_restore_bool" <<'PY'
 import json
 from pathlib import Path

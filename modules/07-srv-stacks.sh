@@ -17,7 +17,7 @@ fi
 readonly SRV_PORTS_FILE="$SRV_ROOT/ops/ports.env"
 
 _srv_registry() {
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/stack_registry.py" "$@"
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/stack_registry.py" "$@"
 }
 
 _srv_selected() {
@@ -133,7 +133,7 @@ _normalize_sub_path() {
 }
 
 _srv_state() {
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_restore.py" "$@"
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/srv_restore.py" "$@"
 }
 
 _srv_load_ports() {
@@ -273,7 +273,7 @@ request-log: true
 pprof:
   enable: false
 
-# 原生多号容灾自愈与长思考流式保活（Codex 调度交由 codex-fleet-manager；其无可用号时回落原生 fill-first）
+# 原生多号容灾自愈与长思考流式保活（原生 fill-first 调度 + codex-quota-guard 硬额度准入保护）
 request-retry: 3
 max-retry-interval: 30
 quota-exceeded:
@@ -287,7 +287,7 @@ streaming:
   bootstrap-retries: 1
 nonstream-keepalive-interval: 15
 
-# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins 一键拉取 SHA256 校验安装 8 款官方 .so）
+# 原生只读插件流水线（执行 sudo vpskit --cpa-plugins --pull 一键拉取 SHA256 校验安装 8 款官方 .so 并升级镜像）
 plugins:
   enabled: true
   dir: "/CLIProxyAPI/plugins"
@@ -300,11 +300,13 @@ plugins:
       priority: 100
       state_path: "/CLIProxyAPI/plugin-data/secret-manager/state.json"
 
-    # [2] Fleet Manager 只调度 CPA 账号优先级最高的 Codex 组。每个账号可开启 10% 保护。
-    #     全组受保护时 CPA 仍可能回退选用其中一个账号。Compose 指定可写的状态目录。
-    codex-fleet-manager:
+    # [2] Codex OAuth 5h/周额度硬准入保护（单号达线换号，全号达线返回 429 绝不回退偷吃最后 10%）
+    #     默认 88% 留 2% 并发在途余量以实际保底 ≥10%；需 CPA v8.1.18+（RPC Schema 12）
+    codex-quota-guard:
       enabled: true
-      priority: 80
+      five_hour_used_percent: 88
+      weekly_used_percent: 88
+      refresh_seconds: 15
 
     # [3] Codex 多号切路由安全保护（route_affinity 设为 false 不抢调度，切号时自动 strip 清理跨号加密状态防 400）
     codex-switch-guard:
@@ -326,7 +328,7 @@ plugins:
       refresh_interval_seconds: 1500
       early_refresh_seconds: 900
 
-    # [5] 多渠道 5h 窗口重置自动点火与 Bark/Telegram/Webhook 额度告警（轮询放宽至 900s 避免与 codex-fleet-manager 重复刷接口）
+    # [5] 多渠道 5h 窗口重置自动点火与 Bark/Telegram/Webhook 额度告警（轮询放宽至 900s 降低上游探测频率）
     lamplighter:
       enabled: true
       priority: 15
@@ -438,7 +440,7 @@ _srv_snippets() {
     local shield=false ids
     ids="$(_srv_ids)" || return 1
     _srv_shield_enabled && shield=true
-    PYTHONDONTWRITEBYTECODE=1 python3 "$VPSKIT_ROOT/lib/srv_admin_bind.py" snippets "$SRV_ROOT" "$ids" "$shield" \
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "$VPSKIT_ROOT/lib/srv_admin_bind.py" snippets "$SRV_ROOT" "$ids" "$shield" \
         "$SRV_DOMAIN" "${SUI_NET_IP:-}" "${NPM_NET_IP:-}" "${SUI_SUB_PATH:-/sub/}"
 }
 
@@ -513,7 +515,7 @@ _render_stack_files() {
         fi
     fi
 
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$SRV_ROOT" "$ids" || return 1
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$SRV_ROOT" "$ids" || return 1
     _srv_snippets || return 1
 
     # 幂等写入各服务的 .env (已存在则绝不覆盖用户手改过的参数)
@@ -877,8 +879,7 @@ ${shield_proxy}
    - **Keeper 用量与配额面板**：随 \`03-cpa\` 一并启动 \`cpa-keeper\` 容器；在 CPA 后台左侧栏直接点 \`Keeper\`（或直开 \`https://ops-cpa.${SRV_DOMAIN}/keeper/\`），使用底部附录的 **Keeper 登录密码** 即可解锁持久用量统计、导出备份与号池监控。
    - **添加号池**：在 \`OAuth Providers\` 点击 Antigravity / Claude / Codex 获取登录链接，本地浏览器授权后将跳转失败的 \`http://localhost:...\` 完整 URL 粘贴回面板即可落盘。
    - **按用途/熟人分 Key（Keeper 100% 识别）**：点侧栏 \`API Key Manager\`（\`cpa-secret-manager\`），直接创建官方同构 \`sk-...\` 密钥，为每把 Key 设置中文备注、过期时间、Token/金额预算上限与**独立模型白名单**（客户端填 \`https://api.${SRV_DOMAIN}/v1\`）。
-   - **Fleet Manager 只显示一个账号时**，在 CPA 认证文件列表核对 Codex 凭据数量和账号优先级。插件只接管最高组。要共同调度，把目标账号设为相同的最高优先级，再到 Fleet Manager 刷新额度并核对账号数。
-   - **10% 保护**需要在每个账号的【Edit】开启 Protection mode，【Settings】中可分别设置 5 小时和周阈值。插件依据最近一次额度读数避开受保护账号。全部候选不可用时 CPA 仍可能回退选中受保护账号。若要立即停止向某个账号派发新请求，在 CPA 认证文件列表停用该凭据，窗口重置后再启用。
+   - **Codex ≥10% 硬额度保护（\`codex-quota-guard\`）**：选号后拦截（含 sticky session），默认 \`five_hour_used_percent: 88\` / \`weekly_used_percent: 88\`（留 2% 给在途并发缓冲，\`refresh_seconds: 15\`）。单号到线自动换下一个可用号，全号达线直接返回 \`429\` 绝不回退偷吃最后 10%，查询失败 fail-closed 返回 \`503\`。需 CPA \`v8.1.18+\`（RPC Schema 12）；状态查看：\`GET /v0/management/plugins/codex-quota-guard/status?refresh=1\`。
    - \`codex-switch-guard\`（\`strip\`）自动清理 Codex 跨号加密状态；\`antigravity-proactive-refresh\` 提前续期防 \`401\`；\`Lamplighter\` 设置页可配 Bark/Telegram 告警与 5h 点火。
 4. **s-ui 路由一键导入**：
    - 【出站管理】新建 \`SOCKS\` 出站：标签 \`warp-out\`，地址 \`${WARP_NET_IP}\`，端口 \`1080\`，版本 \`5\`；
@@ -917,8 +918,8 @@ sudo vpskit --npm-reset-pw
 sudo vpskit --edge-audit
 sudo vpskit --audit
 
-# 5. 一键从官方源拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件
-sudo vpskit --cpa-plugins
+# 5. 一键从官方源拉取、SHA256 强校验并只读锁定 03-cpa 全套原生 .so 插件（--pull 同步拉取重建最新 cpa 镜像）
+sudo vpskit --cpa-plugins --pull
 
 # 6. [按需启停] 关闭/重新开启 03-cpa 会话归档收集器 (默认已开启并受每日 15GiB GC 红线守护)
 # 关闭：先修改 /srv/data/cpa/config.yaml 中 cpa-session-archive.enabled 为 false，再执行（务必指定服务名防停掉 cpa/cpa-keeper）：
@@ -1061,10 +1062,10 @@ srv_npmplus_reset_password() {
     fi
 
     local default_email=""
-    if command -v python3 >/dev/null 2>&1; then
+    if command -v "${VPSKIT_PYTHON:-python3}" >/dev/null 2>&1; then
         log_info "正在从宿主机读取 /srv/data/npmplus SQLite 数据库中的有效管理员邮箱..."
         local users_out=""
-        users_out="$(python3 -c "
+        users_out="$("${VPSKIT_PYTHON:-python3}" -c "
 import sqlite3, glob
 for db in sorted(glob.glob('/srv/data/npmplus/**/*.sqlite', recursive=True)):
     try:
@@ -1507,7 +1508,7 @@ srv_services_menu() {
             "管理容器和当前模式已启用的服务。"
         printf '  %b[1]%b 容器总览与重启\n' "$C_GREEN" "$C_RESET"
         [[ "$npm" == true ]] && printf '  %b[2]%b NPMplus 维护与改密\n' "$C_CYAN" "$C_RESET"
-        [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
+        [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验与镜像升级\n' "$C_CYAN" "$C_RESET"
         if cap_enabled srv; then echo "  [5] 业务栈清单、预览、启用与停用"; fi
         [[ "$komari" == true ]] && printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
@@ -1540,13 +1541,19 @@ srv_services_menu() {
 #   - 写入 request-log 时，同步把过小的 logs-max-total-size-mb 抬到 1024
 #   - plugins.configs.request-viewer 缺少 logs-dir / ws-listen 时补齐
 _srv_cpa() {
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/cpa_config.py" "$SRV_ROOT" "$@"
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/cpa_config.py" "$SRV_ROOT" "$@"
 }
 
 _srv_cpa_ensure_viewer_config() {
     local out
     out="$(_srv_cpa viewer)" || return 1
-    log_info "CPA request-viewer: ${out}"
+    [[ -n "$out" ]] && log_info "CPA request-viewer: ${out}" || true
+}
+
+_srv_cpa_ensure_quota_guard_config() {
+    local out
+    out="$(_srv_cpa quota-guard)" || return 1
+    [[ -n "$out" ]] && log_info "CPA codex-quota-guard: ${out}" || true
 }
 
 # 仅信任 NPMplus 单 IP 透传真实调用方 IP，兼容 v8 与旧扁平布局。
@@ -1554,7 +1561,57 @@ _srv_cpa_ensure_trusted_proxies() {
     _srv_selected 01-npmplus || return 0
     local out
     out="$(_srv_cpa trusted-proxies "${NPM_NET_IP:-}")" || return 1
-    log_info "CPA trusted-proxies: ${out}"
+    [[ -n "$out" ]] && log_info "CPA trusted-proxies: ${out}" || true
+}
+
+# 读取运行中 cpa 容器的版本号（格式如 8.1.29），失败时返回空字符串。
+_srv_cpa_running_version() {
+    command -v docker >/dev/null 2>&1 || return 0
+    docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa' || return 0
+    local raw="" ver=""
+    raw="$(docker exec cpa ./CLIProxyAPI -h 2>&1 | head -n 5 || true)"
+    if [[ "$raw" =~ CLIProxyAPI[[:space:]]+Version:[[:space:]]*v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+        ver="${BASH_REMATCH[1]}"
+    else
+        raw="$(docker logs --tail 200 cpa 2>&1 | grep -m1 'CLIProxyAPI Version:' || true)"
+        if [[ "$raw" =~ CLIProxyAPI[[:space:]]+Version:[[:space:]]*v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            ver="${BASH_REMATCH[1]}"
+        fi
+    fi
+    printf '%s' "$ver"
+}
+
+# 判断 semver $1 是否严格小于 $2（如 8.1.8 < 8.1.18）。
+_srv_cpa_version_lt() {
+    local a="$1" b="$2"
+    [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
+    [[ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" == "$a" ]]
+}
+
+# 拉取最新 cpa 镜像并原地重建容器（仅更新 cpa 服务，拉取失败绝不停机）。
+_srv_cpa_pull_and_recreate() {
+    local compose_file="${SRV_ROOT}/stacks/03-cpa/compose.yaml"
+    local env_file="${SRV_ROOT}/stacks/03-cpa/.env"
+    [[ -f "$compose_file" ]] || {
+        log_err "未找到 ${compose_file}，无法通过 Docker Compose 拉取并重建 cpa 镜像。"
+        return 1
+    }
+    local -a cmd=(docker compose -f "$compose_file")
+    [[ -f "$env_file" ]] && cmd+=(--env-file "$env_file")
+    log_info "正在拉取最新 CPA 镜像 (docker compose pull cpa)..."
+    "${cmd[@]}" pull cpa || {
+        log_err "拉取 CPA 最新镜像失败，已保留当前运行容器不变。"
+        return 1
+    }
+    log_info "正在重建 cpa 容器以应用最新镜像与只读插件..."
+    "${cmd[@]}" up -d --no-deps cpa || return 1
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
+        docker restart cpa-session-collector >/dev/null || return 1
+        log_ok "cpa-session-collector 容器已同步重启并加载最新归档器二进制。"
+    fi
+    local new_ver=""
+    new_ver="$(_srv_cpa_running_version)"
+    log_ok "cpa 容器已升级并重建完成${new_ver:+（当前版本: v${new_ver}）}。"
 }
 
 srv_cpa_sync_plugins() {
@@ -1570,24 +1627,41 @@ srv_cpa_sync_plugins() {
     esac
 
     if ! command -v curl >/dev/null 2>&1; then
-        apt_update_safe || return 1
-        apt_install_safe curl ca-certificates || return 1
+        pkg_install curl ca-certificates || return 1
     fi
 
     SRV_SELECTION=03-cpa _srv_ensure_service_users || return 1
     GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}" _srv_cpa plugin-sync "$goarch" || return 1
+    _srv_cpa_ensure_quota_guard_config || return 1
     _srv_cpa_ensure_viewer_config || return 1
     _srv_cpa_ensure_trusted_proxies || return 1
 
     if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa'; then
-        if [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "检测到 cpa 容器正在运行，是否立即重启以加载最新插件动态库？" "y"; then
+        local cpa_ver="" needs_upgrade="false" compose_file="${SRV_ROOT}/stacks/03-cpa/compose.yaml"
+        cpa_ver="$(_srv_cpa_running_version)"
+        if [[ -n "$cpa_ver" ]] && _srv_cpa_version_lt "$cpa_ver" "8.1.18"; then
+            needs_upgrade="true"
+            log_warn "检测到当前 cpa 容器版本为 v${cpa_ver}，低于 codex-quota-guard 所需的 v8.1.18（RPC Schema 12），需拉取最新镜像并重建容器。"
+        fi
+
+        if [[ "${CLI_CPA_PULL:-false}" == "true" ]]; then
+            _srv_cpa_pull_and_recreate || return 1
+        elif [[ -f "$compose_file" && "${NON_INTERACTIVE:-false}" != "true" ]] && \
+            prompt_confirm "检测到 cpa 容器正在运行，是否拉取最新 CPA 镜像并重建容器以加载最新插件（codex-quota-guard 需 v8.1.18+）？" "y"; then
+            _srv_cpa_pull_and_recreate || return 1
+        elif [[ "${NON_INTERACTIVE:-false}" == "true" ]] || prompt_confirm "是否仅重启现有 cpa 容器以加载最新插件动态库？" "y"; then
             if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'cpa-session-collector'; then
                 docker restart cpa-session-collector >/dev/null || return 1
                 log_ok "cpa-session-collector 容器已同步重启并加载最新归档器二进制。"
             fi
             docker restart cpa >/dev/null || return 1
             log_ok "cpa 容器已平滑重启并加载最新只读插件。"
+            if [[ "$needs_upgrade" == "true" ]]; then
+                log_warn "当前仍停留在 CPA v${cpa_ver}，请执行 sudo vpskit --cpa-plugins --pull 升级镜像以启用 codex-quota-guard。"
+            fi
         fi
+    elif [[ "${CLI_CPA_PULL:-false}" == "true" && -f "${SRV_ROOT}/stacks/03-cpa/compose.yaml" ]] && command -v docker >/dev/null 2>&1; then
+        _srv_cpa_pull_and_recreate || return 1
     fi
 }
 
@@ -1847,7 +1921,7 @@ srv_backup_archive() (
         tar -C "$srv_parent" --numeric-owner "${tar_excludes[@]}" -czpf "$archive_tmp" "${include_items[@]}" || return 1
     fi
     chmod 0600 -- "$archive_tmp" || return 1
-    if ! python3 - "$archive_tmp" 2>/dev/null <<'PYTHON'
+    if ! "${VPSKIT_PYTHON:-python3}" - "$archive_tmp" 2>/dev/null <<'PYTHON'
 import os
 import sys
 path = sys.argv[1]
@@ -2018,7 +2092,7 @@ srv_restore_archive() (
 
     _srv_state clear-runtime "$work/srv" || return 1
     _srv_state migrate-edge "$work/srv" || return 1
-    PYTHONDONTWRITEBYTECODE=1 python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$work/srv" "$(_srv_ids)" || return 1
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/srv_admin_bind.py" "$work/srv" "$(_srv_ids)" || return 1
     detect_network
     if _srv_selected 07-derper && [[ -n "${PUBLIC_IPV4:-}" ]]; then
         _srv_state derp-host "$work/srv" "$PUBLIC_IPV4" || return 1

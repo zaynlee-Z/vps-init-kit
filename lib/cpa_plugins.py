@@ -21,7 +21,7 @@ from safe_paths import apply_metadata, directory, ensure_dir, regular, replace_f
 
 PLUGINS = {
     "cpa-secret-manager": "ygq-future/cpa-secret-manager",
-    "codex-fleet-manager": "doer-ee/cpa-plugin-codex-fleet-manager",
+    "codex-quota-guard": "TYzzt/codex-quota-guard",
     "codex-switch-guard": "Rat0323/cpa-plugin-codex-switch-guard",
     "antigravity-proactive-refresh": "Senn-s-Team/cpa-antigravity-proactive-refresh",
     "lamplighter": "PosvdM/cpa-plugin-lamplighter",
@@ -31,7 +31,7 @@ PLUGINS = {
 }
 RETIRED = ("cpa-manager-plus", "privacyfilter", "quota-auto-balance", "quota-pacer",
            "cpa-key-policy", "cpa-reductant", "client-guard", "live-routes",
-           "cpa-prometheus", "team-routing")
+           "cpa-prometheus", "team-routing", "codex-fleet-manager")
 MACHINE = {"amd64": 62, "arm64": 183}
 COLLECTOR = "cpa-session-collector"
 COLLECTOR_DIR = ".vpskit-bin"

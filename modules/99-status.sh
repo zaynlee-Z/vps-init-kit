@@ -162,7 +162,7 @@ _audit_docker_user() {
     else
         _audit_fail "缺失 IPv${family} Docker 防绕过规则 ($rules)"
     fi
-    if detail="$(python3 "${VPSKIT_ROOT}/lib/docker_user_audit.py" "$family" 2>&1)"; then
+    if detail="$("${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/docker_user_audit.py" "$family" 2>&1)"; then
         _audit_pass "IPv${family} 运行态 FORWARD → DOCKER-USER 与网桥拦截已核验"
     else
         _audit_fail "IPv${family} 运行态 DOCKER-USER 核验失败：${detail}"
@@ -336,7 +336,7 @@ run_module_security_audit() {
         fi
         if stack_enabled 01-npmplus && ! stack_enabled 02-s-ui && ! edge_managed &&
             docker ps --format '{{.Names}}' 2>/dev/null | grep -qx npmplus; then
-            PYTHONPATH="$VPSKIT_ROOT/lib" python3 -B -c '
+            PYTHONPATH="$VPSKIT_ROOT/lib" "${VPSKIT_PYTHON:-python3}" -B -c '
 from pathlib import Path
 from edge_runtime import Edge
 import sys
@@ -368,7 +368,7 @@ except (OSError, RuntimeError, ValueError) as exc:
         # 检查运行中核心容器的固定内网 IP 与 08-warp 公网零暴露
         if command -v docker >/dev/null 2>&1; then
             local admin_bindings
-            if admin_bindings="$(python3 "${VPSKIT_ROOT}/lib/srv_admin_bind.py" audit 2>&1)"; then
+            if admin_bindings="$("${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/srv_admin_bind.py" audit 2>&1)"; then
                 if [[ -n "$admin_bindings" ]]; then
                     _audit_pass "$admin_bindings"
                 fi
@@ -459,6 +459,23 @@ except (OSError, RuntimeError, ValueError) as exc:
                 _audit_pass "03-cpa 原生插件目录严格锁死 root:20030 只读防篡改边界"
             else
                 _audit_fail "03-cpa 插件目录存在非 root 属主或组/全局写权限 (${p_owner}, 违规项: ${p_writable:-无})"
+            fi
+
+            local has_guard="" has_legacy_cfm=""
+            has_guard="$(find /srv/data/cpa/plugins/linux -maxdepth 2 -type f -name 'codex-quota-guard*.so' -print -quit 2>/dev/null || true)"
+            has_legacy_cfm="$(find /srv/data/cpa/plugins/linux -maxdepth 2 -type f -name 'codex-fleet-manager*.so' -print -quit 2>/dev/null || true)"
+            if [[ -n "$has_guard" ]] && declare -F _srv_cpa_running_version >/dev/null; then
+                local cpa_ver=""
+                cpa_ver="$(_srv_cpa_running_version)"
+                if [[ -n "$cpa_ver" ]]; then
+                    if _srv_cpa_version_lt "$cpa_ver" "8.1.18"; then
+                        _audit_warn "03-cpa 运行版本 (v${cpa_ver}) 低于 v8.1.18，codex-quota-guard (Schema 12) 将无法加载；请执行 sudo vpskit --cpa-plugins --pull"
+                    else
+                        _audit_pass "03-cpa 运行版本 (v${cpa_ver}) 满足 codex-quota-guard (Schema 12) 要求"
+                    fi
+                fi
+            elif [[ -n "$has_legacy_cfm" ]]; then
+                _audit_warn "03-cpa 仍在使用已退场的 codex-fleet-manager，建议执行 sudo vpskit --cpa-plugins --pull 升级为 codex-quota-guard 硬保护"
             fi
         fi
     fi

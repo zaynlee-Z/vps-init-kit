@@ -119,6 +119,7 @@ CLI_BACKUP_KEEP_SNAPSHOTS=""
 CLI_BACKUP_KEEP_SRV_ARCHIVES=""
 CLI_DRY_RUN="false"
 CLI_NPM_REBUILD="false"
+CLI_CPA_PULL="false"
 CLI_LIVE_SOURCES=""
 CLI_LIVE_IP=""
 CLI_LIVE_DENY_ONLY="false"
@@ -223,7 +224,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --edge-init-from-srv [--root DIR] [--domain DOMAIN] [--wan IFACE] [--web IFACE=IP] [--no-units]
                                               从网卡与 ports.env 生成 edge.json，可跳过 systemd 单元安装
                                               两个 --root 入口均读取 DIR 下的能力声明，未声明时沿用 Legacy（含 Shield）
-  --cpa-plugins                             校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器
+  --cpa-plugins [--pull]                    校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器（--pull 同步拉取重建最新 cpa 镜像）
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | edge | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
@@ -455,6 +456,10 @@ parse_args() {
                 ACTION_MODE="cpa-plugins"
                 shift
                 ;;
+            --pull)
+                CLI_CPA_PULL="true"
+                shift
+                ;;
             --audit)
                 ACTION_MODE="audit"
                 shift
@@ -659,6 +664,9 @@ parse_args() {
     fi
     if [[ "$CLI_NPM_REBUILD" == true && "$ACTION_MODE" != npm-repair ]]; then
         die "--rebuild 仅用于 --npm-repair"
+    fi
+    if [[ "$CLI_CPA_PULL" == true && "$ACTION_MODE" != cpa-plugins ]]; then
+        die "--pull 仅用于 --cpa-plugins"
     fi
     if [[ -n "$CLI_LIVE_SOURCES$CLI_LIVE_IP" || "$CLI_LIVE_DENY_ONLY" == true || "$CLI_LIVE_WHITELIST_ONLY" == true || "$CLI_LIVE_RAW" == true || "$CLI_LIVE_NO_COLOR" == true ]] && [[ "$ACTION_MODE" != live-inbound ]]; then
         die "--sources / --ip / --deny-only / --whitelist-only / --raw / --no-color 仅用于 --live"

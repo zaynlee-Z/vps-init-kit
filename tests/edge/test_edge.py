@@ -207,7 +207,7 @@ srv_restore_archive "$3"
     def test_edge_wizard_compiles_preview_and_propagates_discovery_errors(self):
         module = REPO / "modules/08-edge.sh"
         source = module.read_text()
-        preview = source.split("python3 - <<'PYTHON'\n", 1)[1].split("\nPYTHON", 1)[0]
+        preview = source.split(' - <<\'PYTHON\'\n', 1)[1].split("\nPYTHON", 1)[0]
         snippet = self.root / "preview.py"
         snippet.write_text(preview + "\n")
         py_compile.compile(str(snippet), doraise=True)

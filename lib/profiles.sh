@@ -105,7 +105,7 @@ _profile_downgrade() {
     if [[ "$root" == / ]]; then
         shield_cli rollback --yes || return 1
     else
-        PYTHONPATH="$VPSKIT_ROOT/lib" python3 -B -c '
+        PYTHONPATH="$VPSKIT_ROOT/lib" "${VPSKIT_PYTHON:-python3}" -B -c '
 from pathlib import Path
 import sys
 from shield_lifecycle import stop

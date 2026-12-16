@@ -30,7 +30,7 @@
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援**：Dockge / NPMplus / s-ui / CPA / VPSKit Shield 支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
    - **公开共享服务正常外网访问**：网盘（FileBrowser）、密码库（Vaultwarden）、监控（Komari）、订阅与 CPA `/v1/`（含 `/v1beta/` 多协议防扫防漏）接口均通过 NPMplus `443` 标准 HTTPS 安全对外提供服务，Fail2ban 短窗口精准猎杀异常探测并自动豁免 `429/499`。
-   - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins`），将精简严选的 8 款官方插件（`cpa-secret-manager` / `codex-fleet-manager` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`〔默认停用〕/ `request-viewer`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
+   - **`03-cpa` 只读插件防篡改与低开销协同**：内置宿主机 SHA-256 强校验插件同步器（`--cpa-plugins [--pull]`），将精简严选的 8 款官方插件（`cpa-secret-manager` / `codex-quota-guard` / `codex-switch-guard` / `antigravity-proactive-refresh` / `lamplighter` / `keeper` / `cpa-session-archive`〔默认停用〕/ `request-viewer`）锁死为 `root:20030` 只读挂载；同栈集成非特权旁路容器 `cpa-keeper`（`cpa-usage-keeper`，同源挂载于 `ops-cpa.<主域名>/keeper/`）与 `15GiB` 归档容量红线守护。
    - **`08-warp` 纯内网隔离出口**：在容器内提供 Cloudflare WARP IPv6/IPv4 双栈 SOCKS5/HTTP 出口解决 Google/YouTube 送中与 AI/流媒体限制，零宿主机路由污染。内存上限 512 MiB，预留 128 MiB。默认每周日 04:30 起随机延迟最多 10 分钟，仅重启运行中的 warp；`WARP_RESTART_CALENDAR` 留空可跳过定时器安装。
    - **`09-subboost` 可视化订阅转换与私有模板库**：集成 [`SubBoost/subboost`](https://github.com/SubBoost/subboost) 官方镜像栈，将 PostgreSQL 数据库与定时刷新器锁死在无外网私有网桥 `net_subboost_internal`；对外通过 NPMplus + `subboost-guard.conf` 承载，兼顾**游客纯前端无状态转换**与**管理员加密多套模板库 + 托管订阅自动刷新**。
 7. **公网边缘防护、地区 `451` 准入、手工白名单与 Spamhaus DROP 情报 (`08-edge.sh` + `lib/edge_*.py`)**
@@ -212,8 +212,8 @@ sudo vpskit --init-srv --sync-srv-templates \
   --sui-sub-path /sub/ \
   --n100-ts-ip 100.64.0.254
 
-# 宿主机一键拉取、SHA-256 强校验并只读锁权安装 03-cpa 全套原生插件与归档器
-sudo vpskit --cpa-plugins
+# 宿主机一键拉取、SHA-256 强校验并只读锁权安装 03-cpa 全套原生插件与归档器（加 --pull 同步拉取重建最新 cpa 镜像）
+sudo vpskit --cpa-plugins --pull
 
 # 跨机迁移打包（自动暂停容器保 SQLite 一致性、排除日志与宿主运行态、强制 0600，支持 GPG 加密）
 sudo vpskit --backup-srv --encrypt --exclude-cpa-archive
@@ -341,8 +341,7 @@ sudo vpskit --edge-bans
    - **启动与归档开关**：因默认开启了 `cpa-session-archive`（已收敛缓冲为 `32/4MB` 降低内存峰值），启动 `03-cpa` 请用 `cd /srv/stacks/03-cpa && sudo docker compose --profile archive up -d`（同时拉起 `cpa`、`cpa-keeper` 与私网隔离的 `cpa-session-collector`，并受每日 `15GiB` 红线 GC 守护）；后续如需停用归档，将 `/srv/data/cpa/config.yaml` 中 `cpa-session-archive.enabled` 改为 `false` 并执行 `sudo docker compose --profile archive stop cpa-session-collector && sudo docker restart cpa`。
    - **日常运维与插件配合**：
      - **API Key Manager (`cpa-secret-manager`) & Keeper**：侧栏点 `API Key Manager` 创建官方原生 `sk-...` 密钥，按用途/熟人设中文备注、过期时间、Token/金额预算及**单 Key 模型白名单**——**`Keeper` 100% 识别每把 Key**（使用 `/srv/ops/ports.env` 中的 `KEEPER_LOGIN_PASSWORD` 登录 `/keeper/` 查看账单与生成单 Key 分享页）。
-     - **Fleet Manager 只显示一个 Codex 账号时**，先在 CPA 的认证文件列表核对 Codex 凭据数量和各自的账号优先级。Fleet Manager 只列出最高 CPA 优先级组。要让多个账号一起调度，把希望纳入的账号设为相同的最高优先级（例如全部为 `0`），再到 Fleet Manager 刷新额度并核对账号数。插件配置中的 `priority: 80` 控制插件执行顺序。
-     - **10% 额度保护**需要在每个账号的 **Edit → Protection mode** 开启。**Settings** 中 5 小时和周额度的默认阈值均为 10%。读到任一适用窗口剩余 ≤10% 时，插件会优先选其他可用账号。全部候选都不可用时，CPA 的 `fill-first` 回退仍可能选中受保护账号。两次额度读取之间也可能用穿阈值。若要停止向某个账号派发新请求，可在 CPA 认证文件列表中停用该凭据，窗口重置后再启用。已发出的请求仍可能消耗额度。[Fleet Manager 账号保护与调度说明](https://github.com/doer-ee/cpa-plugin-codex-fleet-manager/blob/v0.5.0/README.zh-CN.md)
+     - **Codex ≥10% 硬额度保护 (`codex-quota-guard`)**：已替代原 `codex-fleet-manager`（旧 `.so` 会在 `--cpa-plugins` 同步时自动退场清理）。插件在选号之后（含 sticky session）按 `wham/usage`（15 秒缓存）执行硬准入拦截，默认配置 `five_hour_used_percent: 88` 与 `weekly_used_percent: 88`（留 2% 给在途并发请求以实际保底 ≥10%）。单号达线后返回凭据级拒绝由 CPA 自动切换下一可用号；**全部账号均达线时直接返回 HTTP 429，绝不回退 `fill-first` 抽干最后 10%**；额度无法查询时 fail-closed 返回 HTTP 503。依赖 **CPA `v8.1.18+`（RPC Schema 12）**，已有老版本主机请执行 `sudo vpskit --cpa-plugins --pull` 一键同步插件并拉取重建最新 `cpa` 镜像；可在 `config.yaml` 或 CPAMC 插件设置页微调阈值，并通过 `GET /v0/management/plugins/codex-quota-guard/status?refresh=1` 查看实时状态。
      - `codex-switch-guard` 采用 `strip` 策略清洗 Codex 跨号加密状态防 `400`；`antigravity-proactive-refresh` 提前续期防 `401`；`lamplighter` 可配 Bark/Telegram 告警与 5h 点火。
 
 ### 6. 备份规范、快照管理与系统清理
