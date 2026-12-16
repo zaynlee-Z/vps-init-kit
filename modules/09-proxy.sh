@@ -579,14 +579,17 @@ cloud = p.get("firewall_mode", "host-ufw") == "cloud-sg"
 group = p["cloud_security_group"]
 if cloud:
     print("防火墙模式  cloud-sg（云厂商安全组托管，未改动本机 SSH / UFW）")
-print("云安全组（IPv4/IPv6）")
-if cloud:
-    print("  请在云厂商控制台放行下列端口及可信来源；Komari 仅需出站。")
+    print("云安全组端口")
 else:
+    print("云安全组（IPv4/IPv6）")
     print("  1. 保留救援会话，先放行 SSH 白名单。\n  2. 同步主机 UFW 与 DOCKER-USER。")
     print("  3. 放行下列端口及来源。")
 for rule in group["ingress"]:
-    print("    ", rule["tag"], "%s/tcp" % rule["port"], ", ".join(rule["sources"]) or ("请在云安全组指定允许来源" if cloud else "无公网来源"))
+    sources = ", ".join(rule["sources"])
+    if cloud:
+        print("  {}  {}/tcp".format(rule["tag"], rule["port"]) + ("  " + sources if sources else ""))
+    else:
+        print("    ", rule["tag"], "%s/tcp" % rule["port"], sources or "无公网来源")
 if cloud:
     state = json.loads(Path(sys.argv[1]).read_text())
     port = state["sui_panel_port"]

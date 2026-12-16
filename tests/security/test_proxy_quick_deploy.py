@@ -1213,6 +1213,67 @@ _komari_journal_event
                 self.assertNotIn("?", facts["endpoint"])
 
 
+class ListenerInventoryTests(unittest.TestCase):
+    def test_debian_gcp_resolved_llmnr_listeners(self):
+        sockets = (
+            'udp UNCONN 0 0 10.148.0.2%ens4:68 0.0.0.0:* users:(("systemd-network",pid=5,fd=3))\n'
+            'udp UNCONN 0 0 0.0.0.0:5355 0.0.0.0:* users:(("systemd-resolve",pid=6,fd=3))\n'
+            'udp UNCONN 0 0 [::]:5355 [::]:* users:(("systemd-resolve",pid=6,fd=4))\n'
+            'tcp LISTEN 0 4096 0.0.0.0:5355 0.0.0.0:* users:(("systemd-resolve",pid=6,fd=5))\n'
+            'tcp LISTEN 0 4096 [::]:5355 [::]:* users:(("systemd-resolve",pid=6,fd=6))\n'
+            'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=6,fd=7))\n'
+            'tcp LISTEN 0 4096 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=6,fd=8))\n'
+            'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=7,fd=3))\n'
+            'tcp LISTEN 0 4096 0.0.0.0:2053 0.0.0.0:* users:(("docker-proxy",pid=8,fd=3))\n'
+            'tcp LISTEN 0 4096 [::]:443 [::]:* users:(("docker-proxy",pid=9,fd=3))'
+        )
+        state = {"sui_panel_port": 2053, "reality_port": 443}
+        self.assertEqual(proxy._unexpected(list(proxy._listeners(sockets)), state), [])
+        for proto, status in (("tcp", "LISTEN"), ("udp", "UNCONN")):
+            with self.subTest(proto=proto):
+                rogue = f'{proto} {status} 0 128 0.0.0.0:5355 0.0.0.0:* users:(("rogue",pid=10,fd=3))'
+                self.assertEqual(proxy._unexpected(list(proxy._listeners(sockets + "\n" + rogue)), state), [5355])
+
+    def test_debian_udp_services_are_ignored_but_unexpected_listeners_are_reported(self):
+        listeners = list(proxy._listeners(
+            'udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:(("systemd-network",pid=5,fd=3))\n'
+            'udp UNCONN 0 0 [::]:546 [::]:* users:(("systemd-network",pid=5,fd=4))\n'
+            'udp UNCONN 0 0 0.0.0.0:123 0.0.0.0:* users:(("systemd-timesyn",pid=6,fd=3))\n'
+            'udp UNCONN 0 0 [fe80::1%eth0]:546 [::]:*\n'
+            'udp UNCONN 0 0 fe80::1%eth0:546 [::]:*\n'
+            'udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("tailscaled",pid=7,fd=3))\n'
+            'tcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n'
+            'tcp LISTEN 0 128 0.0.0.0:111 0.0.0.0:* users:(("rpcbind",pid=8,fd=3),("systemd",pid=1,fd=4))'
+        ))
+        self.assertEqual(proxy._unexpected(listeners, {}), [111, 8080])
+        self.assertEqual(proxy._unexpected_details(listeners, {}), ["111/tcp(rpcbind)", "8080/tcp"])
+
+    def test_cloud_mode_only_exempts_tcp_sshd_listeners(self):
+        sockets = (
+            'tcp LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=5,fd=3))\n'
+            'tcp LISTEN 0 128 [::]:22223 [::]:* users:(("sshd-session",pid=6,fd=3))\n'
+            'tcp LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("fake-sshd",pid=7,fd=3))\n'
+            'udp UNCONN 0 0 [::]:22222 [::]:* users:(("sshd",pid=5,fd=4))'
+        )
+        listeners = list(proxy._listeners(sockets))
+        self.assertEqual(proxy._unexpected(listeners, {}), [8080, 22222, 22223])
+        self.assertEqual(proxy._unexpected(listeners, {}, cloud_managed=True), [8080, 22222])
+        self.assertEqual(proxy._unexpected_details(listeners, {}, cloud_managed=True),
+                         ["22222/udp(sshd)", "8080/tcp(fake-sshd)"])
+
+        def run(*args):
+            if args == ("ss", "-Htulnp"):
+                return sockets.encode()
+            raise FileNotFoundError(args[0])
+
+        with mock.patch.object(proxy, "_run", side_effect=run), \
+                mock.patch.object(proxy, "_read", side_effect=FileNotFoundError), \
+                mock.patch.object(proxy, "SuiAPI", side_effect=FileNotFoundError):
+            facts = proxy._live_checks({"firewall_mode": "cloud-sg"}, {}, komari={}, skip_sni_check=True)
+        self.assertEqual(facts["unexpected_public_ports"], [8080, 22222])
+        self.assertEqual(facts["unexpected_public_port_details"], ["22222/udp(sshd)", "8080/tcp(fake-sshd)"])
+
+
 class VerificationAndBackupTests(ProxySandbox):
     def setUp(self):
         super().setUp()
@@ -1270,6 +1331,21 @@ class VerificationAndBackupTests(ProxySandbox):
             self.assertIn("HTTP 流量未加密", output)
             self.assertIn("Tailscale", output)
             self.assertIn(f"ssh -L {port}:127.0.0.1:{port} {self.plan['ssh_user']}@{server}", output)
+
+    def test_verify_host_text_reports_unexpected_listeners_or_port_numbers(self):
+        ports = [111, 8080]
+        for changes, expected in (
+            ({"unexpected_public_ports": ports, "unexpected_public_port_details": ["111/tcp(rpcbind)", "8080/tcp"]},
+             "发现未预期监听: 111/tcp(rpcbind), 8080/tcp"),
+            ({"unexpected_public_ports": ports}, "发现未预期端口: 111, 8080"),
+            ({"unexpected_public_ports": ports, "unexpected_public_port_details": ["111/tcp(rpcbind)", 8080]},
+             "发现未预期端口: 111, 8080"),
+            ({"unexpected_public_ports": None}, "inventory"),
+        ):
+            with self.subTest(changes=changes):
+                path = self.file("facts.json", json.dumps(self.healthy_facts() | changes))
+                result = self.cli("verify-host", "--mock-state", path, "--format", "text", ok=False)
+                self.assertIn(f"  [FAIL] 额外公网监听 {expected}", result.stdout.splitlines())
 
     def test_skip_sni_check_requires_manual_confirmation_and_still_checks_client(self):
         for client, status in ((True, "MANUAL_CONFIRM"), (False, "FAIL")):
@@ -1973,13 +2049,35 @@ class CloudProxyVerificationTests(CloudProxySandbox):
         output = self.verify("--format", "text").stdout
         self.assertIn("防火墙与 SSH 模式  cloud-sg", output)
         port = self.instance["sui_panel_port"]
-        for label, ingress_port in (("SSH", 22), ("S-UI Panel", port),
-                                    ("REALITY", self.instance["reality_port"])):
-            self.assertIn(f"{label}  {ingress_port}/tcp  请在云安全组指定允许来源", output)
+        lines = output.splitlines()
+        index = lines.index("云安全组端口")
+        self.assertEqual(lines[index + 1:index + 4], [
+            "  VPSKit Proxy SSH  22/tcp",
+            f"  VPSKit Proxy S-UI Panel  {port}/tcp",
+            f"  VPSKit Proxy REALITY  {self.instance['reality_port']}/tcp",
+        ])
+        self.assertNotIn("云安全组操作顺序", output)
         tip, = [line for line in output.splitlines() if "ssh -L" in line]
         self.assertIn(f"ssh -L {port}:127.0.0.1:{port} <ssh_user>@198.51.100.1", tip)
         self.assertNotIn("sshgate", tip)
         self.assert_no_secrets(output, self.instance)
+
+    def test_cloud_reports_show_configured_sources_only_on_applicable_rows(self):
+        self.cli("ensure-instance", "--ssh-allowlist", "198.51.100.7,2001:db8::7")
+        port = self.instance["sui_panel_port"]
+        self.file(proxy.STATE / "delivery.json", json.dumps({"sui_panel_url": f"http://198.51.100.1:{port}/"}))
+        for output in (self.verify("--format", "text").stdout, self.shell("proxy_command report").stdout):
+            with self.subTest(output=output):
+                lines = output.splitlines()
+                index = lines.index("云安全组端口")
+                self.assertEqual(lines[index + 1:index + 4], [
+                    "  VPSKit Proxy SSH  22/tcp  198.51.100.7/32, 2001:db8::7/128",
+                    f"  VPSKit Proxy S-UI Panel  {port}/tcp",
+                    f"  VPSKit Proxy REALITY  {self.instance['reality_port']}/tcp",
+                ])
+                self.assertNotRegex(output, r"(?m)^  [1-4]\. ")
+                self.assertNotIn("请在云厂商控制台放行下列端口及可信来源", output)
+                self.assertNotIn("请在云安全组指定允许来源", output)
 
 
 class CloudProxyDeployTests(CloudProxySandbox):

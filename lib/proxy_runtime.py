@@ -870,18 +870,36 @@ def _ufw_tsv(path):
     return rules
 
 
-def _unexpected(listeners, state):
-    unexpected = set()
+def _unexpected_listeners(listeners, state, *, cloud_managed):
     for proto, addr, port, line in listeners:
-        if proto == "tcp" and port in (22, state.get("sui_panel_port"), state.get("reality_port")):
+        if port == 5355 and re.search(r'"systemd-resolve(?:d)?"', line):
             continue
-        if addr != "*" and any(ipaddress.ip_address(addr) in ipaddress.ip_network(n) for n in RESCUE):
+        if proto == "tcp" and (port in (22, state.get("sui_panel_port"), state.get("reality_port"))
+                               or (cloud_managed and re.search(r'"sshd(-session)?"', line))):
             continue
+        if addr != "*":
+            address = ipaddress.ip_address(addr)
+            if any(address in ipaddress.ip_network(n) for n in RESCUE):
+                continue
+            if proto == "udp" and port == 546 and address.version == 6 and address.is_link_local:
+                continue
         if proto == "udp" and ((port == 41641 and "tailscaled" in line)
-                               or (port in (68, 546) and re.search("dhclient|networkd|dhcpcd", line))
-                               or (port == 123 and re.search("ntpd|chronyd|timesyncd", line))):
+                               or (port in (68, 546) and re.search(r"dhclient|dhcpcd|systemd-network|networkd", line))
+                               or (port == 123 and re.search(r"ntpd|chronyd|systemd-timesyn|timesyncd", line))):
             continue
-        unexpected.add(port)
+        yield proto, port, line
+
+
+def _unexpected(listeners, state, *, cloud_managed=False):
+    return sorted({port for _, port, _ in _unexpected_listeners(listeners, state, cloud_managed=cloud_managed)})
+
+
+def _unexpected_details(listeners, state, *, cloud_managed=False):
+    unexpected = set()
+    for proto, port, line in _unexpected_listeners(listeners, state, cloud_managed=cloud_managed):
+        process = re.search(r'users:\(\("([^"]+)"', line)
+        endpoint = f"{port}/{proto}"
+        unexpected.add(f"{endpoint}({process[1]})" if process else endpoint)
     return sorted(unexpected)
 
 
@@ -925,7 +943,9 @@ def _live_checks(plan, state, komari=None, *, skip_sni_check=False):
         listeners = list(_listeners(output("ss", "-Htulnp")))
         facts["listening_ports"] = sorted({p for proto, addr, p, _ in listeners if proto == "tcp"
                                            and (addr == "*" or not ipaddress.ip_address(addr).is_loopback)})
-        facts["unexpected_public_ports"] = _unexpected(listeners, state)
+        cloud_managed = plan["firewall_mode"] == "cloud-sg"
+        facts["unexpected_public_ports"] = _unexpected(listeners, state, cloud_managed=cloud_managed)
+        facts["unexpected_public_port_details"] = _unexpected_details(listeners, state, cloud_managed=cloud_managed)
     if plan["firewall_mode"] == "host-ufw":
         with suppress(*PROBE_ERRORS):
             facts["ipv6_enabled"] = bool(re.search(r'^IPV6="?yes"?\s*$', _read("/etc/default/ufw"), re.M))
@@ -1095,6 +1115,9 @@ def verify_host(root, plan, state, mock=None, komari=None, *, skip_sni_check=Fal
     check("unexpected_public_ports", inventory=ports == [])
     if isinstance(ports, list):
         checks["unexpected_public_ports"]["ports"] = [p for p in ports if type(p) is int and 1 <= p <= 65535]
+    details = facts.get("unexpected_public_port_details")
+    if isinstance(details, list) and all(isinstance(detail, str) for detail in details):
+        checks["unexpected_public_ports"]["details"] = details
     checks["external_connectivity"] = {"status": "MANUAL_CONFIRM",
                                        "verify": "External SSH, panel, REALITY client and cloud security group rules"}
     ssh_sources = list(plan["ssh_allowlist"])
@@ -1130,20 +1153,19 @@ def _text_report(report):
                              firewall_mode=firewall_mode))
     print("REALITY", report.get("credentials", {}).get("vless_uri", report["delivery"]))
     print("配置", report["config"], "  备份", report["backups"])
-    print("云安全组操作顺序（IPv4 和 IPv6，默认拒绝入站）")
+    ingress = report.get("cloud_security_group", {}).get("ingress", [])
     if cloud_managed:
-        print("  1. SSH 22/tcp 仅允许可信管理员来源。")
-        print("  2. S-UI 面板仅允许可信管理员来源，或使用 SSH 端口转发 / Tailscale。")
-        print("  3. REALITY 端口仅允许客户端或中继来源。")
-        print("  4. Komari 探针仅需出站连接，无需开放入站端口。")
+        print("云安全组端口")
+        for rule in ingress:
+            sources = ", ".join(rule["sources"])
+            print(f"  {rule['tag']}  {rule['port']}/tcp" + (f"  {sources}" if sources else ""))
     else:
+        print("云安全组操作顺序（IPv4 和 IPv6，默认拒绝入站）")
         print("  1. 保留救援会话，先放行 SSH 白名单。")
         print("  2. 应用主机 UFW 和 DOCKER-USER 规则。")
         print("  3. 按下列来源放行面板和 REALITY。")
-    empty_sources = "请在云安全组指定允许来源" if cloud_managed else "无公网来源"
-    for rule in report.get("cloud_security_group", {}).get("ingress", []):
-        print(f"     {rule['tag']}  {rule['port']}/tcp  {', '.join(rule['sources']) or empty_sources}")
-    if not cloud_managed:
+        for rule in ingress:
+            print(f"     {rule['tag']}  {rule['port']}/tcp  {', '.join(rule['sources']) or '无公网来源'}")
         print("  4. 用新会话验证 SSH、面板及 REALITY，再移除旧规则。")
     labels = {"system_resources_and_services": "系统资源与服务", "ssh_security": "SSH 安全",
               "docker_and_sui": "Docker 与 S-UI", "reality_node": "REALITY 节点",
@@ -1163,6 +1185,13 @@ def _text_report(report):
         elif key == "komari_agent" and item["status"] == "MANUAL_CONFIRM":
             detail = ("请在探针菜单提供本机 Token" if item.get("pending_token")
                       else "请在主控面板确认探针在线")
+        elif key == "unexpected_public_ports" and item["status"] == "FAIL":
+            if item.get("details"):
+                detail = "发现未预期监听: " + ", ".join(item["details"])
+            elif item.get("ports"):
+                detail = "发现未预期端口: " + ", ".join(map(str, item["ports"]))
+            else:
+                detail = "inventory"
         print(f"  [{item['status']}] {labels[key]}", detail)
     print("汇总 ", "  ".join(f"{key} {count}" for key, count in counts.items()))
 
