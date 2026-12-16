@@ -7,6 +7,21 @@
 _status_cap() { ! declare -F cap_enabled >/dev/null || cap_enabled "$1"; }
 _status_srv() { ! declare -F host_manages_srv >/dev/null || host_manages_srv; }
 
+_proxy_is_cloud_sg() {
+    local root="${VPSKIT_HOST_ROOT:-/}"
+    "${VPSKIT_PYTHON:-python3}" - "${root%/}/etc/vpskit/proxy/instance.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+try:
+    p = json.loads(Path(sys.argv[1]).read_text())
+    cloud = p.get("config", {}).get("firewall_mode") == "cloud-sg"
+except (OSError, ValueError, AttributeError):
+    cloud = False
+sys.exit(0 if cloud else 1)
+PY
+}
+
 run_module_status() {
     log_step "VPS 全景体检与安全状态看板"
 
@@ -44,7 +59,9 @@ run_module_status() {
     fi
 
     local ufw_status="${C_YELLOW}未安装${C_RESET}"
-    if ! _status_cap firewall; then
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] && _proxy_is_cloud_sg; then
+        ufw_status="cloud-sg（云厂商安全组托管，未启用本机 UFW）"
+    elif ! _status_cap firewall; then
         ufw_status="$disabled"
     elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
         if os_firewall_is_active; then
@@ -149,6 +166,13 @@ run_module_status() {
     fi
     printf '  %-18s : %b\n' "Docker 引擎" "$docker_status"
     printf '  %-18s : %b\n' "Komari 探针" "$komari_status"
+    if _status_cap komari_agent && declare -F komari_detect_status >/dev/null; then
+        komari_detect_status
+        printf '  %-18s : %b\n' "Komari 主控连接" "$KOMARI_ONLINE_LINE"
+    fi
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] && declare -F proxy_status_summary >/dev/null; then
+        proxy_status_summary || true
+    fi
     echo ""
 }
 
@@ -193,33 +217,43 @@ run_module_security_audit() {
     if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest; then
         _audit_pass "host.json 结构、依赖与权限已核验"
     fi
+    local cloud_proxy=false
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] && _proxy_is_cloud_sg; then cloud_proxy=true; fi
 
     # 1. SSH 安全基线审计
-    local ssh_pw
-    ssh_pw="$(sshd -T 2>/dev/null | awk '/^passwordauthentication / {print $2; exit}' || echo "unknown")"
-    if [[ "$ssh_pw" == "no" ]]; then
-        _audit_pass "SSH 密码登录已彻底关闭 (PasswordAuthentication=no)"
+    if [[ "$cloud_proxy" == true ]]; then
+        # cloud-sg intentionally skips 04-security. verify-host owns the proxy
+        # checks, including private state permissions and cloud SSH confirmation.
+        _audit_skip "本机 SSH 与 04-security 加固基线未纳管（cloud-sg）"
     else
-        _audit_fail "SSH 密码登录未关闭 (当前=${ssh_pw})，存在暴力破解风险！"
-    fi
+        local ssh_pw
+        ssh_pw="$(sshd -T 2>/dev/null | awk '/^passwordauthentication / {print $2; exit}' || echo "unknown")"
+        if [[ "$ssh_pw" == "no" ]]; then
+            _audit_pass "SSH 密码登录已彻底关闭 (PasswordAuthentication=no)"
+        else
+            _audit_fail "SSH 密码登录未关闭 (当前=${ssh_pw})，存在暴力破解风险！"
+        fi
 
-    if [[ " ${CURRENT_SSH_PORTS[*]:-${CURRENT_SSH_PORT:-22}} " != *" 22 "* ]]; then
-        _audit_pass "当前 SSH 端口为 ${CURRENT_SSH_PORTS[*]:-$CURRENT_SSH_PORT}/tcp"
-    else
-        _audit_warn "SSH 仍在使用默认 22 端口"
-    fi
+        if [[ " ${CURRENT_SSH_PORTS[*]:-${CURRENT_SSH_PORT:-22}} " != *" 22 "* ]]; then
+            _audit_pass "当前 SSH 端口为 ${CURRENT_SSH_PORTS[*]:-$CURRENT_SSH_PORT}/tcp"
+        elif [[ "${VPSKIT_HOST_PROFILE:-}" != proxy ]]; then
+            _audit_warn "SSH 仍在使用默认 22 端口"
+        fi
 
-    if declare -F _ssh_tx_pending >/dev/null && _ssh_tx_pending; then
-        _audit_warn "SSH 加固事务待确认或回滚，可执行 vpskit --ssh-rollback。"
-    fi
+        if declare -F _ssh_tx_pending >/dev/null && _ssh_tx_pending; then
+            _audit_warn "SSH 加固事务待确认或回滚，可执行 vpskit --ssh-rollback。"
+        fi
 
-    _audit_ssh_isolation
-    _audit_directory_kernel_security
+        _audit_ssh_isolation
+        _audit_directory_kernel_security
+    fi
 
     # 2. UFW 与 IPv4/IPv6 DOCKER-USER 双栈防绕过审计
     local ufw_out="" active=false
     local wan_zones="" zone port scope
-    if ! _status_cap firewall && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
+    if [[ "$cloud_proxy" == true ]]; then
+        _audit_warn "代理实例采用 cloud-sg 模式（由云厂商安全组托管，未启用本机 UFW）"
+    elif ! _status_cap firewall && [[ "${VPSKIT_HOST_MODE:-}" != orphaned-guard ]]; then
         _audit_skip "防火墙未纳管"
     elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
         if os_firewall_is_active; then
@@ -262,6 +296,15 @@ run_module_security_audit() {
     else
         _audit_fail "UFW 防火墙未启用！"
     fi
+    if [[ "$cloud_proxy" != true && "${VPSKIT_HOST_PROFILE:-}" == proxy && " ${CURRENT_SSH_PORTS[*]:-${CURRENT_SSH_PORT:-22}} " == *" 22 "* ]]; then
+        if [[ "$active" != true || "${FIREWALL_BACKEND:-ufw}" != ufw ]]; then
+            _audit_fail "无法核验 SSH 22/tcp 的管理员白名单（UFW 未启用）"
+        elif grep -qE '^[[:space:]]*(22(/tcp)?|OpenSSH)([[:space:]]+\(v6\))?([[:space:]]+on[[:space:]]+[^[:space:]]+)?[[:space:]]+(ALLOW|LIMIT)([[:space:]]+IN)?[[:space:]]+(Anywhere|0\.0\.0\.0/0|::/0)([[:space:]]|$)' <<< "$ufw_out"; then
+            _audit_fail "SSH 22/tcp 存在面向全网的 UFW 放行规则"
+        else
+            _audit_pass "SSH 22/tcp 受管理员白名单保护"
+        fi
+    fi
     if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]]; then
         if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
             _audit_pass "SELinux Enforcing"
@@ -277,7 +320,9 @@ run_module_security_audit() {
             _audit_warn "SELinux 当前模式为 ${SELINUX_MODE:-disabled}"
         fi
     fi
-    if [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]] && ! _status_cap docker_firewall; then
+    if [[ "$cloud_proxy" == true ]]; then
+        _audit_skip "本机 DOCKER-USER 未纳管（cloud-sg）"
+    elif [[ "${FIREWALL_BACKEND:-ufw}" == firewalld ]] && ! _status_cap docker_firewall; then
         if systemctl is-active --quiet docker 2>/dev/null || pgrep -x dockerd >/dev/null 2>&1 ||
             { command -v docker >/dev/null && docker info >/dev/null 2>&1; }; then
             _audit_warn "检测到运行中的未纳管 Docker，请核验 firewalld + Docker 转发隔离与公网端口。"
@@ -461,6 +506,10 @@ except (OSError, RuntimeError, ValueError) as exc:
                 _audit_fail "03-cpa 插件目录存在非 root 属主或组/全局写权限 (${p_owner}, 违规项: ${p_writable:-无})"
             fi
         fi
+    fi
+
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] && declare -F proxy_audit_check >/dev/null; then
+        proxy_audit_check || _audit_fail "临时代理合规审计未通过"
     fi
 
     if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only || "${VPSKIT_HOST_MODE:-}" == orphaned-guard ]]; then

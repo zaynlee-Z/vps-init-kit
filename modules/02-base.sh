@@ -14,9 +14,9 @@ run_module_base() {
     # 1. 更新索引并安装必备软件包
     if [[ "${PKG_MANAGER:-apt}" == dnf ]] && ! pkg_installed epel-release; then
         # htop, ncdu and Fail2ban are distributed through EPEL on EL.
-        pkg_install epel-release
+        pkg_install epel-release || return 1
     fi
-    pkg_refresh
+    pkg_refresh || return 1
     log_info "正在安装必备工具链: ${BASE_PACKAGES[*]} ..."
     if ! pkg_install "${BASE_PACKAGES[@]}"; then
         [[ "${PKG_MANAGER:-apt}" == apt ]] || return 1
@@ -26,12 +26,12 @@ run_module_base() {
         for pkg in "${BASE_PACKAGES[@]}"; do
             [[ "$pkg" == "bind9-dnsutils" ]] && fallback_pkgs+=("dnsutils") || fallback_pkgs+=("$pkg")
         done
-        pkg_install "${fallback_pkgs[@]}"
+        pkg_install "${fallback_pkgs[@]}" || return 1
     fi
     log_ok "服务器必备基础软件安装完成。"
 
     # 2. 配置时区与 NTP 时间同步
-    _configure_timezone_and_ntp
+    _configure_timezone_and_ntp || return 1
     _ensure_hosts_hostname
 
     # 3. 内核参数 (BBR) 与智能 Swap（容器虚拟化自动跳过）
@@ -40,7 +40,7 @@ run_module_base() {
         return 0
     fi
 
-    _configure_swap
+    _configure_swap || return 1
     _configure_sysctl_bbr
 }
 
@@ -88,7 +88,7 @@ _configure_timezone_and_ntp() {
 
     if [[ -n "$target_tz" ]]; then
         if command -v timedatectl >/dev/null 2>&1 && timedatectl list-timezones 2>/dev/null | grep -qx "$target_tz"; then
-            timedatectl set-timezone "$target_tz"
+            timedatectl set-timezone "$target_tz" || return 1
             log_ok "系统时区已设置为: ${target_tz}"
         else
             log_warn "未识别的时区 '${target_tz}'，保持系统默认时区 (${current_tz}) 不变。"
@@ -155,19 +155,19 @@ _configure_swap() {
     fs_type="$(stat -f -c %T "$(dirname "$swap_file")" 2>/dev/null || echo "unknown")"
 
     if [[ "$fs_type" == "btrfs" ]] && command -v btrfs >/dev/null 2>&1; then
-        btrfs filesystem mkswapfile --size "${target_swap_mb}m" "$swap_file"
+        btrfs filesystem mkswapfile --size "${target_swap_mb}m" "$swap_file" || return 1
     else
         if ! fallocate -l "${target_swap_mb}M" "$swap_file" 2>/dev/null; then
-            dd if=/dev/zero of="$swap_file" bs=1M count="$target_swap_mb" status=none
+            dd if=/dev/zero of="$swap_file" bs=1M count="$target_swap_mb" status=none || return 1
         fi
-        chmod 0600 "$swap_file"
-        mkswap "$swap_file" >/dev/null
+        chmod 0600 "$swap_file" || return 1
+        mkswap "$swap_file" >/dev/null || return 1
     fi
 
-    swapon "$swap_file"
+    swapon "$swap_file" || return 1
     if ! grep -qE "^${swap_file}[[:space:]]+" /etc/fstab; then
-        backup_register_target "/etc/fstab"
-        printf '%s none swap sw 0 0\n' "$swap_file" >> /etc/fstab
+        backup_register_target "/etc/fstab" || return 1
+        printf '%s none swap sw 0 0\n' "$swap_file" >> /etc/fstab || return 1
     fi
     log_ok "Swap (${target_swap_mb} MB) 创建并启用成功。"
 }

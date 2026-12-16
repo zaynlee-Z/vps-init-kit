@@ -12,6 +12,26 @@
 ACTIVE_SSH_PORT=""
 
 run_module_security() {
+    if [[ ! -v VPSKIT_SSH_ALLOWLIST ]] &&
+        { [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] || { declare -F proxy_is_configured >/dev/null && proxy_is_configured; }; }; then
+        local root="${VPSKIT_HOST_ROOT:-/}" loaded_plan loaded_sources loaded_mode
+        local state="${root%/}/etc/vpskit/proxy"
+        local -a args=(parse-config --root "$root")
+        if [[ -f "$state/instance.json" ]]; then
+            args+=(--plan "$state/instance.json")
+        elif [[ -f "$state/config.conf" ]]; then
+            args+=(--config "$state/config.conf")
+        fi
+        loaded_plan="$(_proxy_rt "${args[@]}")" || return 1
+        loaded_mode="$("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print(json.load(sys.stdin).get("firewall_mode", "host-ufw"))' <<< "$loaded_plan")" || return 1
+        if [[ "$loaded_mode" == cloud-sg ]]; then
+            log_warn "当前代理实例采用 cloud-sg 模式，本机 SSH 与防火墙由云厂商安全组托管，已跳过 04-security。"
+            return 0
+        fi
+        loaded_sources="$("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print(",".join(json.load(sys.stdin)["ssh_allowlist"]))' <<< "$loaded_plan")" || return 1
+        local CLI_SSH_PORT=22 DEFAULT_SSH_PORT=22 ENABLE_UFW=true ENABLE_FAIL2BAN=false ENABLE_UFW_DOCKER_PROTECTION=true
+        local VPSKIT_SSH_ALLOWLIST="${loaded_sources:-100.64.0.0/10,fd7a:115c:a1e0::/48}"
+    fi
     _run_ssh_security_transaction "$@"
     local status=$?
     (( status == 0 )) || return "$status"
@@ -32,6 +52,10 @@ _run_ssh_security_transaction() (
         true|false) ;;
         *) die "SSH_ALLOW_TAILSCALE_ROOT 仅接受 true 或 false" ;;
     esac
+    if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" ]]; then
+        [[ "${FIREWALL_BACKEND:-ufw}" == ufw ]] || die "SSH 白名单需要 UFW。"
+        _ssh_allowlist_preflight "$VPSKIT_SSH_ALLOWLIST" || return 1
+    fi
     if [[ "${NON_INTERACTIVE:-false}" == true && "${SKIP_SSH_CONFIRM:-false}" != true ]]; then
         die "非交互 SSH 加固需显式指定 --skip-ssh-confirm，或在交互终端测试新登录。"
     fi
@@ -83,6 +107,11 @@ _run_ssh_security_transaction() (
         configure_ufw=true
     fi
 
+    if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" ]]; then
+        configure_ufw=true
+        [[ "${NON_INTERACTIVE:-false}" == true ]] || SKIP_SSH_CONFIRM=false
+    fi
+
     backup_init_session "security-${SSH_TX_DIR##*.}" || return 1
     printf '%s\n' "$CURRENT_BACKUP_DIR" "$backup_root" "$socket_active" "$socket_enabled" \
         "$service_active" "$service_enabled" "$ufw_state" \
@@ -123,7 +152,10 @@ _run_ssh_security_transaction() (
             pkg_install ufw || return 1
             _ssh_tx_snapshot_ufw || return 1
         fi
-        if [[ "$with_firewall" == true && "${ENABLE_UFW:-true}" == true ]]; then
+        if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" ]]; then
+            _firewall_proxy_ipv6 || return 1
+        fi
+        if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" || ( "$with_firewall" == true && "${ENABLE_UFW:-true}" == true ) ]]; then
             firewall_setup_ufw "$target_port" "${old_ports[@]}" || return 1
         else
             for port in "$target_port" "${old_ports[@]}"; do
@@ -181,6 +213,35 @@ _run_ssh_security_transaction() (
             firewall_cleanup_old_ssh_port "$port" "$target_port" || return 1
         fi
     done
+    if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" ]]; then
+        firewall_tighten_ssh_allowlist "$target_port" "$VPSKIT_SSH_ALLOWLIST" || return 1
+        if [[ "$SKIP_SSH_CONFIRM" != true ]]; then
+            # disarm removes its journal. Copy it to a fresh transaction identity
+            # first, so neither cancellation nor an already queued old watchdog
+            # can destroy the rollback state for the second login gate.
+            local refreshed_tx previous_tx="$SSH_TX_DIR"
+            refreshed_tx="$(mktemp -d -- "${SSH_TX_DIR%/*}/transaction.XXXXXXXX")" || return 1
+            if ! cp -a -- "$SSH_TX_DIR/." "$refreshed_tx/"; then
+                rm -rf -- "$refreshed_tx"
+                return 1
+            fi
+            if ! rm -f -- "$refreshed_tx/cancel" "$refreshed_tx/systemd-timer"; then
+                rm -rf -- "$refreshed_tx"
+                return 1
+            fi
+            SSH_TX_DIR="$refreshed_tx"
+            _ssh_tx_disarm "$previous_tx" || return 1
+            gate_deadline=$((SECONDS + timeout))
+            _ssh_tx_start_timer "$SSH_TX_DIR" "$timeout" || die "无法重新建立 SSH 白名单超时回滚任务。"
+            log_warn "${target_port}/tcp 已收紧到 SSH 白名单。请从允许来源新建 SSH 登录并验证 su -，再次确认后才会提交。"
+            flock -u "$ssh_tx_lock" || return 1
+            _verify_ssh_safety_gate "$target_port" "$timeout" || return 1
+            flock -x "$ssh_tx_lock" || return 1
+            if [[ ! -d "$SSH_TX_DIR" ]] || (( SECONDS >= gate_deadline )); then
+                die "SSH 白名单确认期限已过，已启动原配置恢复。"
+            fi
+        fi
+    fi
     if [[ -n "$parent_backup" && -d "$parent_backup" ]]; then
         _ssh_include_snapshot "$parent_backup" || return 1
     fi
@@ -204,7 +265,8 @@ _run_ssh_security_transaction() (
     fi
     CURRENT_BACKUP_DIR="${parent_backup:-$CURRENT_BACKUP_DIR}"
     if [[ "$with_firewall" == true && "${ENABLE_FAIL2BAN:-true}" == true ]] ||
-        systemctl is-active --quiet fail2ban 2>/dev/null; then
+        { [[ -z "${VPSKIT_SSH_ALLOWLIST:-}" || "${ENABLE_FAIL2BAN:-true}" == true ]] &&
+          systemctl is-active --quiet fail2ban 2>/dev/null; }; then
         firewall_setup_fail2ban "$target_port" || return 1
     fi
     _harden_sensitive_directories || return 1
@@ -977,9 +1039,42 @@ _clean_conflicting_sshd_dropins() {
 }
 
 # 零失联人工验证门禁
+_ssh_allowlist_preflight() {
+    local peer="${SSH_CONNECTION:-${SSH_CLIENT:-}}" rc
+    peer="${peer%% *}"
+    if declare -F firewall_detect_caller_ip >/dev/null; then
+        peer="$(firewall_detect_caller_ip)" || return 1
+    fi
+    if [[ -z "$peer" ]]; then
+        _firewall_ssh_sources "$1" >/dev/null || die "SSH 白名单无效，已中止。"
+        if [[ "${NON_INTERACTIVE:-false}" == true ]]; then
+            [[ "${VPSKIT_ALLOW_UNKNOWN_SSH_CALLER:-false}" == true ]] ||
+                die "防失联拦截：无法识别当前 SSH 来源 IP（可能经 sudo/su 丢失环境）。请保留 SSH_CONNECTION，或在确认已有控制台/允许来源救援通道后设置 VPSKIT_ALLOW_UNKNOWN_SSH_CALLER=true。"
+            log_warn "无法识别当前 SSH 来源 IP；已显式确认允许来源或控制台救援通道。"
+            return 0
+        fi
+        log_warn "无法识别当前 SSH 来源 IP（可能经 sudo/su 丢失环境）。若白名单仅覆盖 Tailscale 救援网段，非 Tailscale SSH 将被阻断！"
+        prompt_confirm_yes "未识别当前 SSH 来源 IP，确认已准备允许来源或控制台救援会话，继续收紧 SSH"
+        return $?
+    fi
+    _firewall_ssh_sources "$1" "$peer" >/dev/null && return 0
+    rc=$?
+    if (( rc != 3 )); then
+        die "SSH 白名单或当前连接来源无效，已中止。"
+    fi
+    if [[ "${NON_INTERACTIVE:-false}" == true ]]; then
+        die "防失联拦截：当前 SSH 来源 ${peer} 不在白名单或救援网段内。"
+    fi
+    log_warn "当前 SSH 来源 ${peer} 不在白名单或救援网段内。收紧后必须从允许的网络登录！"
+    prompt_confirm_yes "已准备允许来源的独立救援会话，继续收紧 SSH"
+}
+
 _verify_ssh_safety_gate() {
     local new_port="$1" timeout="${2:-0}"
 
+    if [[ -n "${VPSKIT_SSH_ALLOWLIST:-}" ]]; then
+        log_warn "请先在云安全组放行 SSH 白名单到 ${new_port}/tcp，并从允许的来源验证登录。"
+    fi
     if [[ "${SKIP_SSH_CONFIRM:-false}" == "true" ]]; then
         log_warn "已启用 --skip-ssh-confirm，跳过人工新终端验证门禁。"
         return 0

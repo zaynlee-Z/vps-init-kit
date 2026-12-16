@@ -60,6 +60,7 @@ source "${VPSKIT_ROOT}/modules/07-srv-stacks.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/modules/99-status.sh"
 source "${VPSKIT_ROOT}/modules/08-edge.sh"
+source "${VPSKIT_ROOT}/modules/09-proxy.sh"
 
 # 全局异常捕获提示
 _on_unexpected_error() {
@@ -87,6 +88,20 @@ SYNC_SRV_TEMPLATES="false"
 PROFILE_ACTION=""
 PROFILE_NAME=""
 PROFILE_OPTIONS=()
+PROXY_ACTION=""
+PROXY_ACTION_ARG=""
+CLI_PROXY_CONFIG=""
+CLI_PROXY_SECRETS=""
+CLI_PROXY_FIREWALL_MODE=""
+CLI_SSH_ALLOWLIST=""
+CLI_SUI_ALLOWLIST=""
+CLI_REALITY_ALLOWLIST=""
+CLI_REALITY_SNI=""
+CLI_SUI_IMAGE=""
+CLI_NODE_REMARK=""
+CLI_PROXY_SHOW_SECRETS="false"
+CLI_PROXY_PURGE_DATA="false"
+CLI_PROXY_SKIP_SNI_CHECK="false"
 STACK_ACTION=""
 STACK_IDS=()
 CLI_SRV_STACKS=""
@@ -137,9 +152,14 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
 动作选项:
   --profile list | show | detect             列出预设、查看当前声明、只读探测安装模式
   --capabilities                             显示主机模式和能力（等同 --profile show）
-  --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / custom
+  --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / proxy / custom
   --profile apply full|no-panel [--stacks CSV]   首次开荒并初始化选中栈，full 降级 no-panel 需交互 YES
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
+  --profile plan proxy | --profile apply proxy
+                                              预览或部署临时代理 S-UI VLESS + REALITY + Vision
+  --proxy <init-config|status|verify|report|sync-firewall|backup|restore|upgrade|uninstall>
+                                              生成配置、查看状态、核验或维护临时代理
+                                              init-config 和 backup 可选输出路径，restore 接收备份路径
   --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
   --edge-init [--root DIR] [--wan IFACE]     按 host.json 探测拓扑，初始化独立 Guard 或 Web-Edge
                                               EL 9/10 独立 Guard 使用 firewalld 与内核拒绝日志
@@ -225,7 +245,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               两个 --root 入口均读取 DIR 下的能力声明，未声明时沿用 Legacy（含 Shield）
   --cpa-plugins                             校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器
   -m, --module <name>                       单独运行指定模块:
-                                              clean | base | docker | security | firewall | komari | srv | edge | status | audit
+                                              clean | base | docker | security | firewall | komari | srv | edge | proxy (09) | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
                                               受管边缘启用时，单 IP 解封与 --edge-unban 使用相同的 24 小时冷却期
@@ -257,6 +277,18 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   -h, --help                                显示本帮助信息
 
 参数选项:
+  --proxy-config <file>                     临时代理共享配置文件
+  --proxy-secrets <file>                    单机机密文件（权限 0600）
+  --firewall-mode <host-ufw|cloud-sg>       代理防火墙与 SSH 模式（默认 host-ufw；cloud-sg 跳过本机 SSH/UFW，由云安全组托管）
+  --ssh-allowlist <csv>                     SSH 管理入口允许的 IP 或 CIDR
+  --sui-allowlist <csv>                     S-UI 面板允许的 IP 或 CIDR
+  --reality-allowlist <csv>                 REALITY 允许的 IP 或 CIDR，可显式指定 any
+  --reality-sni <host>                      REALITY TLS 目标域名
+  --sui-image <image>                       固定版本的 S-UI 镜像
+  --node-remark <text>                      客户端节点备注
+  --show-secrets                            在终端显式显示代理交付机密
+  --purge-data                              代理卸载时请求清理数据
+  --skip-sni-check                          跳过 REALITY SNI 探测
   --ssh-port <1-65535>                      指定新的 SSH 端口 (默认: ${DEFAULT_SSH_PORT})
   --pubkey "<ssh-ed25519 ...>"              直接传入 SSH 公钥字符串
   --pubkey-github <username>                从 https://github.com/<username>.keys 自动拉取公钥
@@ -294,6 +326,13 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
 
   # 单独接入或更新 Komari Zig Agent
   sudo vpskit -m komari --komari-endpoint https://status.example.com --komari-token <TOKEN>
+
+  # 编辑 proxy.conf 填入管理员公钥、来源白名单与 REALITY 设置后预览并部署
+  sudo ./vpskit.sh --profile plan proxy --proxy-config ./proxy.conf
+  sudo ./vpskit.sh --profile apply proxy --proxy-config ./proxy.conf
+
+  # 云安全组托管模式（不改动本机 SSH / UFW，一步到底部署 S-UI）
+  sudo ./vpskit.sh --profile apply proxy --firewall-mode cloud-sg -y
 EOF
 }
 
@@ -301,7 +340,7 @@ parse_args() {
     local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --profile|--capabilities|--all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
+            --profile|--proxy|--capabilities|--all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
                 action_count=$((action_count + 1)) ;;
         esac
         case "$1" in
@@ -317,6 +356,39 @@ parse_args() {
                 fi
                 ;;
             --capabilities) ACTION_MODE=profile; PROFILE_ACTION=show; shift ;;
+            --proxy)
+                ACTION_MODE=proxy
+                PROXY_ACTION="${2:-}"
+                [[ -n "$PROXY_ACTION" && "$PROXY_ACTION" != -* ]] || die "--proxy 缺少子命令"
+                PROXY_ACTION_ARG=""
+                shift 2
+                case "$PROXY_ACTION" in
+                    init-config|backup|restore)
+                        if [[ -n "${1:-}" && "$1" != -* ]]; then
+                            PROXY_ACTION_ARG="$1"
+                            shift
+                        fi ;;
+                    status|verify|report|sync-firewall|upgrade|uninstall) ;;
+                    *) die "未知 --proxy 子命令: $PROXY_ACTION（请使用 --help 查看支持的选项）" ;;
+                esac
+                ;;
+            --proxy-config|--proxy-secrets|--firewall-mode|--ssh-allowlist|--sui-allowlist|--reality-allowlist|--reality-sni|--sui-image|--node-remark)
+                [[ -n "${2:-}" && "$2" != -* ]] || die "$1 缺少参数"
+                case "$1" in
+                    --proxy-config) CLI_PROXY_CONFIG="$2" ;;
+                    --proxy-secrets) CLI_PROXY_SECRETS="$2" ;;
+                    --firewall-mode) CLI_PROXY_FIREWALL_MODE="$2" ;;
+                    --ssh-allowlist) CLI_SSH_ALLOWLIST="$2" ;;
+                    --sui-allowlist) CLI_SUI_ALLOWLIST="$2" ;;
+                    --reality-allowlist) CLI_REALITY_ALLOWLIST="$2" ;;
+                    --reality-sni) CLI_REALITY_SNI="$2" ;;
+                    --sui-image) CLI_SUI_IMAGE="$2" ;;
+                    --node-remark) CLI_NODE_REMARK="$2" ;;
+                esac
+                shift 2 ;;
+            --show-secrets) CLI_PROXY_SHOW_SECRETS="true"; shift ;;
+            --purge-data) CLI_PROXY_PURGE_DATA="true"; shift ;;
+            --skip-sni-check) CLI_PROXY_SKIP_SNI_CHECK="true"; shift ;;
             --guard-layout)
                 [[ -n "${2:-}" ]] || die "--guard-layout 缺少参数"
                 PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
@@ -462,7 +534,7 @@ parse_args() {
             -m|--module)
                 ACTION_MODE="module"
                 TARGET_MODULE="${2:-}"
-                [[ -z "$TARGET_MODULE" ]] && die "--module 需要指定模块名称 (clean|base|docker|security|firewall|komari|srv|edge|status|audit)"
+                [[ -z "$TARGET_MODULE" ]] && die "--module 需要指定模块名称 (clean|base|docker|security|firewall|komari|srv|edge|proxy|09|status|audit)"
                 shift 2
                 ;;
             --allow-docker-port)
@@ -631,6 +703,19 @@ parse_args() {
                 ;;
         esac
     done
+    if [[ -n "$PROXY_ACTION" && "$action_count" != 1 ]]; then
+        die "--proxy 不可混用其他动作"
+    fi
+    if [[ -n "$CLI_PROXY_FIREWALL_MODE" || "$CLI_PROXY_SHOW_SECRETS" == true || "$CLI_PROXY_PURGE_DATA" == true || "$CLI_PROXY_SKIP_SNI_CHECK" == true ]]; then
+        case "$ACTION_MODE:$PROFILE_ACTION:$PROFILE_NAME" in
+            proxy:*|profile:plan:proxy|profile:apply:proxy) ;;
+            *) die "--firewall-mode / --show-secrets / --purge-data / --skip-sni-check 仅用于 --proxy 或 --profile plan/apply proxy" ;;
+        esac
+    fi
+    case "$CLI_PROXY_FIREWALL_MODE" in
+        ""|host-ufw|cloud-sg) ;;
+        *) die "--firewall-mode 仅接受 host-ufw 或 cloud-sg" ;;
+    esac
     if [[ -n "$STACK_ACTION" && "$action_count" != 1 ]]; then die "--stacks 不可混用其他动作"; fi
     if [[ -n "$CLI_SRV_STACKS" ]]; then
         if [[ "$PROFILE_ACTION" == plan || "$PROFILE_ACTION" == apply ]]; then
@@ -991,6 +1076,7 @@ run_interactive_menu() {
                 echo "  [6] 容器管理"
             fi
         fi
+        _menu_allowed main p && printf '  %b[p]%b 临时代理管理     %bS-UI / REALITY 状态、同步、备份与卸载%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         _menu_allowed main 7 && printf '  %b[7]%b SSH 与账号       %b专用用户、密码策略与登录日志%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 状态与审计       %b主机状态看板与安全合规体检%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""
@@ -1029,6 +1115,7 @@ run_interactive_menu() {
             8) status_and_audit_menu ;;
             9) backup_and_migration_menu ;;
             s|S) _edge_menu_shield ;;
+            p|P) proxy_manage_menu || true ;;
             i|I) new_server_init_menu ;;
             u|U) toolbox_update_menu ;;
             0|q|Q)
@@ -1083,6 +1170,14 @@ main() {
     fi
     case "${1:-}" in
         --upgrade|--backup-host|--restore-host|--shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
+            local arg
+            for arg in "${@:2}"; do
+                case "$arg" in
+                    --proxy) die "--proxy 不可混用其他动作" ;;
+                    --firewall-mode|--firewall-mode=*|--show-secrets|--purge-data|--skip-sni-check)
+                        die "$arg 仅用于 --proxy 或 --profile plan/apply proxy" ;;
+                esac
+            done
             _check_host_action "$1" ;;
     esac
     case "${1:-}" in
@@ -1134,6 +1229,7 @@ main() {
             run_interactive_menu "$no_args"
             ;;
         profile) profile_command ;;
+        proxy) proxy_command "$PROXY_ACTION" "$PROXY_ACTION_ARG" ;;
         stacks) srv_stacks_command "$STACK_ACTION" "${STACK_IDS[@]}" ;;
         all)
             run_full_init
@@ -1155,9 +1251,10 @@ main() {
                         run_module_srv_stacks
                     fi ;;
                 edge|08)     run_module_edge_menu ;;
+                proxy|09)    proxy_manage_menu ;;
                 status|99)   run_module_status ;;
                 audit)       trap - ERR; run_module_security_audit ;;
-                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
+                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|proxy|09|status|audit)" ;;
             esac
             ;;
         passwd-root)

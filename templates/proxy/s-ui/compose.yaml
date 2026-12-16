@@ -1,0 +1,29 @@
+services:
+  s-ui:
+    # v1.6.11 verified digest sha256:471d10ced4600a158cac86c057ef108410137219939b59838303744008e6db74
+    image: ${SUI_IMAGE:-docker.io/alireza7/s-ui:v1.6.11}
+    container_name: s-ui
+    hostname: s-ui
+    restart: unless-stopped
+    tty: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${SUI_PANEL_PORT}:${SUI_PANEL_PORT}/tcp"
+      - "${SUI_REALITY_PORT}:${SUI_REALITY_PORT}/tcp"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - "${SUI_DATA_DIR:-/srv/data/s-ui}/db:/app/db"
+      - "${SUI_DATA_DIR:-/srv/data/s-ui}/cert:/app/cert"
+    networks:
+      - net_proxy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  net_proxy:
+    driver: bridge

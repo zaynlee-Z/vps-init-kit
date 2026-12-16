@@ -120,8 +120,8 @@ os_tier_reason() {
 os_profile_supported() {
     local profile="${1:-}"
     case "${OS_TIER:-unsupported}:$profile" in
-        1:full|1:no-panel|[12]:bootstrap-only|[12]:guard-only|[12]:custom) return 0 ;;
-        2:full|2:no-panel)
+        1:full|1:no-panel|1:proxy|[12]:bootstrap-only|[12]:guard-only|[12]:custom) return 0 ;;
+        2:full|2:no-panel|2:proxy)
             printf '%s\n' 'EL 9/10 首轮仅开放开荒与独立防护，业务容器栈暂缓。' >&2 ;;
         unsupported:*) os_tier_reason >&2 ;;
         *) printf '不支持的部署方案：%s\n' "$profile" >&2 ;;

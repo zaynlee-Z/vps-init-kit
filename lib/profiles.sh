@@ -4,6 +4,12 @@ _profile_plan() {
     local profile="$1"
     shift
     os_profile_supported "$profile" || return 1
+    if [[ "$profile" == proxy ]]; then
+        echo "计划部署临时代理：Docker、管理员 SSH 与面板白名单、S-UI VLESS + REALITY + Vision，可选 Komari 探针。" >&2
+        _host_manifest plan proxy --root "${VPSKIT_HOST_ROOT:-/}" --os-tier "$OS_TIER" "$@" || return 1
+        if declare -F proxy_profile_plan >/dev/null; then proxy_profile_plan >&2; fi
+        return
+    fi
     if [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
         echo "降级 full -> no-panel。停止并移除 Shield 服务、网关配置和挂载，保留 /var/lib/vpskit-shield* 历史。" >&2
         echo "停止并取消管理 00-dockge、04-komari，保留 /srv/data/*。请移除旧 NPMplus 网关 Proxy Host。" >&2
@@ -24,6 +30,13 @@ _profile_plan() {
 _profile_apply() {
     local profile="$1" root="${VPSKIT_HOST_ROOT:-/}"
     shift
+    if [[ "$profile" == proxy ]]; then
+        require_root || return 1
+        os_profile_supported proxy || return 1
+        _host_manifest plan proxy --root "$root" --os-tier "$OS_TIER" "$@" >/dev/null || return 1
+        proxy_profile_apply "$@"
+        return
+    fi
     require_root
     _profile_plan "$profile" "$@" || return 1
     if [[ "$profile" == no-panel && "$(host_profile)" == full ]]; then
@@ -145,6 +158,7 @@ _profile_select() {
         echo "  [3] 仅安全防护"
         echo "  [4] 仅系统开荒"
         echo "  [5] 自定义能力组合"
+        echo "  [6] 临时代理服务器 (S-UI VLESS+REALITY+Vision)"
         if [[ "$first" == true ]]; then
             echo "  [M] 直接进入完整工具箱"
             echo "  [0] 退出"
@@ -158,6 +172,7 @@ _profile_select() {
             3) guard_only_menu; return ;;
             4) profile=bootstrap-only ;;
             5) profile=custom ;;
+            6) profile=proxy ;;
             v|V) _host_manifest show --root "${VPSKIT_HOST_ROOT:-/}"; continue ;;
             m|M) [[ "$first" != true ]] || return 0; continue ;;
             0|q|Q) [[ "$first" != true ]] || exit 0; return 0 ;;
@@ -172,6 +187,12 @@ _profile_select() {
             fi
             if host_is_uninitialized || [[ "$(host_profile)" == guard-only || "$(host_profile):$profile" == no-panel:full || "$(host_profile):$profile" == full:no-panel ]]; then
                 _profile_apply "$profile" "${options[@]}"
+                return
+            fi
+        elif [[ "$profile" == proxy ]]; then
+            if host_is_uninitialized || [[ "$(host_profile)" == proxy ]]; then
+                _profile_apply proxy "${options[@]}" || return 1
+                vpskit_load_capabilities || return 1
                 return
             fi
         elif [[ "$profile" == custom || "$first" == false ]]; then
@@ -222,8 +243,10 @@ _check_host_action() {
         clean|01|base|02) cap_enabled bootstrap ;;
         docker|03) cap_enabled docker ;;
         firewall|05) cap_enabled firewall ;;
+        fail2ban|bans|unban) cap_enabled fail2ban ;;
         security|04|passwd-*|rename-ssh-user|ssh-user-manage) cap_enabled ssh ;;
         komari|06) cap_enabled komari_agent || cap_enabled komari_server ;;
+        proxy|09) [[ "$VPSKIT_HOST_PROFILE" == proxy ]] || die "当前模式 $(host_profile) 不兼容临时代理操作。" ;;
         restore-srv) cap_enabled srv || die "当前模式未启用 SRV 能力，请先启用 SRV 再恢复归档。" ;;
         stacks|--stacks) cap_enabled srv || die "当前模式未启用 /srv，无法管理业务栈。" ;;
         srv|07|backup-srv) cap_enabled srv ;;
@@ -237,6 +260,7 @@ _check_host_action() {
 _menu_allowed() {
     case "$1:${2,,}" in
         main:s) cap_enabled shield ;;
+        main:p) [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] || { declare -F proxy_is_configured >/dev/null && proxy_is_configured; } ;;
         main:1) cap_enabled fail2ban ;;
         main:2|main:4) cap_enabled host_guard ;;
         init:8) cap_enabled web_edge ;;

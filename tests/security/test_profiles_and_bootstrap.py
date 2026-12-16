@@ -48,7 +48,7 @@ detect_virt() { VIRT_TYPE=test; }
 
     def test_profiles_and_dag(self):
         profiles = {name: host.expand_profile(name) for name in host.PROFILES}
-        self.assertEqual(len(profiles), 5)
+        self.assertEqual(len(profiles), 6)
         for data in profiles.values():
             self.assertEqual(set(data["capabilities"]), set(host.CAPABILITIES))
             self.assertEqual(data["schema_version"], 1)
@@ -63,6 +63,16 @@ detect_virt() { VIRT_TYPE=test; }
         self.assertEqual(profiles["bootstrap-only"]["guard_layout"], "none")
         self.assertEqual([k for k, v in profiles["bootstrap-only"]["capabilities"].items() if v],
                          ["bootstrap", "ssh", "firewall", "fail2ban"])
+        for key in ("bootstrap", "ssh", "firewall", "docker", "docker_firewall", "komari_agent"):
+            self.assertIs(profiles["proxy"]["capabilities"][key], True)
+        for key in ("fail2ban", "host_guard", "web_edge", "geoip", "shield", "srv", "komari_server"):
+            self.assertIs(profiles["proxy"]["capabilities"][key], False)
+        self.assertEqual(profiles["proxy"]["guard_layout"], "none")
+        self.assertEqual(profiles["proxy"]["stacks"], [])
+        with self.assertRaises(ValueError):
+            host.expand_profile("proxy", os_tier=2)
+        with self.assertRaises(ValueError):
+            host.expand_profile("proxy", stacks=["02-s-ui"])
         for key in ("docker", "host_guard", "web_edge"):
             data = host.expand_profile("full")
             data["capabilities"][key] = False

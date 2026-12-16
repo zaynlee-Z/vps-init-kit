@@ -198,7 +198,11 @@ _inject_ufw_docker_rules() {
     awk -v b="$marker_begin" -v e="$marker_end" '
         $0 == b {skip=1; next}
         $0 == e {skip=0; next}
-        !skip {print}
+        !skip && $0 == "" {blank++; next}
+        !skip {
+            while (blank > 0) {print ""; blank--}
+            print
+        }
     ' "$after_rules" > "$tmp_clean"
 
     cat "$tmp_clean" > "$tmp_final"
@@ -265,7 +269,11 @@ _inject_ufw_docker_ipv6_rules() {
     awk -v b="$marker_begin" -v e="$marker_end" '
         $0 == b {skip=1; next}
         $0 == e {skip=0; next}
-        !skip {print}
+        !skip && $0 == "" {blank++; next}
+        !skip {
+            while (blank > 0) {print ""; blank--}
+            print
+        }
     ' "$after6_rules" > "$tmp_clean"
 
     cat "$tmp_clean" > "$tmp_final"
@@ -378,6 +386,14 @@ EOF
 
 # 独立运行模块 05 入口
 run_module_firewall() {
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]] || { declare -F proxy_is_configured >/dev/null && proxy_is_configured; }; then
+        log_info "代理模式使用持久化白名单同步双栈 UFW 与 Docker 防护。"
+        if declare -F proxy_command >/dev/null; then
+            proxy_command sync-firewall
+            return $?
+        fi
+        die "代理模式请通过 vpskit --proxy sync-firewall 维护防火墙。"
+    fi
     log_step "模块 [05/06]: ${FIREWALL_BACKEND:-ufw} 防火墙与 Fail2ban 部署"
     backup_init_session "firewall"
 
@@ -507,9 +523,41 @@ firewall_detect_caller_ip() {
         raw="${SSH_CONNECTION%% *}"
     elif [[ -n "${SSH_CLIENT:-}" ]]; then
         raw="${SSH_CLIENT%% *}"
+    elif command -v ss >/dev/null 2>&1; then
+        local pid=$$ parent comm stat rest peer sockets="" depth
+        # /proc is optional: ps also permits recovery on hosts without procfs.
+        for (( depth=0; depth<128; depth++ )); do
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]] || break
+            parent="" comm=""
+            if [[ -r "/proc/$pid/stat" ]] && IFS= read -r stat < "/proc/$pid/stat"; then
+                comm="${stat#*\(}"; comm="${comm%)*}"
+                rest="${stat##*) }"
+                read -r _ parent _ <<< "$rest"
+            elif command -v ps >/dev/null 2>&1; then
+                read -r parent comm < <(ps -o ppid=,comm= -p "$pid" 2>/dev/null) || break
+            else
+                break
+            fi
+            if [[ "$comm" == sshd || "$comm" == sshd:* || "$comm" == sshd-session ]]; then
+                sockets="$(ss -Htnp state established 2>/dev/null)" || sockets=""
+                while IFS= read -r peer; do
+                    [[ "$peer" == *:* ]] || continue
+                    peer="${peer%:*}"
+                    peer="${peer#\[}"; peer="${peer%\]}"
+                    peer="${peer%%%*}"; peer="${peer#::ffff:}"
+                    if _is_valid_ip_literal "$peer"; then
+                        printf '%s' "$peer"
+                        return 0
+                    fi
+                done < <(awk -v p="$pid" '$0 ~ ("pid=" p "([,)]|$)") {print ($1 == "ESTAB" ? $5 : $4)}' <<< "$sockets")
+            fi
+            [[ "$parent" =~ ^[1-9][0-9]*$ && "$parent" != "$pid" ]] || break
+            pid="$parent"
+        done
     fi
     raw="${raw#::ffff:}"
     printf '%s' "$raw"
+    return 0
 }
 
 # 严格校验 IPv4 / IPv6 字面量格式（防止解封参数注入）
@@ -742,4 +790,217 @@ firewall_bans_interactive_menu() {
                 ;;
         esac
     done
+}
+
+# Return canonical, non-empty management sources. Status 3 means the list is
+# valid but would exclude the current SSH client. Loopback is allowed by UFW.
+_firewall_ssh_sources() {
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" - "$1" "${2:-}" <<'PY'
+import ipaddress
+import re
+import sys
+
+try:
+    entries = re.split(r"[,\s]+", sys.argv[1].strip())
+    if any("%" in entry for entry in entries):
+        raise ValueError
+    nets = list(dict.fromkeys(ipaddress.ip_network(s, strict=False) for s in entries))
+    for family in (4, 6):
+        if any(not n.prefixlen for n in ipaddress.collapse_addresses(n for n in nets if n.version == family)):
+            raise ValueError
+    nets.extend(map(ipaddress.ip_network, ("100.64.0.0/10", "fd7a:115c:a1e0::/48")))
+    if sys.argv[2]:
+        caller = ipaddress.ip_address(sys.argv[2])
+        if not caller.is_loopback and not any(caller in n for n in nets):
+            sys.exit(3)
+    print("\n".join(map(str, dict.fromkeys(nets))))
+except ValueError:
+    sys.exit("SSH 白名单或当前来源 IP 无效，请填写 IPv4/IPv6 地址或 CIDR。")
+PY
+}
+
+_firewall_proxy_ipv6() {
+    local conf="${VPSKIT_HOST_ROOT:-/}"
+    conf="${conf%/}/etc/default/ufw"
+    [[ -f "$conf" && ! -L "$conf" ]] || return 1
+    if [[ "$(sed -n '/^[[:space:]]*IPV6=/p' "$conf")" != IPV6=yes ]]; then
+        backup_register_target "$conf" || return 1
+        sed -i '/^[[:space:]]*IPV6=/d' "$conf" && printf '\nIPV6=yes\n' >> "$conf" || return 1
+    fi
+}
+
+_firewall_ufw_delete_numbers() {
+    local n
+    while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        [[ "$n" =~ ^[1-9][0-9]*$ ]] || return 1
+        ufw --force delete "$n" >/dev/null || return 1
+    done
+}
+
+_firewall_ufw_delete_by_comment() {
+    local prefix="${1:?}" status numbers
+    status="$(LC_ALL=C ufw status numbered)" || return 1
+    numbers="$(awk -v p="$prefix" '
+        /^\[[ 0-9]+\]/ {
+            i=index($0, "#"); if (!i) next
+            tag=substr($0,i+1); sub(/^[[:space:]]*/, "", tag)
+            if (index(tag,p)==1) {n=$0; sub(/^\[ */, "", n); sub(/\].*/, "", n); ids[++count]=n+0}
+        }
+        END {for (i=count;i>0;i--) print ids[i]}
+    ' <<< "$status")" || return 1
+    _firewall_ufw_delete_numbers <<< "$numbers"
+}
+
+# Compare normalized UFW status only after every desired grant exists. SSH-only
+# tightening leaves the panel and forwarding grants under their own lifecycle.
+_firewall_verify_docker_user() {
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${VPSKIT_ROOT}/lib" "${VPSKIT_PYTHON:-python3}" -c '
+import docker_user_audit
+docker_user_audit.main("4")
+docker_user_audit.main("6")
+'
+}
+
+_firewall_proxy_apply_rows() {
+    local rows="$1" scope="$2" ssh_port="$3" chain port proto cidr tag status numbers
+    local protected="${4:-}" rows_file rc=0
+    local -a route
+    [[ -n "$rows" ]] || return 1
+    _firewall_proxy_ipv6 || return 1
+    while IFS=$'\t' read -r chain port proto cidr tag; do
+        route=()
+        [[ "$chain" != ROUTE ]] || route=(route)
+        ufw "${route[@]}" allow proto "$proto" from "$cidr" to any port "$port" comment "$tag" >/dev/null || return 1
+    done <<< "$rows"
+
+    ufw default deny incoming >/dev/null && ufw default allow outgoing >/dev/null || return 1
+    if [[ "$scope" == all ]]; then
+        _inject_ufw_docker_rules && _inject_ufw_docker_ipv6_rules || return 1
+    fi
+    ufw --force enable >/dev/null || return 1
+    status="$(LC_ALL=C ufw status numbered)" || return 1
+    numbers="$("${VPSKIT_PYTHON:-python3}" - "$scope" "$ssh_port" 3<<< "$rows" 4<<< "$status" <<'PY'
+import ipaddress
+import os
+import re
+import sys
+
+scope, ssh_port = sys.argv[1:]
+with os.fdopen(3) as stream:
+    wanted = {tuple(s.rstrip("\n").split("\t")) for s in stream}
+managed = {"VPSKit Proxy SSH"}
+if scope == "all":
+    managed.update(("VPSKit Proxy S-UI Panel", "VPSKit Proxy REALITY"))
+found, remove = set(), []
+with os.fdopen(4) as stream:
+    for line in stream:
+        match = re.match(r"^\[\s*(\d+)\]\s+(.*)", line)
+        if not match:
+            continue
+        number = int(match[1])
+        rule, _, comment = match[2].partition("#")
+        tag = comment.strip()
+        fields = re.fullmatch(r"(.+?)\s+(ALLOW|LIMIT)(?:\s+(IN|FWD|OUT))?\s+(.+)", rule.strip())
+        if fields:
+            target, action, direction, source = fields.groups()
+            v6 = "(v6)" in rule
+            target = target.replace(" (v6)", "")
+            source = source.replace(" (v6)", "")
+            if direction != "OUT":
+                if (direction != "FWD" and source == "Anywhere" and
+                    (target in (ssh_port, ssh_port + "/tcp") or
+                     ssh_port == "22" and target in ("ssh", "OpenSSH", "ssh/tcp"))):
+                    remove.append(number)
+                    continue
+                if source == "Anywhere":
+                    source = "::/0" if v6 else "0.0.0.0/0"
+                try:
+                    source = str(ipaddress.ip_network(source, strict=False))
+                except ValueError:
+                    source = None
+                port, _, proto = target.partition("/")
+                key = ("ROUTE" if direction == "FWD" else "INPUT", port, proto, source, tag)
+                if action == "ALLOW" and key in wanted:
+                    found.add(key)
+                    continue
+        if tag in managed:
+            remove.append(number)
+if wanted - found:
+    sys.exit("UFW 尚未显示完整的目标规则，已保留旧规则。")
+print("\n".join(map(str, sorted(remove, reverse=True))))
+PY
+    )" || return 1
+    _firewall_ufw_delete_numbers <<< "$numbers" || return 1
+    ufw reload || return 1
+    rows_file="$(mktemp)" || return 1
+    chmod 0600 "$rows_file" && printf '%s\n' "$rows" > "$rows_file" || { rm -f -- "$rows_file"; return 1; }
+    local -a checks=(check-ufw --root "${VPSKIT_HOST_ROOT:-/}" --rules-tsv "$rows_file")
+    [[ -z "$protected" ]] || checks+=(--protected-ports "$protected")
+    ( set -o pipefail
+      LC_ALL=C ufw status verbose | PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" \
+          "${VPSKIT_ROOT}/lib/proxy_runtime.py" "${checks[@]}"
+    ) || rc=$?
+    rm -f -- "$rows_file"
+    if (( rc != 0 )); then
+        log_err "UFW 规则生效校验失败（可能存在冲突的 DENY/REJECT/LIMIT 或按网卡限制的放行规则），已中止。"
+        return 1
+    fi
+    if [[ "$scope" == all ]]; then _firewall_verify_docker_user || return 1; fi
+    return 0
+}
+
+firewall_tighten_ssh_allowlist() {
+    local port="$1" sources rows
+    is_valid_port "$port" || return 1
+    sources="$(_firewall_ssh_sources "$2")" || return 1
+    rows="$(awk -v p="$port" '{printf "INPUT\t%s\ttcp\t%s\tVPSKit Proxy SSH\n",p,$0}' <<< "$sources")" || return 1
+    _firewall_proxy_apply_rows "$rows" ssh "$port"
+}
+
+firewall_reconcile_proxy_rules() {
+    local rows protected ssh_port=""
+    protected="$("${VPSKIT_PYTHON:-python3}" - "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    ports = [rule["port"] for rule in json.load(stream)["cloud_security_group"]["ingress"]]
+if any(type(port) is not int or not 1 <= port <= 65535 for port in ports):
+    sys.exit("无效的代理防火墙保护端口")
+print(",".join(map(str, dict.fromkeys(ports))))
+PY
+    )" || return 1
+    rows="$("${VPSKIT_PYTHON:-python3}" - "$1" <<'PY'
+import ipaddress
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    rules = json.load(stream)["rules"]
+for rule in rules:
+    chain, port, proto, cidr, tag = (rule[k] for k in ("chain", "port", "protocol", "from", "tag"))
+    net = ipaddress.ip_network(cidr)
+    if (chain not in ("INPUT", "ROUTE") or type(port) is not int or not 1 <= port <= 65535 or
+        proto != "tcp" or tag not in ("VPSKit Proxy SSH", "VPSKit Proxy S-UI Panel", "VPSKit Proxy REALITY") or
+        not net.prefixlen and tag != "VPSKit Proxy REALITY" or
+        tag == "VPSKit Proxy SSH" and (port != 22 or chain != "INPUT")):
+        sys.exit("无效的代理防火墙规则")
+    print(chain, port, proto, net, tag, sep="\t")
+PY
+    )" || return 1
+    [[ "$rows" != *$'\tVPSKit Proxy SSH'* ]] || ssh_port=22
+    _firewall_proxy_apply_rows "$rows" all "$ssh_port" "$protected"
+}
+
+firewall_remove_proxy_rules() {
+    if [[ "${1:-true}" == true ]]; then
+        _firewall_proxy_ipv6 || return 1
+        ufw allow 22/tcp comment 'VPSKit SSH' || return 1
+    fi
+    local tag
+    for tag in 'VPSKit Proxy SSH' 'VPSKit Proxy S-UI Panel' 'VPSKit Proxy REALITY'; do
+        _firewall_ufw_delete_by_comment "$tag" || return 1
+    done
+    ufw reload
 }

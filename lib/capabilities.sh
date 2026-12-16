@@ -34,7 +34,7 @@ vpskit_load_capabilities() {
         esac
     done <<< "$lines"
     case "$mode" in
-        managed) [[ "$profile" =~ ^(full|no-panel|guard-only|bootstrap-only|custom)$ ]] || return 1 ;;
+        managed) [[ "$profile" =~ ^(full|no-panel|guard-only|bootstrap-only|proxy|custom)$ ]] || return 1 ;;
         legacy|uninitialized|orphaned-guard) [[ -z "$profile$stacks" ]] || return 1 ;;
         *) return 1 ;;
     esac

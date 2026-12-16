@@ -1,0 +1,46 @@
+# [副机专属独立分支 feat/proxy-quick-deploy] 仅用于临时/副机代理节点，严禁合并至 main 或其他分支。
+# VPSKit proxy 多主机共享模板，仅按 KEY="VALUE" 读取，禁止 source 或执行命令。
+# 严禁在这里填写密码、Komari Token、UUID 或 REALITY 私钥！
+# 每台主机的密钥单独自动生成，或通过权限为 0600 的独立文件注入。
+
+# 管理员公钥可直接填写、指定公钥文件或指定 GitHub 用户名。
+PROXY_SSH_USER="sshgate"
+PROXY_SSH_PUBKEYS=""
+PROXY_SSH_PUBKEY_FILE=""
+PROXY_SSH_PUBKEY_GITHUB=""
+
+# host-ufw（默认）：启用本机双栈 UFW + DOCKER-USER，并执行 04-security SSH 加固与白名单收紧。
+# cloud-sg：访问控制由云厂商安全组托管，跳过本机 UFW / DOCKER-USER 与 04-security SSH 改动，一键直通部署。
+PROXY_FIREWALL_MODE="host-ufw"
+
+# 用逗号分隔 IPv4/IPv6 地址或 CIDR。SSH 与面板保留 Tailscale 救援入口。
+# 留空不添加公网放行规则，仅 REALITY 可显式填 any 允许全网。
+PROXY_SSH_ALLOWLIST=""
+# 留空不开放面板公网端口（仅保留回环与 Tailscale）；如需显式复用 SSH 白名单，可填 same-as-ssh。
+PROXY_SUI_ADMIN_ALLOWLIST=""
+PROXY_REALITY_ALLOWLIST=""
+
+# 不启用监控时留空。启用时仅填主控地址，令牌单独提供。
+PROXY_KOMARI_ENDPOINT=""
+PROXY_KOMARI_DISABLE_WEB_SSH="true"
+PROXY_KOMARI_IGNORE_CERT="false"
+
+# 时区留空沿用主机设置。Docker 镜像源可选 auto、official、cn。
+PROXY_SWAP_MB="512"
+PROXY_ENABLE_BBR="true"
+PROXY_TIMEZONE=""
+PROXY_DOCKER_MIRROR="auto"
+
+# 固定 S-UI 版本。面板路径以 / 开头和结尾。
+PROXY_SUI_IMAGE="docker.io/alireza7/s-ui:v1.6.11"
+PROXY_SUI_PANEL_PATH="/app/"
+PROXY_SUI_ADMIN_USER="proxyadmin"
+PROXY_SUI_CLIENT_NAME="proxy-reality"
+
+# 依次探测支持 TLS 1.3 的目标。端口范围包含两个端点，仅用于首次分配。
+PROXY_REALITY_SNI="www.microsoft.com"
+PROXY_REALITY_SNI_FALLBACKS="www.microsoft.com,www.apple.com,dl.google.com,www.icloud.com"
+PROXY_REALITY_FINGERPRINT="chrome"
+PROXY_PORT_MIN="10000"
+PROXY_PORT_MAX="60000"
+PROXY_NODE_REMARK=""

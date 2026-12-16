@@ -1,5 +1,8 @@
 # vps-init-kit (Debian 13 Trixie 专属开荒与安全工具箱)
 
+> [!WARNING]
+> **副机专属独立分支（`feat/proxy-quick-deploy`）**：本分支仅用于临时/副机代理节点（纯 Docker + S-UI）的一键快速部署，保持完全独立，**严禁合并至 `main`、`feat/modular-arch` 或其他生产分支**，以免污染主线配置。
+
 专为 **Debian 13 (Trixie)** 设计的 **L2 模块化** VPS 初始化与安全加固脚本工具箱，吸收了 `mariusdjen/vpskit` 的模块化架构与 `maodeyu180/vps_first` 的零失联安全哲学。
 
 ## 核心特性
@@ -26,6 +29,7 @@
 5. **Komari + Zig Agent 极轻量监控探针 (`06-komari.sh`)**
    - 原生集成 [`luodaoyi/komari-zig-agent`](https://github.com/luodaoyi/komari-zig-agent)（内存仅约 ~1.2MB RSS），支持国内外网络自动切换 jsDelivr 加速拉取，默认开启 `--disable-web-ssh` 强化被控端安全。
    - 同时支持将已有官方 Go 版 Agent 一键平滑替换为 Zig Agent，以及在主控机上通过 Docker Compose 快速拉起 [`komari-monitor/komari`](https://github.com/komari-monitor/komari) 服务端面板。
+   - 状态分别显示安装状态、进程运行状态与主控在线状态；进程存活不等于主控在线。Agent 的 systemd 单元文件权限锁定为 `0600`。
 6. **企业级 `/srv` 容器编排、双救援管理白名单与隔离 WARP 防送中 (`07-srv-stacks.sh`)**
    - 按关注点分离构建 `/srv/{stacks,data,logs,ops}` 与服务级无登录 UID (`20010~20060`)，自动分配随机高位端口并锁定全套 `.env` 为 `0600`。
    - **管理后台双救援**：Dockge / NPMplus / s-ui / CPA / VPSKit Shield 支持 **Tailscale 私网直连** 与 **经本机 `s-ui` 唯一管理员账号访问 HTTPS 反代域名**（公网陌生人一律 `444` 静默掐断，普通节点用户由 `s-ui` 路由层直接 `reject`）。
@@ -56,7 +60,8 @@ vps-init-kit/
 │   ├── backup.sh             # 时间戳快照备份与原子回滚引擎 (/var/backups/vps-init-kit/)
 │   ├── edge_cli.py           # 08-edge 命令行解析、文件锁与错误审计日志入口
 │   ├── edge_policy.py        # nftables 规则生成、名单/DDNS/ISO 国家码校验与 DROP 区间合并引擎
-│   └── edge_runtime.py       # 容器内三点探针、原子版本切换、Fail2ban 票据交接与运行态审计
+│   ├── edge_runtime.py       # 容器内三点探针、原子版本切换、Fail2ban 票据交接与运行态审计
+│   └── proxy_runtime.py      # 代理配置、实例、交付与验收
 ├── modules/
 │   ├── 01-clean.sh           # 保守安全清理与 journald 限额
 │   ├── 02-base.sh            # 必备软件、NTP 时间同步、BBR 与智能 Swap
@@ -66,9 +71,13 @@ vps-init-kit/
 │   ├── 06-komari.sh          # Komari Zig Agent 探针接入与主控端 Docker 部署
 │   ├── 07-srv-stacks.sh      # /srv 企业级容器编排目录树、随机高位端口与独立 Stack 生成器
 │   ├── 08-edge.sh            # 公网边缘安全交互式控制台（地区策略/白名单/DROP/探针/迁移回滚）
+│   ├── 09-proxy.sh           # 临时代理部署与维护
 │   └── 99-status.sh          # 全景体检面板与深度架构安全合规审计 (--audit)
 ├── templates/
 │   ├── edge/                 # 08-edge 配置样例 (edge.example.json)、NPMplus 镜像适配层与 systemd 定时单元
+│   ├── proxy/                # 临时代理模板
+│   │   ├── proxy.conf.example
+│   │   └── s-ui/compose.yaml
 │   └── srv/                  # 10 大容器编排模板 + Fail2ban 过滤器/动作 + Nginx 444/鉴权片段 + s-ui 分流模板
 ├── docs/
 │   ├── edge-manual-migration.md   # 存量 VPS C1–C3 边缘防护平滑接入、避坑指南与回滚手册
@@ -134,6 +143,82 @@ sudo vpskit --stacks enable 06-filebrowser
 `full` 降级前先用 `sudo vpskit --profile plan no-panel` 查看清单，再执行 `sudo vpskit --profile apply no-panel` 并输入 `YES`。降级保留 `/var/lib/vpskit-shield*` 和 `/srv/data/*`。请在 NPMplus 删除旧 Shield Proxy Host，维护窗口内重建 npmplus 以应用挂载变更。
 
 未选择 `02-s-ui` 时，管理域只允许 Tailscale 双栈和本机回环。已复制到 NPMplus 的 Advanced 配置需要手动更新，请用对应的新片段替换旧放行规则，再执行 `sudo vpskit --audit` 检查。
+
+### 临时代理服务器一键部署 (`proxy` Profile)
+
+本分支 `feat/proxy-quick-deploy` 是副机专属独立分支，使用 `git clone -b feat/proxy-quick-deploy --single-branch` 拉取，切勿合入 `main`。
+
+适用于 Debian 12（2C2G）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 512 MB Swap，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec。
+
+#### 首次交互式部署
+
+```bash
+sudo vpskit --profile plan proxy
+sudo vpskit --profile apply proxy
+```
+
+也可在首次运行向导选择 `[6]`，或从主菜单 `[p]`、`[6] → [p]` 进入代理管理。按提示检查计划、来源白名单和 SSH 登录，并在新会话验证后确认；交互式 SSH 加固在最终白名单下确认完成前始终保留 180 秒回滚看门狗。通过 `sudo`/`su` 运行且没有 `SSH_CONNECTION` 时，请保留 SSH 环境或明确确认救援入口可用；非交互模式仅在验证带外控制台或白名单救援可用后设置 `VPSKIT_ALLOW_UNKNOWN_SSH_CALLER=true`。
+
+#### 云安全组一步到底模式（cloud-sg）
+
+默认仍为 `host-ufw`：本机双栈 UFW、`DOCKER-USER` 和 `04-security` SSH 加固。若访问控制全部由云厂商安全组处理，且云机已自带 SSH 密钥，可选择 `cloud-sg`，一步完成开荒、网络和 Swap 优化、Docker 及 S-UI（VLESS + REALITY + Vision）部署，不改动本机 SSH，也不启用本机 UFW / `DOCKER-USER`。如果本机 UFW 已启用，Docker 重启后仍会重新加载 UFW 以同步容器转发链。
+
+```bash
+# 预览计划
+sudo vpskit --profile plan proxy --firewall-mode cloud-sg
+# 一步到底无人值守部署（跳过本机 SSH/UFW 改动，输出云安全组端口清单与交付路径）
+sudo vpskit --profile apply proxy --firewall-mode cloud-sg -y
+# 多机复用时可在 proxy.conf 中写 PROXY_FIREWALL_MODE="cloud-sg"
+sudo vpskit --profile apply proxy --proxy-config /root/proxy.conf -y
+```
+
+此模式下未配置 Komari 时自动跳过；配置主控地址和权限为 `0600` 的 Token 文件后自动接入。`status`、`sync-firewall`、`restore`、`uninstall` 和 `--audit` 均不依赖或修改本机 UFW，云安全组访问控制与 SSH 项标记为 `MANUAL_CONFIRM`，请在云控制台核对。
+
+#### 多机复用配置
+
+将 `templates/proxy/proxy.conf.example` 复制为共享配置，或运行 `sudo vpskit --proxy init-config` 生成默认的 `/etc/vpskit/proxy/config.conf`。编辑其中的 SSH 公钥、SSH / S-UI / REALITY 来源白名单、Komari 主控地址及 Swap、BBR、SNI 策略，即可跨机复用。`PROXY_SUI_ADMIN_ALLOWLIST` 留空默认不开放 S-UI 管理面板公网端口，仅保留回环与 Tailscale；如需显式复用 SSH 白名单可填 `same-as-ssh`。其他空白名单不开放对应公网入口；REALITY 可显式使用 `any`。密码、Komari Token、UUID 和 REALITY 私钥绝不可写入共享模板；实例端口和凭据由每台机器独立生成。
+
+S-UI 管理面板默认提供 HTTP 接口，公网直连未加密；优先通过 Tailscale 或 SSH 端口转发（`ssh -L <panel_port>:127.0.0.1:<panel_port> <ssh_user>@<server>`）访问。
+
+每台新机先在云安全组放行管理员白名单的 TCP 22，再 SSH 登录并验证新的 SSH 会话；随后按交付报告为面板和 REALITY 端口放行相应来源。Komari Agent 仅需出站连接主控，无需入站端口。将共享配置和该节点独立 Token 安全送到服务器后，例如：
+
+```bash
+# 登录新机后，为单机 Token 文件设置 0600；内容只有 KOMARI_TOKEN="该节点的Token"
+sudo install -m 600 /dev/null /root/proxy-secrets.conf
+sudoedit /root/proxy-secrets.conf
+sudo chmod 600 /root/proxy-secrets.conf
+sudo vpskit --profile plan proxy --proxy-config /root/proxy.conf
+sudo vpskit --profile apply proxy --proxy-config /root/proxy.conf --proxy-secrets /root/proxy-secrets.conf
+```
+
+推荐使用 `--proxy-secrets` 指定权限为 `0600` 的私有文件，位于 `/tmp` 时同样校验 `0600`；避免使用命令行 `--komari-token <TOKEN>`，以免 Token 暴露在 shell 历史或进程参数中。未配置 Komari 主控地址时可省略 Token。
+
+#### 交付、验收与日常维护
+
+敏感交付信息保存在权限 `0600` 的 `/etc/vpskit/proxy/delivery.txt`，相关文件还有同目录下的 `delivery.json` 和 `instance.json`；机密不写入普通日志。显式显示机密需在终端执行：
+
+```bash
+sudo vpskit --proxy status
+sudo vpskit --proxy verify
+sudo vpskit --proxy report
+sudo vpskit --proxy report --show-secrets
+sudo vpskit --audit
+```
+
+重复执行 `--profile apply proxy` 会保留已有 S-UI 数据、端口、UUID、密钥和密码，并可从失败步骤继续。修改白名单后，执行 `sudo vpskit --proxy sync-firewall` 会自动读取 `/etc/vpskit/proxy/config.conf`（也可用 `--proxy-config` 指定配置），预览有效规则并同步校验双栈 UFW 与 IPv4/IPv6 `DOCKER-USER`。使用 `--skip-sni-check` 跳过 SNI 握手校验时，验收报告将 REALITY 节点标记为 `MANUAL_CONFIRM`，不会虚报通过。Komari 状态区分安装状态、进程状态和主控在线状态：仅当前服务周期日志确认连接或上报成功才报告在线，仅检测到 TCP 连接则提示待核实。
+
+#### 升级、备份、恢复与卸载
+
+```bash
+sudo vpskit --proxy upgrade --sui-image docker.io/alireza7/s-ui:<version>
+sudo vpskit --proxy backup
+sudo vpskit --proxy restore <archive>
+sudo vpskit --proxy uninstall
+# 如需同时删除 S-UI 数据和交付凭据：
+sudo vpskit --proxy uninstall --purge-data
+```
+
+升级要求固定镜像版本，拒绝 `:latest`；升级前自动备份，健康检查失败自动回滚。备份会停启容器以保证 SQLite 一致性，归档以 `0600` 保存在 `/var/backups/vps-init-kit/proxy/`。恢复在停服前校验归档权限、校验和、清单及 SQLite 完整性，始终基于可信仓库模板重新生成 Compose 与 `.env`，并在防火墙校验、健康检查和鉴权 API 均通过后提交；失败自动回滚。卸载须输入大写 `YES`，先备份并恢复 `22/tcp` 访问，默认保留 `/srv/data/s-ui`；`--purge-data` 会删除数据和交付凭据。
 
 ### 独立 Host-Guard 与原地扩展
 

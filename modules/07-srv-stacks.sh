@@ -1510,6 +1510,7 @@ srv_services_menu() {
         [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验\n' "$C_CYAN" "$C_RESET"
         if cap_enabled srv; then echo "  [5] 业务栈清单、预览、启用与停用"; fi
         [[ "$komari" == true ]] && printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
+        _menu_allowed main p && echo "  [p] 临时代理服务管理 (S-UI / REALITY)"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         local s_choice=""
@@ -1524,6 +1525,7 @@ srv_services_menu() {
             3) srv_cpa_sync_plugins || true ;;
             4) run_module_komari || true ;;
             5) if cap_enabled srv; then srv_stacks_menu; return; fi ;;
+            p|P) if _menu_check main p; then proxy_manage_menu || true; fi ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${s_choice}" ;;
         esac

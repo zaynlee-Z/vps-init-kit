@@ -11,7 +11,8 @@ import sys
 from stack_registry import STACK_IDS as STACKS, PANELS, read_stack_manifest, selection
 from safe_paths import absolute_parts, directory, regular, replace_file, trusted
 
-PROFILES = ("full", "no-panel", "guard-only", "bootstrap-only", "custom")
+PROFILES = ("full", "no-panel", "guard-only", "bootstrap-only", "proxy", "custom")
+PROXY_REQUIRED = {"bootstrap", "ssh", "firewall", "docker", "docker_firewall"}
 CAPABILITIES = (
     "bootstrap", "ssh", "firewall", "fail2ban", "docker", "docker_firewall",
     "host_guard", "web_edge", "geoip", "shield", "srv", "komari_agent", "komari_server",
@@ -69,6 +70,11 @@ def validate_manifest(data):
         raise ValueError("guard-only requires host_guard")
     if data["profile"] == "bootstrap-only" and caps["host_guard"]:
         raise ValueError("bootstrap-only cannot manage Guard")
+    if data["profile"] == "proxy":
+        excluded = ("srv", "host_guard", "web_edge", "geoip", "shield", "komari_server")
+        if (not all(caps[k] for k in PROXY_REQUIRED) or any(caps[k] for k in excluded)
+                or stacks or data["guard_layout"] != "none"):
+            raise ValueError("invalid proxy capabilities, stacks or guard layout")
     if data["profile"] == "no-panel" and (caps["shield"] or any(s in stacks for s in PANELS)):
         raise ValueError("no-panel excludes Shield, 00-dockge and 04-komari. 请改用 custom 或 full")
     return data
@@ -85,6 +91,10 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
     elif isinstance(stacks, str):
         stacks = stacks.split(",") if stacks else []
     enabled = {"ssh", "firewall", "fail2ban"}
+    if profile == "proxy":
+        if stacks:
+            raise ValueError("proxy does not support stacks")
+        enabled = PROXY_REQUIRED | {"komari_agent"}
     if profile in ("full", "no-panel", "guard-only"):
         enabled.add("host_guard")
     if profile in ("full", "no-panel", "bootstrap-only") or with_bootstrap:
@@ -101,7 +111,7 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
         enabled.update(("docker", "docker_firewall"))
     if with_komari_agent:
         enabled.add("komari_agent")
-    if str(os_tier) not in ("1", "2") or (str(os_tier) == "2" and "srv" in enabled):
+    if str(os_tier) not in ("1", "2") or (str(os_tier) == "2" and ("srv" in enabled or profile == "proxy")):
         raise ValueError(f"profile not supported on OS tier {os_tier}")
     layout = "srv" if "web_edge" in enabled else "standalone" if "host_guard" in enabled else "none"
     return validate_manifest({
@@ -204,7 +214,7 @@ def write_manifest(root, data, *, bootstrap_snapshot=None):
         raise ValueError("orphaned-guard: restore host.json first")
     if current["mode"] == "legacy":
         # First bootstrap creates this marker before publishing its declaration.
-        if data["profile"] not in ("bootstrap-only", "guard-only", "full", "no-panel") or not _new_ssh_marker(
+        if data["profile"] not in ("bootstrap-only", "guard-only", "full", "no-panel", "proxy") or not _new_ssh_marker(
                 root, bootstrap_snapshot, srv=data["capabilities"]["srv"]):
             raise ValueError("legacy installation is read-only")
     with directory(parts) as base, directory(("etc",), parent=base, create=True, check=trusted) as etc:
