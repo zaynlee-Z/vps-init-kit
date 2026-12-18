@@ -2564,6 +2564,33 @@ class ProxyHostGuardTests(ProxySandbox):
     def declare(self):
         host.write_manifest(self.root, host.expand_profile("proxy", with_guard=True))
 
+    def test_fail2ban_overlay_retries_until_jail_action_switches(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        action_call = mock.call("fail2ban-client", "get", "sshd", "actions")
+        for switches in (True, False):
+            with self.subTest(switches=switches):
+                polls = iter(["", "vpskit-edge"] if switches else [""] * 25)
+
+                def run(*args):
+                    return next(polls) if args == action_call.args else ""
+
+                with (mock.patch.object(edge, "jails", return_value={"sshd": {}}),
+                      mock.patch.object(edge, "_restore_contexts"),
+                      mock.patch.object(runtime, "run", side_effect=run) as command,
+                      mock.patch.object(runtime.time, "sleep") as sleep):
+                    if switches:
+                        edge._sync_fail2ban_overlay(overlay={})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "^sshd did not switch$"):
+                            edge._sync_fail2ban_overlay(overlay={})
+                    calls = command.call_args_list
+                    self.assertLess(calls.index(mock.call("systemctl", "restart", "fail2ban")),
+                                    calls.index(action_call))
+                    self.assertEqual(calls.count(action_call), 2 if switches else 25)
+                    self.assertEqual(sleep.call_count, 1 if switches else 24)
+                    sleep.assert_called_with(0.4)
+
     def test_publish_guard_requires_only_debian_12_nft_features(self):
         self.declare()
         edge = runtime.Edge(self.root)

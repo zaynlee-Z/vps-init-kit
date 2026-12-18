@@ -3503,7 +3503,7 @@ http {
                             f"{jail} did not switch",
                         )
                     return
-                except RuntimeError:
+                except (RuntimeError, ValueError):
                     if i == 24:
                         raise
                     time.sleep(0.4)
