@@ -12,7 +12,18 @@ from edge_runtime import Edge, listening_ssh_ports, lock, run
 import guard_engine
 import host_manifest
 import shield_lifecycle
+import vpskit_notify
 from srv_admin_bind import refresh_snippets, stage as stage_admin_bindings
+
+
+def _refresh_notify_units(root: Path) -> None:
+    if not (root / "etc/vpskit/notify.json").is_file():
+        return
+    try:
+        vpskit_notify.refresh_installed_units(root, Path(__file__).resolve().parents[1])
+    except Exception:
+        # Notification refresh must not make an otherwise successful edge upgrade fail.
+        print("WARN notification units could not be refreshed", file=sys.stderr)
 
 
 def main(argv):
@@ -38,6 +49,7 @@ def main(argv):
                 require(root != Path("/") or os.geteuid() == 0, "root required")
                 stage_admin_bindings(root / "srv")
                 refresh_snippets(root, srv_domain(root) or "example.com")
+                _refresh_notify_units(root)
             print("已核对声明能力，未启用 Host-Guard。")
             return
         require(host["mode"] in ("managed", "legacy"), "没有可升级的受管安装")
@@ -279,6 +291,7 @@ def main(argv):
         elif action == "edge-upgrade":
             if not edge.plan.web:
                 edge.upgrade_runtime()
+                _refresh_notify_units(root)
                 print("Host-Guard 配置已升级。")
                 return
             shield_enabled = edge.shield_enabled()
@@ -309,6 +322,7 @@ def main(argv):
             else:
                 edge.upgrade_runtime(finish=publish)
                 print("边缘规则和同步定时器已完成升级。")
+            _refresh_notify_units(root)
         elif action == "edge-migrate":
             edge.migrate(args.commit)
         elif action == "edge-rollback":

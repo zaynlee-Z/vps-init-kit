@@ -1,0 +1,10 @@
+[Unit]
+Description=vps-init-kit merged alert patrol
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=__PYTHON__ __VPSKIT_ROOT__/lib/vpskit_notify.py patrol
+StandardOutput=journal
+StandardError=journal

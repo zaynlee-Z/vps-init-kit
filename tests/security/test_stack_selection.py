@@ -114,10 +114,10 @@ class StackSelectionTests(unittest.TestCase):
         return (self.root / "actions").read_text()
 
     def test_registry_alignment(self):
-        self.assertEqual(len(registry.STACKS), 10)
+        self.assertEqual(len(registry.STACKS), 11)
         self.assertEqual(host_manifest.STACKS, tuple(registry.STACKS))
         self.assertEqual(edge_policy.SRV_STACKS, registry.SRV_STACKS)
-        self.assertEqual(len(registry.required_ports(None)), 17)
+        self.assertEqual(len(registry.required_ports(None)), 18)
         self.assertEqual(set(registry.required_ports(None)), srv_restore.PORTS)
         self.assertEqual(len(registry.required_uids(None)), 5)
         self.assertEqual(len(registry.required_static_ips(None)), 3)
@@ -127,6 +127,44 @@ class StackSelectionTests(unittest.TestCase):
         self.assertIn("stack_registry.py", shield_lifecycle.PYTHON_FILES)
         with self.assertRaises(ValueError):
             registry.selection("01-npmplus,01-npmplus")
+
+    def test_smtp_relay_template_and_default_vaultwarden_linkage(self):
+        compose = (ROOT / "templates/srv/stacks/10-smtp-relay/compose.yaml").read_text()
+        self.assertIn("image: docker.io/boky/postfix:latest", compose)
+        self.assertIn('"127.0.0.1:${SMTP_RELAY_LOCAL_PORT}:25/tcp"', compose)
+        self.assertNotIn('"${SMTP_RELAY_LOCAL_PORT}:25/tcp"', compose)
+        self.assertIn("- net_core", compose)
+
+        script = r'''
+source <(sed -e 's#readonly VPSKIT_ROOT=.*#readonly VPSKIT_ROOT="$PWD"#' -e '$d' vpskit.sh)
+SRV_SELECTION=05-vaultwarden,10-smtp-relay
+SRV_TZ=Etc/UTC SRV_DOMAIN=example.org NET_CORE_PREFIX=172.22.0
+VW_LOCAL_PORT=51005 VW_ADMIN_TOKEN=test-token SMTP_RELAY_LOCAL_PORT=51010
+_srv_snippets() { :; }
+chown() { :; }
+install() {
+    if [[ "$1" == "-d" ]]; then mkdir -p "${@: -1}"; else command install -m 0640 "$7" "$8"; fi
+}
+mkdir -p "$SRV_ROOT/stacks/05-vaultwarden"
+cat > "$SRV_ROOT/stacks/05-vaultwarden/.env" <<'ENV'
+SMTP_HOST=custom-relay
+SMTP_FROM=noreply@example.com
+ENV
+_render_stack_files
+cat "$SRV_ROOT/stacks/05-vaultwarden/.env"
+'''
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, text=True,
+                                capture_output=True, timeout=20,
+                                env={**os.environ, "VPSKIT_HOST_ROOT": str(self.root),
+                                     "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        env = (self.srv / "stacks/05-vaultwarden/.env").read_text()
+        self.assertIn("SMTP_HOST=custom-relay", env)
+        self.assertIn("SMTP_PORT=25", env)
+        self.assertIn("SMTP_SECURITY=off", env)
+        self.assertIn("SMTP_FROM=noreply@example.org", env)
+        self.assertIn("SMTP_FROM_NAME=Vaultwarden", env)
+        self.assertEqual((self.srv / "stacks/10-smtp-relay/.env").stat().st_mode & 0o777, 0o600)
 
     def assert_pair(self):
         ports = self.ports()
@@ -179,7 +217,7 @@ class StackSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             srv_restore.load_ports(StringIO((self.ops / "ports.env").read_text()))
         self.cli("--init-srv", "--yes")
-        self.assertEqual(len(list((self.srv / "stacks").iterdir())), 10)
+        self.assertEqual(len(list((self.srv / "stacks").iterdir())), 11)
         self.assertEqual(self.ports().keys() & srv_restore.PORTS, srv_restore.PORTS)
         (self.ops / registry.MANIFEST).unlink()
         archive = self.root / "old.tar.gz"

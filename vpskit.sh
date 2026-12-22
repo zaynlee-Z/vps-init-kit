@@ -58,8 +58,9 @@ source "${VPSKIT_ROOT}/modules/06-komari.sh"
 # shellcheck disable=SC1091
 source "${VPSKIT_ROOT}/modules/07-srv-stacks.sh"
 # shellcheck disable=SC1091
-source "${VPSKIT_ROOT}/modules/99-status.sh"
 source "${VPSKIT_ROOT}/modules/08-edge.sh"
+source "${VPSKIT_ROOT}/modules/09-notify.sh"
+source "${VPSKIT_ROOT}/modules/99-status.sh"
 
 # 全局异常捕获提示
 _on_unexpected_error() {
@@ -160,6 +161,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --stacks plan [STACK_ID...]                预览当前选择或新增栈所需资源
   --stacks add|enable STACK_ID...            在当前模式内补齐栈资源，不自动启动容器
   --stacks disable STACK_ID...               交互输入 YES 后停用受管容器并保留数据，可用 enable 恢复管理
+                                              可选 SMTP 中继栈 10-smtp-relay（回环端口，自动链接 05-vaultwarden）
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --edge-render [--root DIR] [--config JSON]  渲染边缘组件，按目标目录的 host.json 决定是否安装 Shield
   --edge-restore | --sync-drop | --sync-whitelist
@@ -219,6 +221,9 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               一键排查 451 地区拒绝/444 断连/DROP 超时与五层 IP 拦截诊断
   --anomalies [--hours 24] [--top 20]         查看 SSH、NPMplus、UFW、Reality 与高危 /24 或 /64 网段
   --init-srv                                初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack (不自动拉起容器)
+  --notify <setup|init-config|status|test|patrol|vpn-check|vpn-restore|enable|disable|ssh-hook-on|ssh-hook-off|audit|rollback>
+                                              管理通知、巡检、SSH 登录提醒与 VPN 防断链（支持 --root）
+  --notify-test [--channel smtp|telegram|bark|webhook]  发送一次通知测试
   --sync-srv-templates                      配合 --init-srv 使用：先快照备份旧 compose.yaml 再同步仓库最新标准模板
   --backup-srv [output.tar.gz]              一致性备份 /srv，恢复容器后原子发布 0600 归档（支持 --encrypt / --exclude-cpa-archive）
   --restore-srv <archive>                   预检归档和 net_core 后恢复 /srv，验收失败自动恢复原目录
@@ -227,7 +232,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               两个 --root 入口均读取 DIR 下的能力声明，未声明时沿用 Legacy（含 Shield）
   --cpa-plugins [--pull]                    校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器（--pull 同步拉取重建最新 cpa 镜像）
   -m, --module <name>                       单独运行指定模块:
-                                              clean | base | docker | security | firewall | komari | srv | edge | status | audit
+                                              clean | base | docker | security | firewall | komari | srv | edge | notify | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
   --unban [self|<IP>|all]                   一键解封 IP（默认或不填参数等同于 self，自动解封你当前 SSH 登录的本机 IP）
                                               受管边缘启用时，单 IP 解封与 --edge-unban 使用相同的 24 小时冷却期
@@ -797,6 +802,7 @@ status_and_audit_menu() {
             "vpskit -m status  |  vpskit --audit"
         printf '  %b[1]%b 服务器全景状态看板\n' "$C_GREEN" "$C_RESET"
         printf '  %b[2]%b 深度安全与合规审计\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b[3]%b Alert Patrol 通知状态与巡检\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         s_choice=""
@@ -804,6 +810,7 @@ status_and_audit_menu() {
         case "$s_choice" in
             1) run_module_status || true ;;
             2) run_module_security_audit || true ;;
+            3) notify_manage_menu ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${s_choice}" ;;
         esac
@@ -1002,6 +1009,7 @@ run_interactive_menu() {
         fi
         _menu_allowed main 7 && printf '  %b[7]%b SSH 与账号       %b专用用户、密码策略与登录日志%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         printf '  %b[8]%b 状态与审计       %b主机状态看板与安全合规体检%b\n' "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %b[n]%b 通知与告警       %b邮件中继、合并巡检、SSH提醒与VPN防断链%b\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
         echo ""
         printf '  %b维护与初始化%b\n' "$C_BOLD" "$C_RESET"
         if cap_enabled srv; then
@@ -1036,6 +1044,7 @@ run_interactive_menu() {
                 fi ;;
             7) ssh_manage_users_menu ;;
             8) status_and_audit_menu ;;
+            n|N) notify_manage_menu ;;
             9) backup_and_migration_menu ;;
             s|S) _edge_menu_shield ;;
             i|I) new_server_init_menu ;;
@@ -1060,6 +1069,31 @@ main() {
     (( $# )) || no_args=true
     case "${1:-}" in
         -h|--help) show_help; return ;;
+        --notify)
+            shift
+            trap - ERR
+            local -a nrest=() ; local n i
+            for ((i=1; i<=$#; i++)); do
+                n="${!i}"
+                if [[ "$n" == --root ]]; then
+                    ((i++)); VPSKIT_HOST_ROOT="${!i:-/}"
+                elif [[ "$n" == --root=* ]]; then VPSKIT_HOST_ROOT="${n#--root=}"
+                else nrest+=("$n"); fi
+            done
+            export VPSKIT_HOST_ROOT
+            notify_cli "${nrest[@]}"
+            return
+            ;;
+        --notify-test)
+            shift
+            trap - ERR
+            VPSKIT_HOST_ROOT="${VPSKIT_HOST_ROOT:-/}"
+            local -a test_args=() ; local t i
+            for ((i=1; i<=$#; i++)); do t="${!i}"; if [[ "$t" == --root ]]; then ((i++)); VPSKIT_HOST_ROOT="${!i:-/}"; elif [[ "$t" == --root=* ]]; then VPSKIT_HOST_ROOT="${t#--root=}"; else test_args+=("$t"); fi; done
+            export VPSKIT_HOST_ROOT
+            notify_cli test "${test_args[@]}"
+            return
+            ;;
         --ssh-rollback) if (( $# == 1 )); then require_root; ssh_rollback_pending; return; fi ;;
     esac
     os_detect_platform
@@ -1164,9 +1198,10 @@ main() {
                         run_module_srv_stacks
                     fi ;;
                 edge|08)     run_module_edge_menu ;;
+                notify|09|n) notify_manage_menu ;;
                 status|99)   run_module_status ;;
                 audit)       trap - ERR; run_module_security_audit ;;
-                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|status|audit)" ;;
+                *) die "未知模块名: '${TARGET_MODULE}' (可选: clean|base|docker|security|firewall|komari|srv|edge|notify|status|audit)" ;;
             esac
             ;;
         passwd-root)

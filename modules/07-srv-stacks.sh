@@ -627,6 +627,32 @@ EOF
             chmod 0600 "${SRV_ROOT}/stacks/09-subboost/.env"
         fi
     fi
+    if _srv_selected 10-smtp-relay; then
+        _write_env_once "${SRV_ROOT}/stacks/10-smtp-relay/.env" <<EOF || return 1
+TZ=${SRV_TZ}
+SMTP_RELAY_LOCAL_PORT=${SMTP_RELAY_LOCAL_PORT}
+SMTP_RELAY_HOST=
+SMTP_RELAY_PORT=465
+SMTP_RELAY_USER=
+SMTP_RELAY_PASSWORD=
+SMTP_SENDER_DOMAIN=${SRV_DOMAIN}
+SMTP_MYNETWORKS=127.0.0.0/8,${NET_CORE_PREFIX}.0/24
+SMTP_TLS_WRAPPERMODE=yes
+SMTP_TLS_SECURITY_LEVEL=encrypt
+EOF
+    fi
+    if _srv_selected 05-vaultwarden && _srv_selected 10-smtp-relay; then
+        local vaultwarden_env="${SRV_ROOT}/stacks/05-vaultwarden/.env"
+        _ensure_env_key "$vaultwarden_env" "SMTP_HOST" "smtp-relay" || return 1
+        _ensure_env_key "$vaultwarden_env" "SMTP_PORT" "25" || return 1
+        _ensure_env_key "$vaultwarden_env" "SMTP_SECURITY" "off" || return 1
+        _ensure_env_key "$vaultwarden_env" "SMTP_FROM" "noreply@${SRV_DOMAIN}" || return 1
+        _ensure_env_key "$vaultwarden_env" "SMTP_FROM_NAME" "Vaultwarden" || return 1
+        if [[ "${SRV_DOMAIN}" != "example.com" ]] && grep -qx 'SMTP_FROM=noreply@example.com' "$vaultwarden_env" 2>/dev/null; then
+            sed -i "s|^SMTP_FROM=noreply@example.com$|SMTP_FROM=noreply@${SRV_DOMAIN}|" "$vaultwarden_env"
+            chmod 0600 "$vaultwarden_env"
+        fi
+    fi
     for s in 01-npmplus 02-s-ui; do
         if _srv_selected "$s" && ! grep -q "ipv4_address:" "$SRV_ROOT/stacks/$s/compose.yaml"; then
             log_warn "$s 未配置固定内网 IP，可用 --init-srv --sync-srv-templates 备份并同步。"
@@ -821,6 +847,8 @@ _generate_srv_runbook() {
    - **03-cpa 推理接口** (\`http://cpa:8317\`)：配 \`cpa-v1-guard.conf\`（含 \`ordinary.conf\` 地区策略入口）仅放行带合法凭证头（Bearer / x-api-key / x-goog-api-key）的 \`/v1/*\` 与 \`/v1beta/*\`。
    - **04-komari / 05-vaultwarden / 06-filebrowser 共享网盘** (\`http://filebrowser:8080\`)：通过 NPMplus 反代普通三级域名（如 \`pan.<你的域名>\`，**不贴**管理白名单），外网可直接访问与使用分享链接。
    - **09-subboost 订阅转换与私有模板库** (\`http://subboost:3000\`)：配 \`subboost-guard.conf\`（封死内部 \`/api/cron/*\` 并防伪造源 IP 头），支持游客纯前端无状态转换，管理员登录后独享加密模板库与自动刷新托管订阅。
+   - **10-smtp-relay 邮件中继** (\`smtp-relay:25\`)：仅绑定宿主机回环 \`127.0.0.1:${SMTP_RELAY_LOCAL_PORT}\`，供 Vaultwarden 与其他容器通过 net_core 转发邮件。与 **05-vaultwarden** 同时选择时自动写入 SMTP_HOST=smtp-relay、SMTP_PORT=25、SMTP_SECURITY=off、SMTP_FROM=noreply@${SRV_DOMAIN}、SMTP_FROM_NAME=Vaultwarden。
+   - **Komari UI SMTP 参数**：Host 填 \`smtp-relay\`，Port 填 \`25\`，TLS 选择 \`None\`，Auth 保持为空。
    - *(💡 提示：某个后端容器尚未启动前，请先在 NPMplus 中将其对应的 Proxy Host 设为 **Disabled**，避免 Nginx 每 35 秒刷 \`could not be resolved\` 日志；启动容器后再点 Enable 即可。)*
 3. **纯内网隔离出口组件（零公网暴露）**
    - **08-warp**：固定内网地址 \`${WARP_NET_IP}:1080\`，容器内自带 Cloudflare WARP IPv6/IPv4 双栈出口，专供 \`02-s-ui\` 防送中分流与 \`03-cpa\` 按需调用，绝不接管宿主机路由。
@@ -850,6 +878,7 @@ _generate_srv_runbook() {
    # cd /srv/stacks/06-filebrowser && docker compose up -d
    # cd /srv/stacks/07-derper && docker compose up -d
    # cd /srv/stacks/09-subboost && docker compose up -d
+   # cd /srv/stacks/10-smtp-relay && docker compose up -d
    \`\`\`
 
 ---
@@ -950,6 +979,7 @@ curl -s --socks5-hostname 127.0.0.1:${WARP_LOCAL_PORT:-1080} https://www.cloudfl
 - **07-derper 私有中转** : DERP=\`${DERP_PORT}/tcp\` | STUN=\`${DERP_STUN_PORT}/udp\`
 - **08-warp 内网代理**   : 容器间调用 \`${WARP_NET_IP}:1080\` | 宿主机回环调试 \`127.0.0.1:${WARP_LOCAL_PORT}\`
 - **09-subboost 转换器** : 容器间反代 \`http://subboost:3000\` | 宿主机回环调试 \`127.0.0.1:${SUBBOOST_LOCAL_PORT}\`
+- **10-smtp-relay 邮件中继** : 容器间使用 \`smtp-relay:25\` | 宿主机仅回环 \`127.0.0.1:${SMTP_RELAY_LOCAL_PORT}\`
 
 ### 3. 本机初始高强度随机密钥
 - **CPA 初始客户端 API Key** : \`${CPA_API_KEY}\` *(日常多用途/熟人分权请在 API Key Manager 面板新建带备注与限额的独立 Key)*
@@ -993,6 +1023,17 @@ _srv_render_edge() {
     edge_cli --edge-render --domain "${SRV_DOMAIN:-example.com}" "${options[@]}"
 }
 
+_setup_vpskit_alert_patrol() {
+    local root="${VPSKIT_HOST_ROOT:-/}"
+    [[ -f "$root/srv/ops/ports.env" ]] || return 0
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/vpskit_notify.py" \
+        --root "$root" refresh-units --repo-root "$VPSKIT_ROOT" || return 1
+    if [[ "$root" == / ]] && systemctl show-environment >/dev/null 2>&1 && [[ "$(_notify_cfg_enabled 2>/dev/null || echo false)" == true ]]; then
+        systemctl daemon-reload || return 1
+        systemctl enable --now vpskit-alert-patrol.timer || return 1
+    fi
+}
+
 run_module_srv_stacks() (
     log_step "模块 [07]: 初始化 /srv 企业级容器编排目录树、随机高位端口与独立 Stack"
     require_root
@@ -1020,6 +1061,7 @@ run_module_srv_stacks() (
     _render_stack_files || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
     if _srv_selected 08-warp; then _setup_warp_maintenance_timer || return 1; fi
+    _setup_vpskit_alert_patrol || return 1
     _generate_srv_runbook || return 1
     if [[ "$SRV_LEGACY" != true ]]; then
         log_ok "已初始化 $SRV_SELECTION，未启动业务容器。"
@@ -1032,7 +1074,7 @@ run_module_srv_stacks() (
     printf '%b┌────────────────────────────────────────────────────────────────────┐%b\n' "$C_GREEN" "$C_RESET"
     printf '%b│       /srv 企业级编排脚手架初始化完成（所有容器保持未启动状态）    │%b\n' "$C_GREEN" "$C_RESET"
     printf '%b└────────────────────────────────────────────────────────────────────┘%b\n' "$C_GREEN" "$C_RESET"
-    printf '  %-24s : %s\n' "Stack 编排根目录" "/srv/stacks/ (00-dockge ~ 09-subboost)"
+    printf '  %-24s : %s\n' "Stack 编排根目录" "/srv/stacks/ (00-dockge ~ 10-smtp-relay)"
     printf '  %-24s : %s\n' "专属速查与密钥手册" "/srv/README.md (chmod 0600)"
     echo "  --------------------------------------------------------------------"
     printf '  %-24s : %s/tcp (默认回环)\n' "00-dockge 面板端口" "$DOCKGE_PORT"
@@ -1044,10 +1086,16 @@ run_module_srv_stacks() (
     printf '  %-24s : DERP=%s/tcp | STUN=%s/udp (防白嫖已开)\n' "07-derper 私有中转端口" "$DERP_PORT" "$DERP_STUN_PORT"
     printf '  %-24s : %s:1080 (内网) | 127.0.0.1:%s (调试)\n' "08-warp 独立出口代理" "$WARP_NET_IP" "$WARP_LOCAL_PORT"
     printf '  %-24s : 公网经 NPMplus 443 反代 | 127.0.0.1:%s (回环)\n' "09-subboost 订阅转换" "$SUBBOOST_LOCAL_PORT"
+    printf '  %-24s : 容器内 smtp-relay:25 | 127.0.0.1:%s (回环)\n' "10-smtp-relay 邮件中继" "$SMTP_RELAY_LOCAL_PORT"
     echo "  --------------------------------------------------------------------"
     printf '  下一步：1) 运行 %btailscale up --accept-dns=false%b 登录内网，避免 MagicDNS 改写 /etc/resolv.conf 导致容器 DNS 返回 SERVFAIL。\n' "$C_CYAN" "$C_RESET"
     printf '          2) 查看 %bcat /srv/README.md%b 获取初始密钥、双救援白名单与 WARP 分流指南；\n' "$C_CYAN" "$C_RESET"
     printf '          3) 按需启动 %b08-warp%b 及其他服务，绝不干扰宿主机路由！\n\n' "$C_CYAN" "$C_RESET"
+    if _srv_selected 05-vaultwarden && _srv_selected 10-smtp-relay; then
+        printf '  %bVaultwarden 已自动链接 smtp-relay:25；Komari SMTP 可填 Host=smtp-relay Port=25 TLS=None Auth=空。%b\n' "$C_GREEN" "$C_RESET"
+    elif _srv_selected 10-smtp-relay; then
+        printf '  %bKomari SMTP 可填 Host=smtp-relay Port=25 TLS=None Auth=空。%b\n' "$C_GREEN" "$C_RESET"
+    fi
 )
 
 # ==============================================================================
@@ -2110,6 +2158,7 @@ srv_restore_archive() (
     _generate_srv_runbook || return 1
     _setup_tailscale_ufw_and_fail2ban || return 1
     if _srv_selected 08-warp; then _setup_warp_maintenance_timer || return 1; fi
+    _setup_vpskit_alert_patrol || return 1
 
     accepted=true
     if (( ${#_SRV_STOPPED_CONTAINERS[@]} > 0 )); then

@@ -23,7 +23,8 @@ from safe_paths import (absolute_parts, apply_metadata, directory, ensure_dir, l
 import stack_registry as registry
 
 PORTS = set(registry.required_ports(None))
-REQUIRED_PORTS = PORTS - {"CPA_KEEPER_PORT", "DERP_PORT", "DERP_STUN_PORT", "WARP_LOCAL_PORT", "SUBBOOST_LOCAL_PORT"}
+REQUIRED_PORTS = PORTS - {"CPA_KEEPER_PORT", "DERP_PORT", "DERP_STUN_PORT", "WARP_LOCAL_PORT", "SUBBOOST_LOCAL_PORT",
+                          "SMTP_RELAY_LOCAL_PORT"}
 NET_CORE_ADDRESSES = {
     spec.static_ip[0]: (stack, f"172.22.0.{spec.static_ip[1]}")
     for stack, spec in registry.STACKS.items() if spec.static_ip
@@ -98,24 +99,31 @@ def audit(srv_root, ids):
 
 
 def selected_runbook(root, stacks, shield):
+    ids = registry.selection(stacks)
     with (Path(root) / "ops/ports.env").open() as source:
         ports = load_ports(source, required=registry.required_ports(stacks))
     print("# 本机 /srv 服务手册\n\n先执行 tailscale up --accept-dns=false。管理端口默认绑定回环。")
     print("检查各栈 .env 与 compose.yaml 后，在对应目录按需执行 docker compose up -d。")
     print("密钥保存在 /srv/ops/ports.env，请勿公开。")
-    for key in registry.selection(stacks):
+    for key in ids:
         spec = registry.STACKS[key]
         print(f"\n## {key}\n\n目录 /srv/stacks/{key}")
         for name in spec.ports:
             scope = "管理" if name in spec.admin_ports else "公网" if name in (
                 *spec.public_tcp, *spec.public_udp) else "回环"
             print(f"- {name} = {ports[name]}（{scope}）")
-        if "01-npmplus" in stacks:
+        if "01-npmplus" in ids:
             for name in (*spec.admin_hosts, *(n for n, role in spec.public_hosts)):
                 print(f"- https://{name}.{ports['SRV_DOMAIN']}")
-    if "01-npmplus" in stacks:
+    if "10-smtp-relay" in ids:
+        print("\n### 10-smtp-relay 使用说明\n\n容器间使用 smtp-relay:25，宿主机仅绑定回环端口 "
+              f"127.0.0.1:{ports['SMTP_RELAY_LOCAL_PORT']}。")
+        print("Komari UI SMTP 参数可直接填 Host=smtp-relay、Port=25、TLS=None、Auth 留空。")
+    if {"05-vaultwarden", "10-smtp-relay"} <= set(ids):
+        print("Vaultwarden 已自动接入 smtp-relay:25，默认发件人 noreply@" + ports["SRV_DOMAIN"] + "。")
+    if "01-npmplus" in ids:
         print("\n配置 Proxy Host 时将 /srv/ops/nginx-snippets 对应片段粘贴至 Advanced。")
-        if "02-s-ui" not in stacks:
+        if "02-s-ui" not in ids:
             print("管理域仅允许 Tailscale 和回环。请清理旧 Advanced 中的容器 IP 放行。")
         if shield:
             print(f"Shield 网关 https://ops-kit.{ports['SRV_DOMAIN']}，使用 admin-shield-guard.conf。")

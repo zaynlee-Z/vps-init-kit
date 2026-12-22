@@ -144,6 +144,9 @@ run_module_status() {
     printf '  %-18s : %b\n' "${FIREWALL_BACKEND:-ufw} 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
     printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
+    if declare -F notify_status_summary_line >/dev/null; then
+        printf '  %-18s : %s\n' "通知与告警" "$(notify_status_summary_line)"
+    fi
     if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && _status_cap srv; then
         printf '  %-18s : %s\n' "受管业务栈" "${VPSKIT_HOST_STACKS:-无}"
     fi
@@ -190,6 +193,16 @@ run_module_security_audit() {
     _audit_fail() { fail_cnt=$((fail_cnt + 1)); printf '  %b[FAIL]%b %s\n' "$C_RED" "$C_RESET" "$*"; }
 
     _audit_skip() { printf '  [SKIP] %s\n' "$*"; }
+    if [[ -f "${VPSKIT_HOST_ROOT:-/}/etc/vpskit/notify.json" ]] && declare -F _notify_py >/dev/null; then
+        local notify_audit
+        notify_audit="$(_notify_py audit --json 2>/dev/null || true)"
+        if [[ -n "$notify_audit" ]]; then
+            if grep -q '"config_mode_0600": true\|"config_mode_0600":true' <<<"$notify_audit"; then _audit_pass "通知配置权限已审计"; else _audit_fail "通知配置权限异常"; fi
+            if grep -q '"patrol_timer_present": true\|"patrol_timer_present":true' <<<"$notify_audit" && grep -q '"patrol_timer_enabled": true\|"patrol_timer_enabled":true' <<<"$notify_audit"; then _audit_pass "通知巡检定时器已启用"; elif grep -q '"patrol_timer_present": true\|"patrol_timer_present":true' <<<"$notify_audit"; then _audit_warn "通知巡检定时器未启用"; else _audit_warn "通知巡检定时器未安装"; fi
+            if grep -q '"pam_hook_present": true\|"pam_hook_present":true' <<<"$notify_audit"; then _audit_pass "SSH 登录提醒 PAM 钩子完整"; else _audit_warn "SSH 登录提醒 PAM 钩子未启用"; fi
+            if grep -q '"cloudflare_downgraded": true\|"cloudflare_downgraded":true' <<<"$notify_audit"; then _audit_warn "Cloudflare DNS 当前处于降级状态"; fi
+        fi
+    fi
     if declare -F host_is_managed_manifest >/dev/null && host_is_managed_manifest; then
         _audit_pass "host.json 结构、依赖与权限已核验"
     fi
@@ -403,6 +416,17 @@ except (OSError, RuntimeError, ValueError) as exc:
                     _audit_fail "09-subboost 容器端口被直接暴露到了公网 (${sb_ports})！"
                 else
                     _audit_pass "09-subboost 严格绑定本地回环与 net_core 内网，由 NPMplus 统一承载 HTTPS"
+                fi
+            fi
+
+            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smtp-relay'; then
+                local smtp_ports smtp_nets
+                smtp_ports="$(docker port smtp-relay 2>/dev/null || true)"
+                smtp_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' smtp-relay 2>/dev/null || true)"
+                if grep -q '0\.0\.0\.0:\|:::' <<< "$smtp_ports" || ! grep -qw 'net_core' <<< "$smtp_nets"; then
+                    _audit_fail "10-smtp-relay 端口或网络边界不安全 (ports=${smtp_ports:-none}, nets=${smtp_nets:-none})！"
+                else
+                    _audit_pass "10-smtp-relay 严格绑定本地回环并接入 net_core，零公网暴露"
                 fi
             fi
 
