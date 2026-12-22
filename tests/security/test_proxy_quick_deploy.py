@@ -2591,6 +2591,70 @@ class ProxyHostGuardTests(ProxySandbox):
                     self.assertEqual(sleep.call_count, 1 if switches else 24)
                     sleep.assert_called_with(0.4)
 
+    def test_fail2ban_overlay_upgrade_restarts_only_when_reload_leaves_no_action(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        action = mock.call("fail2ban-client", "get", "sshd", "actions")
+        restart = mock.call("systemctl", "restart", "fail2ban")
+        for needs_restart in (False, True):
+            with self.subTest(needs_restart=needs_restart):
+                restarted = False
+
+                def run(*args):
+                    nonlocal restarted
+                    if args == restart.args:
+                        restarted = True
+                    if args == action.args:
+                        if needs_restart and not restarted:
+                            return "No actions for jail sshd"
+                        return "vpskit-edge"
+                    return ""
+
+                with (mock.patch.object(edge, "jails", return_value={"sshd": {}}),
+                      mock.patch.object(edge, "_restore_contexts"),
+                      mock.patch.object(runtime, "run", side_effect=run) as command,
+                      mock.patch.object(runtime.time, "sleep") as sleep):
+                    edge._sync_fail2ban_overlay(upgrade=True, overlay={})
+
+                expected = [mock.call("fail2ban-client", "-t"), mock.call("fail2ban-client", "reload")]
+                if needs_restart:
+                    expected.extend([action] * 5 + [restart])
+                self.assertEqual(command.call_args_list, expected + [action])
+                self.assertEqual(sleep.call_args_list, [mock.call(0.4)] * (4 if needs_restart else 0))
+
+    def test_fail2ban_overlay_upgrade_restores_files_and_restarts_on_failure(self):
+        self.declare()
+        edge = runtime.Edge(self.root)
+        existing = self.file("etc/fail2ban/jail.d/99-vpskit-edge.local", "[sshd]\naction = ufw\n")
+        new = edge.etc / "fail2ban/action.d/vpskit-edge.conf"
+        original = existing.read_bytes()
+        overlay = {existing: b"[sshd]\naction = vpskit-edge\n", new: b"[Definition]\n"}
+        action = mock.call("fail2ban-client", "get", "sshd", "actions")
+        restart = mock.call("systemctl", "restart", "fail2ban")
+        restart_configs = []
+
+        def run(*args):
+            if args == restart.args:
+                restart_configs.append((existing.read_bytes(), new.read_bytes() if new.exists() else None))
+            if args == action.args:
+                return "No actions for jail sshd"
+            return ""
+
+        with (mock.patch.object(edge, "jails", return_value={"sshd": {}}),
+              mock.patch.object(edge, "_restore_contexts") as restore_contexts,
+              mock.patch.object(runtime, "run", side_effect=run) as command,
+              mock.patch.object(runtime.time, "sleep")):
+            with self.assertRaisesRegex(ValueError, "^sshd did not switch$"):
+                edge._sync_fail2ban_overlay(upgrade=True, overlay=overlay)
+
+        self.assertEqual(command.call_args_list,
+                         [mock.call("fail2ban-client", "-t"), mock.call("fail2ban-client", "reload")]
+                         + [action] * 5 + [restart] + [action] * 25 + [restart])
+        self.assertEqual(restore_contexts.call_args_list, [mock.call(overlay), mock.call([existing])])
+        self.assertEqual(restart_configs, [(overlay[existing], overlay[new]), (original, None)])
+        self.assertEqual(existing.read_bytes(), original)
+        self.assertFalse(new.exists())
+
     def test_publish_guard_requires_only_debian_12_nft_features(self):
         self.declare()
         edge = runtime.Edge(self.root)

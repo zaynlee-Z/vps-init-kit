@@ -3479,6 +3479,24 @@ http {
             overlay = self._fail2ban_overlay(upgrade=upgrade)
         previous = {}
         reloading = False
+        restarted = False
+
+        def _verify_jails(attempts):
+            for i in range(attempts):
+                try:
+                    for jail in self.jails():
+                        if self.plan.firewall_backend == "firewalld":
+                            run("fail2ban-client", "status", jail)
+                        require(
+                            "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
+                            f"{jail} did not switch",
+                        )
+                    return
+                except (RuntimeError, ValueError):
+                    if i == attempts - 1:
+                        raise
+                    time.sleep(0.4)
+
         try:
             for p, raw in overlay.items():
                 if upgrade:
@@ -3490,23 +3508,17 @@ http {
             if upgrade:
                 reloading = True
                 run("fail2ban-client", "reload")
+                try:
+                    _verify_jails(5)
+                except ValueError:
+                    # Fail2ban 1.0.2 can leave a jail without actions after a reload.
+                    restarted = True
+                    run("systemctl", "restart", "fail2ban")
+                    _verify_jails(25)
             else:
                 run("systemctl", "daemon-reload")
                 run("systemctl", "restart", "fail2ban")
-            for i in range(25):
-                try:
-                    for jail in self.jails():
-                        if self.plan.firewall_backend == "firewalld":
-                            run("fail2ban-client", "status", jail)
-                        require(
-                            "vpskit-edge" in run("fail2ban-client", "get", jail, "actions"),
-                            f"{jail} did not switch",
-                        )
-                    return
-                except (RuntimeError, ValueError):
-                    if i == 24:
-                        raise
-                    time.sleep(0.4)
+                _verify_jails(25)
         except Exception:
             for p, raw in previous.items():
                 if raw is None:
@@ -3514,7 +3526,9 @@ http {
                 else:
                     atomic(p, raw, 0o644)
             self._restore_contexts([p for p, raw in previous.items() if raw is not None])
-            if reloading:
+            if restarted:
+                run("systemctl", "restart", "fail2ban")
+            elif reloading:
                 run("fail2ban-client", "reload")
             raise
 
