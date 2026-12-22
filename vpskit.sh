@@ -1185,8 +1185,14 @@ main() {
         "")
             run_interactive_menu "$no_args"
             ;;
-        profile) profile_command ;;
-        stacks) srv_stacks_command "$STACK_ACTION" "${STACK_IDS[@]}" ;;
+        profile)
+            trap - ERR
+            profile_command
+            ;;
+        stacks)
+            trap - ERR
+            srv_stacks_command "$STACK_ACTION" "${STACK_IDS[@]}"
+            ;;
         all)
             run_full_init
             ;;

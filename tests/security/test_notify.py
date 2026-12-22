@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -33,6 +34,37 @@ class NotifyTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["channels"], [])
+
+    def test_default_patrol_vpn_intervals_and_timer_jitter(self):
+        self.assertEqual(notify.DEFAULT_CONFIG["patrol"]["interval_minutes"], 15)
+        self.assertEqual(notify.DEFAULT_CONFIG["vpn"]["fail_threshold"], 2)
+        self.assertEqual(notify.DEFAULT_CONFIG["vpn"]["recover_threshold"], 2)
+        timer = (ROOT / "templates/srv/systemd/vpskit-alert-patrol.timer").read_text()
+        self.assertIn("RandomizedDelaySec=120s", timer)
+
+    def test_legacy_stacks_rejection_is_actionable_and_clean(self):
+        (self.root / "srv/ops").mkdir(parents=True)
+        (self.root / "srv/ops/ports.env").touch()
+        release = self.root / "os-release"
+        release.write_text("ID=debian\nVERSION_ID=13\n")
+        result = subprocess.run(
+            ["bash", str(ROOT / "vpskit.sh"), "--stacks", "add", "10-smtp-relay"],
+            env={
+                **os.environ,
+                "VPSKIT_HOST_ROOT": str(self.root),
+                "VPSKIT_LOG_FILE": str(self.root / "log"),
+                "OS_RELEASE_FILE": str(release),
+            },
+            capture_output=True,
+            text=True,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Legacy", output)
+        self.assertIn("host.json", output)
+        self.assertIn("sudo vpskit --init-srv", output)
+        self.assertIn("--profile", output)
+        self.assertNotIn("执行在行号", output)
 
     def test_smtp_relay_template_registry_and_audit_invariants(self):
         compose = (ROOT / "templates/srv/stacks/10-smtp-relay/compose.yaml").read_text()
@@ -256,7 +288,7 @@ class NotifyTests(unittest.TestCase):
 
     def test_cloudflare_records_are_saved_before_delete_failure(self):
         cfg = notify.load_config(self.root)
-        cfg["vpn"].update(enabled=True, global_v4_targets=["v4:443"], global_v6_targets=["v6:443"], cn_v4_targets=["cn:443"], cn_v6_targets=["cn6:443"], check_warp=False)
+        cfg["vpn"].update(enabled=True, fail_threshold=3, global_v4_targets=["v4:443"], global_v6_targets=["v6:443"], cn_v4_targets=["cn:443"], cn_v6_targets=["cn6:443"], check_warp=False)
         cfg["vpn"]["cf_failover"].update(enabled=True, api_token="token", zone_id="zone", record_name="example.test")
         probes = {"v4": True, "v6": True, "cn": False, "cn6": True}
         deleted = []

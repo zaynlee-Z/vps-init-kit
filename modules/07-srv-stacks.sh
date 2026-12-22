@@ -1490,6 +1490,10 @@ srv_stacks_command() {
         _srv_list_stacks
         return
     fi
+    if host_is_legacy && [[ "$action" != list && "$action" != plan ]]; then
+        log_err "当前主机是 Legacy，缺少受管 host.json，无法修改业务栈。请先执行 sudo vpskit --init-srv，或通过 --profile 切换主机模式。"
+        return 1
+    fi
     [[ "$action" == plan || -n "$ids" ]] || { log_err "需要指定栈 ID"; return 1; }
     next="$(_host_manifest stacks "$action" "$ids" --root "$root")" || return 1
     removed="$(_srv_removed "$previous" "$next")"

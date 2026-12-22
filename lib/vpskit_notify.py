@@ -65,14 +65,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bark": {"enabled": False, "server_url": "", "group": "vps-init-kit"},
         "webhook": {"enabled": False, "url": "", "headers": {}},
     },
-    "patrol": {"enabled": True, "interval_minutes": 5, "disk_threshold_pct": 85,
+    "patrol": {"enabled": True, "interval_minutes": 15, "disk_threshold_pct": 85,
                "mem_available_min_pct": 10, "swap_threshold_pct": 85, "mem_hard_used_pct": 92,
                "check_systemd": True, "check_docker": True, "check_security": True,
                "ban_window_minutes": 15, "ban_spike_threshold": 50,
                "ban_hard_spike_threshold": 150, "load_per_cpu_threshold": 1.5},
     "ssh_login": {"enabled": False, "ignore_tailscale": True, "ignore_whitelist": False,
                   "always_alert_root": True},
-    "vpn": {"enabled": False, "fail_threshold": 3, "recover_threshold": 3,
+    "vpn": {"enabled": False, "fail_threshold": 2, "recover_threshold": 2,
             "probe_timeout_sec": 4, "global_v4_targets": ["1.1.1.1:443", "8.8.8.8:443"],
             "global_v6_targets": ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
             "cn_v4_targets": ["223.5.5.5:443", "119.29.29.29:443", "114.114.114.114:53"],
@@ -642,8 +642,8 @@ class Notifier:
                     warp_ok = bool(self.warp_probe(root=self.root, config=cfg, timeout=timeout))
                 except Exception:
                     warp_ok = False
-        fail_threshold = int(cfg.get("fail_threshold", 3))
-        recover_threshold = int(cfg.get("recover_threshold", 3))
+        fail_threshold = int(cfg.get("fail_threshold", 2))
+        recover_threshold = int(cfg.get("recover_threshold", 2))
         vpn_state["cn_v4_fail_streak"] = 0 if cn4 else int(vpn_state.get("cn_v4_fail_streak", 0)) + 1
         vpn_state["cn_v4_recover_streak"] = int(vpn_state.get("cn_v4_recover_streak", 0)) + 1 if cn4 else 0
         vpn_state["cn_v6_fail_streak"] = 0 if cn6 else int(vpn_state.get("cn_v6_fail_streak", 0)) + 1
@@ -825,7 +825,7 @@ def refresh_installed_units(root: str | Path, repo_root: str | Path) -> list[Pat
     cfg = load_config(root)
     dest = _safe_target(root, Path("etc/systemd/system"))
     dest.mkdir(mode=0o755, parents=True, exist_ok=True)
-    replacements = {"__PYTHON__": sys.executable, "__VPSKIT_ROOT__": str(repo), "__PATROL_INTERVAL__": str(cfg.get("patrol", {}).get("interval_minutes", 5))}
+    replacements = {"__PYTHON__": sys.executable, "__VPSKIT_ROOT__": str(repo), "__PATROL_INTERVAL__": str(cfg.get("patrol", {}).get("interval_minutes", 15))}
     written: list[Path] = []
     for name in (SERVICE_NAME, TIMER_NAME):
         source = repo / "templates/srv/systemd" / name

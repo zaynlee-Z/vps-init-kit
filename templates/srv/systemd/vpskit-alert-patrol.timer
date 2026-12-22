@@ -4,7 +4,7 @@ Description=Run vps-init-kit alert patrol
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=__PATROL_INTERVAL__min
-RandomizedDelaySec=30s
+RandomizedDelaySec=120s
 Persistent=false
 
 [Install]
