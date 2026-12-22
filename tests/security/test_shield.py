@@ -1477,6 +1477,37 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("totp_code", json.dumps(self.ledger.audit_list()))
         self.assertIn("scopes: row.scopes || [row.scope]", (ROOT / "templates/shield/web/app.js").read_text())
 
+    async def test_whitelist_fresh_totp_works_without_step_header_and_replay_keeps_session(self):
+        """Firewall whitelist mutations authenticate with the fresh code alone."""
+        edge = self.broker.edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "enabled").touch()
+        headers = await self.session()
+        no_step = {key: value for key, value in headers.items() if key != "X-Shield-Step-Up"}
+        source = "198.51.100.44"
+        with patch.object(edge, "policy"):
+            self.clock.now += 30
+            code = totp(SEED, self.clock())
+            status, _, reply = await self.request(
+                "POST", "/api/operations/whitelist.add",
+                {"source": source, "scopes": ["firewall"], "totp_code": code}, no_step,
+            )
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            # A replayed code is rejected while the authenticated session remains valid.
+            status, _, reply = await self.request(
+                "POST", "/api/operations/whitelist.del",
+                {"source": source, "scopes": ["firewall"], "totp_code": code}, no_step,
+            )
+            self.assertEqual(status, 401)
+            self.assertEqual(reply["error"]["message"], "invalid step-up code")
+            self.assertEqual((await self.request("GET", "/api/auth/session", headers=no_step))[0], 200)
+            self.clock.now += 30
+            status, _, reply = await self.request(
+                "POST", "/api/operations/whitelist.del",
+                {"source": source, "scopes": ["firewall"], "totp_code": totp(SEED, self.clock())}, no_step,
+            )
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+
     async def test_sites_only_show_registered_npm_hosts_and_eligible_stacks(self):
         edge = self.broker.edge = edge_runtime.Edge(self.root)
         edge.render(ROOT / "templates/edge/edge.example.json")
@@ -1559,6 +1590,14 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
 
 
 class IntegrationTests(Workspace, unittest.TestCase):
+    def test_web_dialogs_require_explicit_close_controls(self):
+        app = (ROOT / "templates/shield/web/app.js").read_text()
+        self.assertIn("dialog.addEventListener('cancel', (event) => event.preventDefault())", app)
+        self.assertNotIn("if (event.target === dialog) dialog.close()", app)
+        create = app[app.index("function createDialog"):app.index("function confirmAction")]
+        self.assertNotIn("pointerdown", create)
+        self.assertNotIn("pointerup", create)
+
     def setUp(self):
         self.setup_workspace()
 
@@ -1755,6 +1794,7 @@ const whitelistRows = [
     scope: 'geo', note: ''},
 ];
 const writes = [];
+let fetchMode = 'ok';
 let milliseconds = 0;
 const calls = [];
 const prefs = new Map();
@@ -1767,9 +1807,17 @@ const ctx = vm.createContext({document, localStorage, Node: Element, location,
   fetch: async (url, options) => {
     const route = url.pathname.slice(5);
     calls.push(url);
+    if (fetchMode !== 'ok') {
+      return {ok: false, status: 401, json: async () => ({ok: false, error: {code: 'auth', message: fetchMode}})};
+    }
     if (route.startsWith('operations/')) {
-      assert.equal(options.headers['X-Shield-Step-Up'], 'initial-grant');
-      writes.push({method: route.slice(11), payload: JSON.parse(options.body)});
+      const payload = JSON.parse(options.body);
+      if (typeof payload.totp_code !== 'string' || !payload.totp_code) {
+        assert.equal(options.headers['X-Shield-Step-Up'], 'initial-grant');
+      } else {
+        assert.equal(options.headers['X-Shield-Step-Up'], undefined);
+      }
+      writes.push({method: route.slice(11), payload});
       if (route === 'operations/collector.clear_unparsed') loggedUnparsed = 0;
     }
     const data = {
@@ -1828,6 +1876,16 @@ const assertAccessServices = container => {
 };
 
 (async () => {
+  const modal = run("createDialog('modal test')");
+  let modalClosed = false;
+  modal.dialog.close = () => { modalClosed = true; };
+  let cancelled = false;
+  modal.dialog.handlers.cancel[0]({preventDefault() { cancelled = true; }});
+  assert.equal(cancelled, true);
+  await modal.dialog.fire('click');
+  assert.equal(modalClosed, false);
+  await modal.dialog.find(x => x.tag === 'button')[0].fire('click');
+  assert.equal(modalClosed, true);
   run('state.enrolled = true; render()');
   let password = appRoot.find(x => x.tag === 'input' && x.attrs.type === 'password')[0];
   assert.equal(document.documentElement.attrs['data-theme'], 'dark');
@@ -2132,6 +2190,7 @@ const assertAccessServices = container => {
   await control('添加白名单').fire('click');
   const add = document.querySelectorAll().at(-1);
   [source, permanentField, duration, noteField, webBox, webDropBox, firewallBox] = add.find(x => x.tag === 'input');
+  assert.equal(add.find(x => x.attrs.class === 'fresh-2fa').length, 0);
   assert.equal(webBox.checked, false);
   assert.equal(webDropBox.checked, false);
   assert.equal(firewallBox.checked, false);
@@ -2148,6 +2207,56 @@ const assertAccessServices = container => {
   assert.deepEqual(writes.at(-1), {method: 'whitelist.add', payload: {
     source: '203.0.113.8', scopes: ['web'], note: '',
   }});
+  await control('添加白名单').fire('click');
+  const firewallAdd = document.querySelectorAll().at(-1);
+  let firewallInputs = firewallAdd.find(x => x.tag === 'input');
+  firewallInputs.find(x => x.attrs.placeholder === '203.0.113.8').value = '203.0.113.9';
+  const firewallScope = firewallInputs.at(-1);
+  firewallScope.checked = true;
+  const submitFirewall = firewallAdd.find(x => x.tag === 'form')[0].fire('submit');
+  await settle();
+  const fresh = document.querySelectorAll().at(-1);
+  assert.ok(fresh.textContent.includes('请输入新的 6 位 2FA 验证码。')
+    || fresh.textContent.includes('Enter a fresh six-digit 2FA code.'));
+  assert.ok(fresh.textContent.includes('用于登录的动态码已使用')
+    || fresh.textContent.includes('The sign-in code has already been used'));
+  const freshInputs = fresh.find(x => x.tag === 'input');
+  assert.equal(freshInputs.length, 6);
+  freshInputs.forEach((field, index) => { field.value = String(index + 1); });
+  fetchMode = 'invalid step-up code';
+  await fresh.find(x => x.tag === 'form')[0].fire('submit');
+  assert.equal(fresh.open, true);
+  assert.equal(firewallAdd.open, true);
+  assert.ok(fresh.find(x => x.attrs.role === 'alert')[0].textContent);
+  assert.ok(freshInputs.every(field => field.value === ''));
+  assert.equal(run('state.authenticated'), true);
+  fetchMode = 'ok';
+  freshInputs.forEach((field, index) => { field.value = String(index + 1); });
+  await fresh.find(x => x.tag === 'form')[0].fire('submit');
+  await submitFirewall;
+  assert.equal(fresh.open, false);
+  assert.equal(firewallAdd.open, false);
+  assert.deepEqual(writes.at(-1), {method: 'whitelist.add', payload: {
+    source: '203.0.113.9', days: 7, scopes: ['firewall'], note: '', totp_code: '123456',
+  }});
+  ctx.unlockCalls = 0;
+  ctx.expiredCalls = 0;
+  run("configureAPI({askForUnlock: () => { globalThis.unlockCalls += 1; }, onExpired: () => { globalThis.expiredCalls += 1; }})");
+  run('grant = null');
+  fetchMode = 'invalid step-up code';
+  await run("write('whitelist.add', {source: '203.0.113.10', scopes: ['firewall'], totp_code: '123456'})").catch(() => {});
+  assert.equal(ctx.unlockCalls, 0);
+  assert.equal(ctx.expiredCalls, 0);
+  fetchMode = 'fresh 2FA required';
+  await run("write('whitelist.add', {source: '203.0.113.10', scopes: ['firewall'], totp_code: '123456'})").catch(() => {});
+  assert.equal(ctx.expiredCalls, 0);
+  fetchMode = 'expired session';
+  await run("write('whitelist.add', {source: '203.0.113.10', scopes: ['firewall'], totp_code: '123456'})").catch(() => {});
+  assert.equal(ctx.expiredCalls, 1);
+  fetchMode = 'ok';
+  run('configureAPI({askForUnlock: stepDialog, onExpired: expireSession, onWindow: renderWindow})');
+  run("grant = {token: 'initial-grant', deadline: performance.now() + 300000}");
+  run('renderWindow()');
   location.pathname = '/audit';
   run('render()');
   await settle();
@@ -2224,11 +2333,13 @@ const assertAccessServices = container => {
   assert.doesNotMatch(css, /\.chips\s*\{[^}]*margin-right:\s*-/);
   assert.match(css, /grid-template-areas: "time source status peer summary count"/);
   assert.match(css, /grid-template-areas: "time source source status count" "peer peer summary summary summary"/);
+  console.log('SHIELD_DOM_TEST_DONE');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run([node, "-"], input=script, cwd=ROOT / WEB_ROOT, capture_output=True,
                                 text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SHIELD_DOM_TEST_DONE", result.stdout)
 
     def test_install_restores_public_directory_modes_under_restrictive_umask(self):
         runtime = self.root / lifecycle.RUNTIME.relative_to("/")

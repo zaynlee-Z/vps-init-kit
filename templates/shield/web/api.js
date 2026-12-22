@@ -104,6 +104,17 @@ export function ensureWindow() {
 }
 
 export async function write(method, data) {
+  const freshTotp = typeof data?.totp_code === 'string' && data.totp_code.length > 0;
+  if (freshTotp) {
+    try {
+      return await request('operations/' + method, { data, allowUnauthorized: true });
+    } catch (error) {
+      if (error.status === 401 && !['step-up required', 'invalid step-up code', 'fresh 2FA required'].includes(error.message)) {
+        onExpired?.();
+      }
+      throw error;
+    }
+  }
   const activeGeneration = generation;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!await ensureWindow() || activeGeneration !== generation) throw new APIError(0, 'cancelled');
@@ -113,7 +124,7 @@ export async function write(method, data) {
     } catch (error) {
       if (error.status !== 401) throw error;
       if (error.message !== 'step-up required') {
-        onExpired?.();
+        if (!['invalid step-up code', 'fresh 2FA required'].includes(error.message)) onExpired?.();
         throw error;
       }
       if (grant?.token === step) setGrant(null);

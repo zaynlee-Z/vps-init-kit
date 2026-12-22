@@ -392,13 +392,7 @@ function createDialog(title, subtitle, variant = '') {
   element('div', { class: 'dialog-feedback', role: 'status', 'aria-live': 'polite' }), body);
   document.body.append(dialog);
   dialog.addEventListener('close', () => dialog.remove(), { once: true });
-  dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
-  let startY;
-  grab.addEventListener('pointerdown', (event) => {
-    startY = event.clientY;
-    grab.setPointerCapture(event.pointerId);
-  });
-  grab.addEventListener('pointerup', (event) => { if (event.clientY - startY > 52) dialog.close(); });
+  dialog.addEventListener('cancel', (event) => event.preventDefault());
   return { dialog, body };
 }
 
@@ -1360,12 +1354,8 @@ function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
   const web = input({ type: 'checkbox', checked: existingScopes.has('web') });
   const webDrop = input({ type: 'checkbox', checked: existingScopes.has('web_drop') });
   const firewall = input({ type: 'checkbox', checked: existingScopes.has('firewall') });
-  const fresh = otp();
-  const freshBox = div('fresh-2fa', labelField(t('fresh2fa'), fresh.node));
-  freshBox.hidden = !existingScopes.has('firewall');
   webDrop.addEventListener('change', () => { if (webDrop.checked) web.checked = true; });
   web.addEventListener('change', () => { if (!web.checked) webDrop.checked = false; });
-  firewall.addEventListener('change', () => { freshBox.hidden = !firewall.checked && !existingScopes.has('firewall'); });
   const error = element('p', { class: 'form-error', role: 'alert' });
   const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
   const form = element('form', { class: 'form' }, labelField(t('sourceField'), src),
@@ -1375,18 +1365,23 @@ function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
       element('label', { class: 'checkbox-line' }, web, t('scopeWeb')),
       element('label', { class: 'checkbox-line' }, webDrop, t('scopeWebDrop')),
       element('label', { class: 'checkbox-line' }, firewall, t('scopeFirewall'))),
-    freshBox, error, submit);
+    error, submit);
   submitForm(form, submit, error, async () => {
     const scopes = [web.checked && 'web', webDrop.checked && 'web_drop', firewall.checked && 'firewall'].filter(Boolean);
     if (!scopes.length) throw Object.assign(new Error(t('scopeRequired')), { code: 'invalid' });
     const needsFresh = firewall.checked || existingScopes.has('firewall');
-    if (needsFresh && !/^\d{6}$/.test(fresh.code())) throw Object.assign(new Error(t('fresh2fa')), { code: 'invalid' });
-    await write(entry ? 'whitelist.edit' : 'whitelist.add', {
+    const operation = entry ? 'whitelist.edit' : 'whitelist.add';
+    const payload = {
       ...(entry ? { old_source: entry.source } : {}), source: src.value.trim(),
       ...(!permanent.checked ? { days: Number(days.value) } : {}),
       scopes, note: note.value.trim(),
-      ...(needsFresh ? { totp_code: fresh.code() } : {}),
-    });
+    };
+    if (needsFresh) {
+      const verified = await freshOtpDialog(t('fresh2fa'), async (totp_code) => {
+        await write(operation, { ...payload, totp_code });
+      });
+      if (!verified) return;
+    } else await write(operation, payload);
     dialog.close();
     changed();
     notify(t('saved'));
@@ -1395,20 +1390,27 @@ function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
   dialog.showModal();
 }
 
-function freshOtpDialog(title) {
+function freshOtpDialog(title, onVerify) {
   return new Promise((resolve) => {
     const { dialog, body } = createDialog(title, t('fresh2faPrompt'));
     const digits = otp();
     const error = element('p', { class: 'form-error', role: 'alert' });
     const submit = button(t('confirm'), null, { type: 'submit', kind: 'button primary wide' });
-    const form = element('form', { class: 'form' }, digits.node, error, submit);
+    const form = element('form', { class: 'form' }, digits.node, text('p', t('stepReplay'), 'muted'), error, submit);
     submitForm(form, submit, error, async () => {
       if (!/^\d{6}$/.test(digits.code())) throw Object.assign(new Error(t('fresh2fa')), { code: 'invalid' });
-      resolve(digits.code());
+      const code = digits.code();
+      if (onVerify) await onVerify(code);
+      resolve(code);
       dialog.close();
+    }, (failure) => {
+      digits.reset();
+      if (failure.code === 'cancelled') return '';
+      if (failure.code === 'invalid' && failure.message === t('fresh2fa')) return t('fresh2fa');
+      return errorText(failure);
     });
     body.append(form);
-    dialog.addEventListener('close', () => resolve(null), { once: true });
+    dialog.addEventListener('close', () => resolve(false), { once: true });
     dialog.showModal();
     digits.reset();
   });
@@ -1529,12 +1531,17 @@ function policyRows(rows, trusted, refresh) {
     div('row-actions', trusted && button(t('edit'), () => trustedDialog({ entry: row, changed: refresh }),
       { kind: 'button small' }), button(t('remove'), async () => {
       if (await confirmAction(t('removeSource', { source: row.source }))) {
-        const needsFresh = trusted && (row.scopes || []).includes('firewall');
-        const totp_code = needsFresh ? await freshOtpDialog(t('fresh2fa')) : null;
-        if (needsFresh && !totp_code) return;
-        await operate(trusted ? 'whitelist.del' : 'blacklist.del',
-          { source: row.source, ...(trusted ? { scopes: row.scopes || [row.scope] } : {}),
-            ...(totp_code ? { totp_code } : {}) }, refresh);
+        const needsFresh = trusted && (row.scopes || [row.scope]).includes('firewall');
+        const operation = trusted ? 'whitelist.del' : 'blacklist.del';
+        const payload = { source: row.source, ...(trusted ? { scopes: row.scopes || [row.scope] } : {}) };
+        if (needsFresh) {
+          const verified = await freshOtpDialog(t('fresh2fa'), async (totp_code) => {
+            await write(operation, { ...payload, totp_code });
+          });
+          if (!verified) return;
+          refresh();
+          notify(t('saved'));
+        } else await operate(operation, payload, refresh);
       }
     }, { glyph: 'x', kind: 'button small' })))));
 }
