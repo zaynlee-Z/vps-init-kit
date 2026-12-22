@@ -347,6 +347,25 @@ class Auth:
             self._fail("step", ip, now)
         raise AuthError("invalid step-up code")
 
+    def verify_fresh_totp(self, token, ip, channel, csrf, code):
+        """Verify a new, advancing TOTP for a sensitive operation.
+
+        This deliberately does not consult the session's five-minute step grant.
+        ``_totp`` advances ``last_totp`` and therefore prevents replaying the
+        code that unlocked the existing grant.
+        """
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+            raise AuthError("fresh 2FA required")
+        now = int(self.clock())
+        with self.transaction():
+            row = self._session(token, ip, channel, now, csrf=csrf, touch=True)
+            self._throttle("step", ip, now)
+            if self._totp(code, now):
+                self._clear_failures("step", ip)
+                return row["id"]
+            self._fail("step", ip, now)
+        raise AuthError("invalid step-up code")
+
     def require_step(self, token, ip, channel, csrf, grant):
         now = int(self.clock())
         with self.transaction():

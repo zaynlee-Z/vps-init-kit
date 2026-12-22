@@ -1026,6 +1026,9 @@ function inboundSummaryTemplate(summary) {
     .replace(/^(\[[A-Z]+\]\s+)?\[?\d{4}[-/]\d{2}[-/]\d{2}(?: - |[ T])\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*/, '$1')
     .replace(/^\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+/, '')
     .replace(/\b(port|pid)(?:=|\s+)\d+\b/g, '$1 *')
+    .replace(/(from\s+\[[0-9a-f:.]+\]):\d+\b/gi, '$1:*')
+    .replace(/(from\s+[0-9a-f:.]+):\d+\b/gi, '$1:*')
+    .replace(/\[(?:\d+\s+)?\d+ms\]/gi, '[*]')
     .replace(/\|\s*\d+(?:\.\d+)?\s*(?:ns|[µμu]s|ms|s)\s*\|/g, '| * |');
 }
 
@@ -1040,9 +1043,10 @@ function normalLocalInbound(row) {
   if (row.is_deny || !['ok', 'info'].includes(row.severity) || ['f2b', 'fw'].includes(row.source)) return false;
   const codes = row.summary.matchAll(/(?:\bstatus[=: ]+|\bHTTP\/[\d.]+\s+|\|\s*|"\s+)([1-5]\d\d)\b/gi);
   const statuses = [row.badge.trim(), ...Array.from(codes, (match) => match[1])];
-  if (statuses.some((status) => /^\d{3}$/.test(status) && !['200', '204', '304'].includes(status))) return false;
-  if (/\b(?:warn(?:ing)?|alert|error|err|crit(?:ical)?|emerg|fatal|den(?:y|ied)|reject(?:ed)?|block(?:ed)?|drop(?:ped)?|fail(?:ed|ure)?|ban(?:ned)?|refused|unauthorized|forbidden)\b|告警|警告|异常|拒绝|拦截|封禁|失败/i.test(row.badge + ' ' + row.summary)) return false;
-  return Boolean(peerChannel(row.peer) || row.service === 'vpskit-shield'
+  if (statuses.some((status) => /^\d{3}$/.test(status) && !/^[23]\d\d$/.test(status))) return false;
+  if (/\b(?:warn(?:ing)?|alert|error|err|crit(?:ical)?|emerg|fatal|den(?:y|ied)|reject(?:ed)?|block(?:ed)?|drop(?:ped)?|fail(?:ed|ure)?|ban(?:ned)?|refused|unauthorized|forbidden)\b|reality.{0,20}invalid|invalid.{0,20}reality|告警|警告|异常|拒绝|拦截|封禁|失败/i.test(row.badge + ' ' + row.summary)) return false;
+  const routineSui = row.source === 'sui' && /\b(?:inbound|outbound)(?:\s+packet)?\s+connection\s+(?:from|to)\b|\bmatch\b.*=>/i.test(row.summary);
+  return routineSui || Boolean(peerChannel(row.peer) || row.service === 'vpskit-shield'
     || /\b(?:svc|service)=vpskit-shield\b/.test(row.summary));
 }
 
@@ -1066,7 +1070,7 @@ function inboundTraffic(container) {
   const waiting = div('inbound-wait', empty('inboundEmpty'));
   const error = element('p', { class: 'form-error', role: 'alert' });
   const recent = [];
-  let previous;
+  let foldWindow = [];
   let closeInbound;
   let liveSources = [];
   let streamStatus = 'connecting';
@@ -1110,24 +1114,38 @@ function inboundTraffic(container) {
 
   function showRow(row) {
     if (filter.hideLocal && normalLocalInbound(row)) {
-      previous = undefined;
       return;
     }
+    const cutoff = row.ts - 15;
+    foldWindow = foldWindow.filter((item) => item.ts >= cutoff);
+    const previous = filter.fold && [...foldWindow].reverse().find((item) => item.key === JSON.stringify([row.source,
+      row.service || '', row.peer, row.severity, row.badge.trim(), row.is_deny, row.whitelisted,
+      inboundSummaryTemplate(row.summary)]) && row.ts >= item.ts && row.ts - item.ts <= 15);
     const group = foldInbound(previous, row, filter.fold);
     if (group.count > 1) {
-      const head = rows.firstElementChild;
-      head.querySelector('.inbound-time').replaceChildren(code(clock(group.ts)));
-      head.querySelector('.inbound-count').replaceChildren(code('×' + number(group.count)));
-      head.querySelector('.inbound-summary').textContent = group.summary;
-    } else rows.prepend(inboundRow(group));
+      previous.node.querySelector('.inbound-time').replaceChildren(code(clock(group.ts)));
+      previous.node.querySelector('.inbound-count').replaceChildren(code('×' + number(group.count)));
+      previous.node.querySelector('.inbound-summary').textContent = group.summary;
+      const npmChip = previous.node.querySelector('.via-npm');
+      if (npmChip) npmChip.setAttribute('title', t('viaNpmTitle'));
+      previous.count = group.count;
+      previous.ts = group.ts;
+      // A later event can fold into an older row after an interleaved event.
+      // Keep the folded group newest-first in the DOM as its timestamp moves.
+      previous.node.remove();
+      rows.prepend(previous.node);
+    } else {
+      group.node = inboundRow(group);
+      rows.prepend(group.node);
+      foldWindow.push(group);
+    }
     if (rows.childElementCount > maxInboundRows) rows.lastElementChild.remove();
-    previous = group;
     waiting.hidden = true;
   }
 
   function redraw() {
     rows.replaceChildren();
-    previous = undefined;
+    foldWindow = [];
     waiting.hidden = false;
     recent.forEach(showRow);
   }
@@ -1338,23 +1356,62 @@ function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
     if (!days.disabled && !days.value) days.value = '7';
   });
   const note = input({ type: 'text', maxlength: 200, value: entry?.note ?? '' });
-  const exempt = input({ type: 'checkbox', checked: entry?.scope === 'source-exempt' });
+  const existingScopes = new Set(entry ? (entry.scopes || (entry.scope === 'source-exempt' ? ['web', 'web_drop'] : ['web'])) : []);
+  const web = input({ type: 'checkbox', checked: existingScopes.has('web') });
+  const webDrop = input({ type: 'checkbox', checked: existingScopes.has('web_drop') });
+  const firewall = input({ type: 'checkbox', checked: existingScopes.has('firewall') });
+  const fresh = otp();
+  const freshBox = div('fresh-2fa', labelField(t('fresh2fa'), fresh.node));
+  freshBox.hidden = !existingScopes.has('firewall');
+  webDrop.addEventListener('change', () => { if (webDrop.checked) web.checked = true; });
+  web.addEventListener('change', () => { if (!web.checked) webDrop.checked = false; });
+  firewall.addEventListener('change', () => { freshBox.hidden = !firewall.checked && !existingScopes.has('firewall'); });
   const error = element('p', { class: 'form-error', role: 'alert' });
   const submit = button(t('save'), null, { type: 'submit', kind: 'button primary wide', glyph: 'check' });
   const form = element('form', { class: 'form' }, labelField(t('sourceField'), src),
     element('label', { class: 'checkbox-line' }, permanent, t('validPermanently')), labelField(t('days'), days),
-    labelField(t('note'), note), element('label', { class: 'checkbox-line' }, exempt, t('exempt')), error, submit);
+    labelField(t('note'), note),
+    element('fieldset', { class: 'scope-options' }, text('legend', t('whitelistScopes')),
+      element('label', { class: 'checkbox-line' }, web, t('scopeWeb')),
+      element('label', { class: 'checkbox-line' }, webDrop, t('scopeWebDrop')),
+      element('label', { class: 'checkbox-line' }, firewall, t('scopeFirewall'))),
+    freshBox, error, submit);
   submitForm(form, submit, error, async () => {
+    const scopes = [web.checked && 'web', webDrop.checked && 'web_drop', firewall.checked && 'firewall'].filter(Boolean);
+    if (!scopes.length) throw Object.assign(new Error(t('scopeRequired')), { code: 'invalid' });
+    const needsFresh = firewall.checked || existingScopes.has('firewall');
+    if (needsFresh && !/^\d{6}$/.test(fresh.code())) throw Object.assign(new Error(t('fresh2fa')), { code: 'invalid' });
     await write(entry ? 'whitelist.edit' : 'whitelist.add', {
       ...(entry ? { old_source: entry.source } : {}), source: src.value.trim(),
-      ...(!permanent.checked ? { days: Number(days.value) } : {}), exempt: exempt.checked, note: note.value.trim(),
+      ...(!permanent.checked ? { days: Number(days.value) } : {}),
+      scopes, note: note.value.trim(),
+      ...(needsFresh ? { totp_code: fresh.code() } : {}),
     });
     dialog.close();
     changed();
     notify(t('saved'));
-  });
+  }, (failure) => failure.code === 'invalid' ? failure.message : errorText(failure));
   body.append(form);
   dialog.showModal();
+}
+
+function freshOtpDialog(title) {
+  return new Promise((resolve) => {
+    const { dialog, body } = createDialog(title, t('fresh2faPrompt'));
+    const digits = otp();
+    const error = element('p', { class: 'form-error', role: 'alert' });
+    const submit = button(t('confirm'), null, { type: 'submit', kind: 'button primary wide' });
+    const form = element('form', { class: 'form' }, digits.node, error, submit);
+    submitForm(form, submit, error, async () => {
+      if (!/^\d{6}$/.test(digits.code())) throw Object.assign(new Error(t('fresh2fa')), { code: 'invalid' });
+      resolve(digits.code());
+      dialog.close();
+    });
+    body.append(form);
+    dialog.addEventListener('close', () => resolve(null), { once: true });
+    dialog.showModal();
+    digits.reset();
+  });
 }
 
 function remaining(seconds) {
@@ -1421,7 +1478,7 @@ function radar(container) {
       self.disabled = true;
       try {
         const { client_ip: ip } = await request('status');
-        if (await confirmAction(t('unbanAllow'), ip)) await operate('unban.whitelist', { ip }, refresh);
+        trustedDialog({ source: ip, changed: refresh });
       } catch (error) { if (state.authenticated) notify(errorText(error), true); }
       finally { self.disabled = false; }
     }, { glyph: 'shield' });
@@ -1467,12 +1524,17 @@ function policyRows(rows, trusted, refresh) {
     div('record-title', sourceWithCountry(code(row.source), row.country),
       text('small', row.expiry ? stamp(row.expiry) : t('permanent')),
       trusted && row.note && text('small', row.note, 'record-note')),
-    trusted && badge(t('scope.' + row.scope), 'teal'),
+    trusted && (row.scopes || [row.scope]).map((scope) => badge(t('scope.' + scope), scope === 'firewall' ? 'violet' : 'teal')),
     row.expiry && row.expiry <= now() && badge(t('expired'), 'muted'),
     div('row-actions', trusted && button(t('edit'), () => trustedDialog({ entry: row, changed: refresh }),
       { kind: 'button small' }), button(t('remove'), async () => {
       if (await confirmAction(t('removeSource', { source: row.source }))) {
-        await operate(trusted ? 'whitelist.del' : 'blacklist.del', { source: row.source }, refresh);
+        const needsFresh = trusted && (row.scopes || []).includes('firewall');
+        const totp_code = needsFresh ? await freshOtpDialog(t('fresh2fa')) : null;
+        if (needsFresh && !totp_code) return;
+        await operate(trusted ? 'whitelist.del' : 'blacklist.del',
+          { source: row.source, ...(trusted ? { scopes: row.scopes || [row.scope] } : {}),
+            ...(totp_code ? { totp_code } : {}) }, refresh);
       }
     }, { glyph: 'x', kind: 'button small' })))));
 }
@@ -1522,7 +1584,7 @@ function diagnose(ip) {
       blockHint.textContent = blockDisabled ? t('blockDisabled.' + (data.block_disabled || 'unavailable')) : '';
       const states = { blocked: 'red', unavailable: 'muted', expired: 'amber', observation: 'blue',
         exempt: 'teal', clear: 'teal', allowed: 'teal', observed: 'blue' };
-      layers.replaceChildren(...Array.from({ length: 5 }, (_, index) => {
+      layers.replaceChildren(...Array.from({ length: Math.max(5, data.layers?.length || 0) }, (_, index) => {
         const item = data.layers?.[index] || { state: 'unavailable' };
         const detail = [
           item.country && code(item.country), item.scope && t('scope.' + item.scope), item.gateway && t('gateway'),
@@ -1557,7 +1619,7 @@ function diagnose(ip) {
     panel('trail', trail, { glyph: 'traffic', className: 'inset-panel', accessory: fullHistory }));
   dialog.append(div('sticky-actions', blockHint, div('dialog-actions',
     button(t('unbanOnly'), action('unban', { ip }), { glyph: 'unlock' }),
-    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7 }), { kind: 'button primary', glyph: 'shield' }),
+    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7, scopes: ['web'] }), { kind: 'button primary', glyph: 'shield' }),
     permanent)));
   dialog.showModal();
   show();
@@ -1745,6 +1807,7 @@ function audit(container) {
       checks.replaceChildren(...data.items.map((item) => div('check-unit',
         div('between', div('inline', icon(item.state === 'pass' ? 'check' : 'info', item.state === 'pass' ? 'teal' : 'amber'),
           text('strong', t('check.' + item.id))), badge(t(item.state), item.state === 'pass' ? 'teal' : 'amber')),
+        item.detail && text('small', item.detail, 'check-detail'),
         item.id === 'storage' && quotaBlock(item))), coverage);
       if (version === auditVersion) {
         observeCollector(data, gapsVersion);

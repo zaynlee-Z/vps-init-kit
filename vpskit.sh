@@ -148,7 +148,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --upgrade                                  只升级已声明的防护、管理绑定与片段，不升级系统和 Docker
   --backup-host [output.tar.gz]              备份主机声明与独立 Guard 策略（0600）
   --restore-host <archive>                   校验并恢复策略，之后用 --edge-init 重探测
-  --wl add IP --exempt [--target ssh|public-web]  独立 Guard 默认为 SSH，Web 默认为 public-web
+  --wl add IP [--scopes web,web-drop,firewall] [--exempt] [--target ssh|public-web]
+                                              管理访问放行、Web DROP 豁免和宿主 SSH 防火墙白名单
   --profile apply bootstrap-only             仅系统开荒，确认后执行并写入 /etc/vpskit/host.json
                                               新机非交互需 -y --skip-ssh-confirm 并保留现有 SSH 端口
   --with-docker                              计划或应用时追加 Docker 与转发防护
@@ -172,10 +173,10 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
       --stack 关联已受管的 /srv 栈（例如 04-komari）或 vpskit-shield
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|edit|del> ...                管理手工白名单并自动校验同步生效
-  --wl add SOURCE [--target ssh|public-web] [--days N|--expires UTC|--permanent] [--exempt] [--note TEXT]
+  --wl add SOURCE [--target ssh|public-web] [--scopes web,web-drop,firewall] [--days N|--expires UTC|--permanent] [--exempt] [--note TEXT]
   --wl edit OLD_SOURCE [--source NEW_SOURCE] [--old-target ssh|public-web] [--target ssh|public-web]
                                               可选与 add 相同的有效期、豁免和备注。默认保留原目标和行位置
-  --wl del SOURCE [--target ssh|public-web]   指定目标时只删该条目，省略时移除该来源的全部条目
+  --wl del SOURCE [--target ssh|public-web] [--force]   指定目标时只删该条目，省略时移除该来源的全部条目
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
                                               管理内核来源黑名单。del <IP> 可移除覆盖该地址的条目
                                               删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期

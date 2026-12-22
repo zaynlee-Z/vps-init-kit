@@ -22,6 +22,7 @@ from edge_policy import (DNS_NAME, ISO, PUBLIC_ROLES, SRV_STACKS, STACK_SERVICES
                          countries, is_global_unicast, read_json, whitelist)
 import edge_runtime
 from edge_runtime import BAN_KINDS, lock, whitelist_source
+import host_fw_whitelist
 import live_inbound
 import shield_lifecycle as lifecycle
 from py_compat import async_timeout
@@ -142,6 +143,36 @@ def live_filters(values, root=Path("/")):
     return sources, ip, boolean(values.get("deny_only", False)), boolean(values.get("whitelist_only", False))
 
 
+def whitelist_capabilities(row):
+    if row.get("target") == "ssh":
+        return ("firewall",)
+    return ("web", "web_drop") if row["scope"] == "source-exempt" else ("web",)
+
+
+def requested_scopes(params):
+    if "scopes" in params:
+        values = params["scopes"]
+        if ("target" in params or "exempt" in params or "old_target" in params
+                or not isinstance(values, list) or not values
+                or any(not isinstance(value, str) or value not in ("web", "web_drop", "firewall")
+                       for value in values) or len(set(values)) != len(values)):
+            raise ValueError("invalid whitelist scopes")
+        selected = set(values)
+        if "web_drop" in selected:
+            selected.add("web")
+        return selected
+    if ("target" not in params and "exempt" not in params) or params.get("target", "public-web") != "public-web":
+        raise ValueError("select whitelist scopes")
+    return {"web", "web_drop"} if boolean(params.get("exempt", False)) else {"web"}
+
+
+def whitelist_note(params):
+    note = string(params.get("note", ""), 200)
+    if not all(ch.isprintable() for ch in note):
+        raise ValueError("invalid note")
+    return note
+
+
 def context(value, *, session=False, csrf=False):
     fields(value, ("ip", "channel"), ("session", "csrf", "step"))
     ip = str(address(string(value["ip"], 64)))
@@ -241,10 +272,16 @@ def compliance(edge, *, enrolled, verify):
 
     def check(key, probe):
         try:
-            state = "pass" if probe() else "warn"
-        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError):
+            result = probe()
+            state = "pass" if result else "warn"
+            detail = None if result else "check returned false"
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError) as error:
             state = "warn"
-        checks.append({"id": key, "state": state})
+            detail = re.sub(r"(?i)(?:token|secret|password|totp|csrf)[^;\n]*", "[redacted]", str(error))[:300]
+        item = {"id": key, "state": state}
+        if detail:
+            item["detail"] = detail
+        checks.append(item)
 
     def permissions():
         unit_dir = edge.etc / "systemd/system"
@@ -340,6 +377,40 @@ class Broker:
         self.sync = RLock()
         self.socket_identity = None
 
+    def _whitelist_scopes(self, source):
+        return {scope for row in whitelist(self.edge.whitelist_text()) if row["source"] == source
+                for scope in whitelist_capabilities(row)}
+
+    def _requires_fresh_2fa(self, method, params, target):
+        if method != "unban.whitelist" and not method.startswith("whitelist."):
+            return False
+        # Calls from the original Web-only API intentionally retain their
+        # cached step-up semantics and never implicitly touch SSH rules.
+        if "scopes" not in params:
+            return False
+        requested = set(params.get("scopes", ()))
+        if "firewall" in requested:
+            return True
+        sources = {target}
+        if method == "unban.whitelist":
+            try:
+                sources = {whitelist_source(str(params.get("ip", target)))}
+            except ValueError:
+                pass
+        if method == "whitelist.edit":
+            sources.add(whitelist_source(params["source"]))
+        if method != "whitelist.del":
+            return any("firewall" in self._whitelist_scopes(source) for source in sources)
+        try:
+            source = whitelist_source(params["source"])
+            rows = [row for row in whitelist(self.edge.whitelist_text()) if row["source"] == source]
+            removing_firewall = any(
+                row.get("target") == "ssh" and "firewall" in requested for row in rows
+            )
+            return removing_firewall
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
     def dispatch(self, method, params):
         if not isinstance(method, str) or not isinstance(params, dict):
             raise ValueError("invalid RPC call")
@@ -378,22 +449,36 @@ class Broker:
                 self.auth.session(*context(ctx, session=True))
                 return self._read(method, request, ctx)
         if method in WRITES:
-            target, action = self._write(method, request, ctx)
             collector_reset = method == "collector.clear_unparsed"
             # Edge mutations share the CLI and timer publication lock.
+            args = context(ctx, session=True, csrf=True)
             with self.sync, (nullcontext() if collector_reset else lock(self.edge.state / "publish.lock")):
-                args = context(ctx, session=True, csrf=True)
                 self.auth.session(*args[:3], csrf=args[3], touch=False)
-                grant = ctx.get("step", "")
-                if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
-                    raise AuthError("step-up required")
-                actor = self.auth.require_step(*args, grant)
+                # Validate the legacy grant before parsing operation-specific
+                # fields so an unauthorised legacy request consistently returns
+                # 401 instead of exposing a 400 validation detail.
+                actor = None
+                if not (method.startswith("whitelist.") or method == "unban.whitelist") or "scopes" not in request:
+                    grant = ctx.get("step", "")
+                    if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+                        raise AuthError("step-up required")
+                    actor = self.auth.require_step(*args, grant)
+                target, action = self._write(method, request, ctx)
                 if method != "unban" and not collector_reset and (
                     not (self.edge.state / "enabled").is_file() or (self.edge.state / "rollback.json").exists()
                 ):
                     raise RPCError("inactive", "edge protection is inactive or rolling back")
+                if self._requires_fresh_2fa(method, request, target):
+                    actor = self.auth.verify_fresh_totp(*args, request.get("totp_code"))
+                elif actor is None:
+                    grant = ctx.get("step", "")
+                    if not isinstance(grant, str) or not re.fullmatch(r"[a-f0-9]{64}", grant):
+                        raise AuthError("step-up required")
+                    actor = self.auth.require_step(*args, grant)
+                audit_request = dict(request)
+                audit_request.pop("totp_code", None)
                 try:
-                    operation = self.ledger.record_operation(method, target, actor, "pending", details=request)
+                    operation = self.ledger.record_operation(method, target, actor, "pending", details=audit_request)
                 except (OSError, ValueError, sqlite3.Error):
                     raise RPCError("audit", "audit write failed") from None
                 output = io.StringIO()
@@ -463,7 +548,36 @@ class Broker:
             return [row for row in edge.bans() if target is None or address(row["ip"]) in target][:300]
         if method == "edge.whitelist":
             fields(params)
-            return [row for row in whitelist(edge.whitelist_text()) if row.get("target", "public-web") == "public-web"][:300]
+            grouped = {}
+            for row in whitelist(edge.whitelist_text()):
+                item = grouped.setdefault(row["source"], {"source": row["source"], "scopes": set(),
+                    "scope": row.get("scope", "geo"), "target": row.get("target", "public-web"),
+                    "expiry": row.get("expiry"), "note": row.get("note", ""), "firewall_synced": False})
+                target = row.get("target", "public-web")
+                if target == "ssh":
+                    item["scopes"].add("firewall")
+                    state_path = edge.state / host_fw_whitelist.STATE_NAME
+                    try:
+                        item["firewall_synced"] = any(
+                            source == row["source"] for source, _port in host_fw_whitelist._state_rules(
+                                host_fw_whitelist._load_state(state_path)
+                            )
+                        )
+                    except (OSError, ValueError, TypeError):
+                        item["firewall_synced"] = False
+                elif row.get("scope") == "source-exempt":
+                    item["scopes"].update(("web", "web_drop"))
+                else:
+                    item["scopes"].add("web")
+                if row.get("expiry") is None or item["expiry"] is None:
+                    item["expiry"] = None
+                else:
+                    item["expiry"] = max(item["expiry"], row["expiry"])
+                if target == "public-web" or (row.get("scope") == "source-exempt" and item["target"] != "public-web"):
+                    item["scope"] = row.get("scope")
+                    item["target"] = target
+                    item["note"] = row.get("note", "")
+            return [{**item, "scopes": sorted(item["scopes"])} for item in grouped.values()][:300]
         if method == "edge.blacklist":
             fields(params)
             sources = edge.sources if edge.standalone is True else edge.ops
@@ -519,7 +633,21 @@ class Broker:
                 block_disabled = "" if allowed else "protected"
             except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                 block_disabled = "unavailable"
-        return {"ip": ip, "layers": layers, "block_disabled": block_disabled, "summary": output.getvalue()[:12000]}
+        try:
+            config = edge.conf()
+            backend = getattr(edge.plan, "firewall_backend", None) or "none"
+            host_firewall = host_fw_whitelist.inspect_host_ssh_access(
+                backend, config.get("ssh_tcp", ()), ip, root=edge.root,
+                state_path=edge.state / host_fw_whitelist.STATE_NAME,
+            )
+            crowdsec = host_fw_whitelist.detect_external_crowdsec()
+            layers.append({"id": "host_firewall", "state": "allowed" if host_firewall.get("allowed", {}).get(config.get("ssh_tcp", [0])[0], False) else "clear",
+                           "host_firewall": host_firewall, "crowdsec": crowdsec})
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            layers.append({"id": "host_firewall", "state": "unavailable", "host_firewall": {}, "crowdsec": {}})
+        return {"ip": ip, "layers": layers, "host_firewall": layers[-1].get("host_firewall"),
+                "crowdsec": layers[-1].get("crowdsec"), "block_disabled": block_disabled,
+                "summary": output.getvalue()[:12000]}
 
     def _write(self, method, params, ctx):
         edge = self.edge
@@ -532,14 +660,15 @@ class Broker:
             addr = str(address(string(params["ip"], 64)))
             return str(network(addr)), lambda: edge.unban(addr, strict=True, publish_locked=True)
         if method == "unban.whitelist":
-            fields(params, ("ip",), ("days", "note", "exempt"))
+            fields(params, ("ip",), ("days", "note", "target", "exempt", "scopes", "totp_code"))
             addr = str(address(string(params["ip"], 64)))
             days = integer(params.get("days", 7), 1, 90)
-            note = string(params.get("note", ""), 200)
-            if any(not ch.isprintable() for ch in note):
-                raise ValueError("invalid note")
-            exempt = boolean(params.get("exempt", False))
-            return str(network(addr)), lambda: edge.unban_whitelist(addr, days=days, note=note, exempt=exempt)
+            note = whitelist_note(params)
+            if "scopes" not in params:
+                return str(network(addr)), lambda: edge.unban_whitelist(
+                    addr, days=days, note=note, exempt=boolean(params.get("exempt", False)))
+            scopes = requested_scopes(params)
+            return str(network(addr)), lambda: edge.unban_whitelist(addr, days=days, note=note, scopes=scopes)
         if method.startswith("site."):
             operation = method.split(".")[1]
             fields(params, ("host", "role") if operation == "add" else ("host",),
@@ -588,23 +717,58 @@ class Broker:
         if method.startswith("whitelist."):
             operation = method.split(".")[1]
             required = ("old_source", "source") if operation == "edit" else ("source",)
-            optional = ("target",) if operation == "del" else ("target", "days", "exempt", "note")
-            fields(params, required, (*optional, "old_target") if operation == "edit" else optional)
-            target_scope = params.get("target", "public-web")
-            old_target = params.get("old_target", "public-web")
-            if target_scope != "public-web" or old_target != "public-web":
-                raise ValueError("invalid Web whitelist target")
+            optional = ("target", "scopes", "totp_code")
+            if operation != "del":
+                optional += ("days", "exempt", "note")
+            if operation == "edit":
+                optional += ("old_target",)
+            fields(params, required, optional)
             source = whitelist_source(string(params["source"], 253))
             old_source = whitelist_source(string(params["old_source"], 253)) if operation == "edit" else None
+            if operation == "del":
+                target = params.get("target")
+                if "target" in params and target != "public-web":
+                    raise ValueError("use scopes to select firewall")
+                if "scopes" in params:
+                    removing = requested_scopes(params)
+                    if "web" in removing and "firewall" in removing:
+                        target = None
+                    elif "web" in removing or "web_drop" in removing:
+                        target = "public-web"
+                    else:
+                        target = "ssh"
+                    def change():
+                        edge.wl("del", source, target_scope=target)
+                else:
+                    # Legacy delete is deliberately limited to the public-web
+                    # row, preserving a separate SSH rescue entry.
+                    target = "public-web"
+                    def change():
+                        edge.wl("del", source, target_scope=target)
+                return source, lambda: edge.shield_policy_change("source-whitelist.conf", change)
+
+            if "scopes" not in params:
+                target_scope = params.get("target", "public-web")
+                if target_scope != "public-web":
+                    raise ValueError("use scopes to select firewall")
+                days = integer(params["days"], 1, 365) if "days" in params else None
+                note = whitelist_note(params)
+                exempt = boolean(params.get("exempt", False))
+                return old_source or source, lambda: edge.shield_policy_change(
+                    "source-whitelist.conf", lambda: edge.wl(
+                        operation, source, exempt=exempt, days=days, note=note,
+                        old_source=old_source, target_scope="public-web", old_target="public-web" if operation == "edit" else None,
+                    )
+                )
+
+            scopes = requested_scopes(params)
             days = integer(params["days"], 1, 365) if "days" in params else None
-            note = string(params.get("note", ""), 200)
-            if not all(ch.isprintable() for ch in note):
-                raise ValueError("invalid note")
-            exempt = boolean(params.get("exempt", False))
+            note = whitelist_note(params)
+            if params.get("old_target", "public-web") != "public-web":
+                raise ValueError("use scopes to select firewall")
             return old_source or source, lambda: edge.shield_policy_change(
-                "source-whitelist.conf", lambda: edge.wl(
-                    operation, source, exempt=exempt, days=days, note=note, old_source=old_source,
-                    target_scope=target_scope, old_target=old_target if operation == "edit" else None,
+                "source-whitelist.conf", lambda: edge.wl_set_scopes(
+                    source, scopes, old_source=old_source, days=days, note=note,
                 )
             )
         if method.startswith("blacklist."):

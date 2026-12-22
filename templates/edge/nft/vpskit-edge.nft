@@ -11,6 +11,7 @@ __EXEMPT__
         ct direction reply return
         icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return
         fib daddr type local tcp dport @admin_tcp counter drop
+__ALLOW__
 __BANS__
         ct state != { established, related } jump intel_drop_check
     }

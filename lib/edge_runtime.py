@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit
 
 import host_manifest
+import host_fw_whitelist
 import guard_engine as guard
 import stack_registry as registry
 from edge_access_log import (
@@ -601,33 +602,68 @@ class Edge:
                 if name not in existing:
                     proto = "ip" if v == 4 else "ip6"
                     extra += (f"add set {TABLE} {name} {{ type ipv{v}_addr; flags interval; auto-merge; }}\n"
-                              f"insert rule {TABLE} intel_drop_check ct state new fib daddr type local "
-                              f"tcp dport @ssh_ports {proto} saddr @{name} return\n")
+                              f"insert rule {TABLE} prerouting fib daddr type local tcp dport @ssh_ports "
+                              f"{proto} saddr @{name} return\n")
             atomic(self.state / "ssh-rescue", "1\n")
         if boot:
             records = [r for r in records if "/" in r["source"]]
         cache = {} if boot else read_json(self.state / "ddns.json", {})
-        _, _, ssh, _ = memberships(records, cache, time.time(),
-                                    c.get("bridge_gateway"), lookup=lambda _: ("temporary", []), split=True)
+        now = time.time()
+        _, _, ssh, fresh = memberships(records, cache, now,
+                                       c.get("bridge_gateway"), lookup=lambda _: ("temporary", []), split=True)
+        # Firewall SSH coverage follows every active target=ssh row.  The
+        # source-exempt scope still controls public-web DROP exemption only.
+        for record in records:
+            if record.get("target", "public-web") != "ssh" or (record.get("expiry") is not None and record["expiry"] <= now):
+                continue
+            if "/" in record["source"]:
+                ssh.append(record["source"])
+            else:
+                ssh.extend(fresh.get(record["source"], {}).get("answers", []))
+        ssh = sorted(set(ssh))
         if self.standalone and not self.features()["whitelist"]:
             ssh = []
         if not self.offline:
             ssh = sorted(set(ssh) | {str(ip.ip_network(p)) for p in ssh_peers(run, c["ssh_tcp"])})
         return extra + static_batch("source_exempt_ssh", ssh)
 
-    def guard_policy(self):
+    def guard_policy(self, force=False):
         c = self.conf()
         cache = self.state / "ddns.json"
         sources, _, _, fresh = memberships(whitelist(self.whitelist_text()), read_json(cache, {}),
                                             time.time(), all_sources=True)
         atomic(cache, fresh)
         if self.offline:
+            self._sync_host_firewall(c, force=force)
             return
         batch = self.ssh_rescue(c)
         self._nft(batch, check=True)
         self._nft(batch)
         self._sync_fail2ban_whitelist(sources)
+        self._sync_host_firewall(c, force=force)
         self.sync_blacklist()
+
+    def _sync_host_firewall(self, c=None, *, force=False):
+        """Reconcile host SSH allow rules after every policy publication."""
+        if c is None:
+            c = self.conf()
+        try:
+            records = whitelist(self.whitelist_text())
+            return host_fw_whitelist.sync_host_firewall(
+                self.root,
+                records,
+                c.get("ssh_tcp", ()),
+                cache=read_json(self.state / "ddns.json", {}),
+                backend=getattr(self.plan, "firewall_backend", None),
+                wan_ifaces=c.get("wan", ()),
+                offline=self.offline,
+                force=force,
+                state_path=self.state / host_fw_whitelist.STATE_NAME,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            if self.offline or self.root != Path("/"):
+                return {"backend": "offline", "error": str(error)}
+            raise
 
     def kernel_sets(self):
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
@@ -668,6 +704,7 @@ class Edge:
                 for path in reversed(written):
                     atomic(path, originals[path])
                 raise
+            self._sync_host_firewall(self.conf())
 
     def host_overlay(self):
         jail = (FB / "jail-vpskit-edge.local").read_text()
@@ -806,6 +843,8 @@ class Edge:
             raise
 
     def rollback_guard(self, finish, force):
+        if (self.state / host_fw_whitelist.STATE_NAME).exists():
+            print("保留 VPSKit WL-SSH 宿主防火墙规则，避免受限 SSH 主机失联。")
         path = self.state / "rollback.json"
         manifest = self.state / "backup-manifest.json"
         require(manifest.is_file(), "缺少 Guard v2 原始文件清单")
@@ -960,6 +999,13 @@ class Edge:
     def diagnose_guard(self, target):
         print("Host-Guard", self.state, read_json(self.state / "migration.json", {}))
         print("WAN", self.conf()["wan"], "SSH", self.conf()["ssh_tcp"])
+        host_report = host_fw_whitelist.inspect_host_ssh_access(
+            getattr(self.plan, "firewall_backend", "ufw"), self.conf().get("ssh_tcp", ()),
+            target, run_fn=run, root=self.root, state_path=self.state / host_fw_whitelist.STATE_NAME,
+            wan_ifaces=self.conf().get("wan", ()),
+        )
+        print("宿主防火墙 SSH", host_report.get("allowed"), "active=", host_report.get("active"),
+              "global=", host_report.get("global"))
         if target:
             addr = ip.ip_address(target)
             for name, nets in (("白名单", self.source_whitelist_networks()),
@@ -1061,14 +1107,16 @@ class Edge:
     def firewall_snapshot(self, c, rules):
         snapshot = self.paths.nft.read_text()
         if not self.plan.web:
-            require(snapshot == rules, "Guard 启动规则与配置不一致，请执行 --edge-init")
-            return snapshot
-        allowed = {
-            firewall(c, plan=self.plan, include_proxy=ipx, include_manual_block=imb, include_extended_bans=ieb)
-            for ipx in (True, False)
-            for imb in (True, False)
-            for ieb in (True, False)
-        }
+            allowed = {rules, firewall(c, plan=self.plan, include_ssh_exempt=False)}
+        else:
+            allowed = {
+                firewall(c, plan=self.plan, include_proxy=ipx, include_manual_block=imb,
+                         include_extended_bans=ieb, include_ssh_exempt=ise)
+                for ipx in (True, False)
+                for imb in (True, False)
+                for ieb in (True, False)
+                for ise in (True, False)
+            }
         require(
             snapshot in allowed,
             "active topology changed; coordinate C2/C3 reconfiguration",
@@ -1328,6 +1376,7 @@ class Edge:
             self.replay_legacy(resolve_ddns=False)
             atomic(marker, "1\n")
             (self.state / "restoring").unlink(missing_ok=True)
+            self._sync_host_firewall(c)
             return
         rules = self.firewall_snapshot(c, firewall(c, plan=self.plan))
         saved = read_json(self.state / "drop-status.json", {}).get("active", {})
@@ -1351,6 +1400,7 @@ class Edge:
         self.replay_legacy(resolve_ddns=False)
         atomic(marker, "1\n")
         (self.state / "restoring").unlink(missing_ok=True)
+        self._sync_host_firewall(c)
 
     def protected(self, c, *, allow_missing_resolv=False):
         nets = [ip.ip_network(s) for s in c["protected"] + [r["address"] for r in c.get("web", [])]]
@@ -1649,14 +1699,14 @@ http {
         self.candidate(version, probes)
         print("candidate", version, " ".join(name for name, *_ in probes))
 
-    def policy(self):
+    def policy(self, *, force=False):
         if not self.plan.web:
-            return self.guard_policy()
+            return self.guard_policy(force=force)
         state = self.web_state / "policy.json"
         if self.standalone and self._web_policy_pending():
             host_edge = Edge(self.root, plan=self.plan.host_only(self.root))
             host_edge.offline = self.offline
-            return host_edge.guard_policy()
+            return host_edge.guard_policy(force=force)
         prev = read_json(state, {})
         c = self.conf()
         now = time.time()
@@ -1758,6 +1808,7 @@ http {
             self._sync_fail2ban_whitelist(retained if prev else [])
             raise
         switch_link(self.databases / "current.mmdb", sha(db) + ".mmdb")
+        self._sync_host_firewall(c, force=force)
         if self.standalone or any(r.get("target") == "ssh" for r in records):
             self._sync_fail2ban_whitelist(self._active_whitelist_nets(c))
         else:
@@ -1796,6 +1847,58 @@ http {
     def _write_whitelist(self, content):
         with directory(absolute_parts(str(self.sources))) as parent:
             replace_file(parent, "source-whitelist.conf", BytesIO(content.encode()), 0o600, (-1, -1))
+
+    def wl_set_scopes(self, source, scopes, *, old_source=None, days=None, expires=None,
+                      note="", sync=True, force=False):
+        """Atomically reconcile all capabilities for one canonical source."""
+        valid = {"web", "web_drop", "firewall"}
+        scopes = set(scopes or ())
+        require(scopes and scopes <= valid, "invalid or empty whitelist scopes")
+        target = whitelist_source(source)
+        previous = whitelist_source(old_source) if old_source is not None else target
+        require(days is None or expires is None, "choose days or expires")
+        if not self.plan.web:
+            require(scopes <= {"firewall"}, "当前主机未启用 Web-Edge / GeoIP")
+        try:
+            raw = self.whitelist_text()
+        except FileNotFoundError:
+            raw = (TPL / "source-whitelist.conf").read_text()
+        records = whitelist(raw)
+        entries = raw.split("\n")
+        remove = {number - 1 for (number, _), record in zip(lines(raw), records)
+                  if record["source"] == previous}
+        require(old_source is None or remove, f"{previous}: not in whitelist")
+        require(previous == target or all(row["source"] != target for row in records),
+                f"{target}: already in whitelist")
+        suffix = []
+        if days is not None:
+            require(days > 0, "days must be > 0")
+            suffix.append("expires=" + datetime.fromtimestamp(time.time() + days * 86400,
+                                                               tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        elif expires:
+            suffix.append("expires=" + expires)
+        if note:
+            clean_note = " ".join(note.splitlines()).strip()
+            if clean_note:
+                suffix.append("# " + clean_note)
+        new_entries = []
+        if "web_drop" in scopes:
+            new_entries.append(" ".join([target, "scope=source-exempt", "target=public-web", *suffix]))
+        elif "web" in scopes:
+            new_entries.append(" ".join([target, "scope=geo", "target=public-web", *suffix]))
+        if "firewall" in scopes:
+            new_entries.append(" ".join([target, "scope=source-exempt", "target=ssh", *suffix]))
+        kept = [line for index, line in enumerate(entries) if index not in remove]
+        while kept and not kept[-1]:
+            kept.pop()
+        content = "\n".join([*kept, *new_entries]) + "\n"
+        whitelist(content)
+        if sync:
+            require(not (self.state / "rollback.json").exists(), "edge rolling back")
+        self._write_whitelist(content)
+        if sync and (self.state / "enabled").exists():
+            self.policy(force=force)
+        print("whitelist updated:", target, " ".join(sorted(scopes)))
 
     def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True,
            old_source=None, target_scope=None, old_target=None):
@@ -1896,20 +1999,28 @@ http {
             if op in ("add", "edit") and "/" in target:
                 net = ip.ip_network(target)
                 geo = self._active_whitelist_nets(self.conf())
-                if net.num_addresses == 1 and target in geo:
-                    # Limit unbans to managed edge jails, after ignoreip was applied.
-                    addr = str(net.network_address)
+                if target in geo:
+                    # Remove every active ticket covered by the new network,
+                    # including CIDR entries, after ignoreip was applied.
+                    covered = [row["ip"] for row in self.bans()
+                               if ip.ip_address(row["ip"]) in net]
+                    if not covered and net.num_addresses == 1:
+                        # Keep the legacy single-host behaviour when a backend
+                        # cannot expose its current set during reconciliation.
+                        covered = [str(net.network_address)]
                     jails = (self.plan.host_only(self.root).jails if self.standalone and migration.get("web_pending")
                              else self.jails())
-                    for jail in jails:
-                        try:
-                            require(
-                                "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
-                                f"{jail}: not an edge jail",
-                            )
-                            run("fail2ban-client", "set", jail, "unbanip", addr)
-                        except (OSError, ValueError, RuntimeError) as e:
-                            print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
+                    for addr in covered:
+                        for jail in jails:
+                            try:
+                                require(
+                                    "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
+                                    f"{jail}: not an edge jail",
+                                )
+                                run("fail2ban-client", "set", jail, "unbanip", addr)
+                            except (OSError, ValueError, RuntimeError) as e:
+                                print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
+                        self.unban(addr, strict=False, publish_locked=True)
         else:
             self._sync_if_enabled(sync)
         print({"add": "whitelist added:", "edit": "whitelist updated:", "del": "whitelist removed:"}[op],
@@ -2046,7 +2157,7 @@ http {
         require(self.shield_block_check(caller)(target),
                 "block overlaps a protected, whitelisted or recently successful source")
 
-    def unban_whitelist(self, addr, *, days=7, note="", exempt=False):
+    def unban_whitelist(self, addr, *, days=7, note="", exempt=False, scopes=None):
         # Publish the exception first so new tickets cannot race the unban.
         require((self.offline or (self.state / "enabled").is_file()) and not (self.state / "rollback.json").exists(),
                 "edge inactive or rolling back")
@@ -2063,6 +2174,14 @@ http {
             expiry = max([expiry, *(item["expiry"] for item in active)])
             expires = datetime.fromtimestamp(expiry, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         exempt = exempt or any(item["scope"] == "source-exempt" for item in active)
+        if scopes is not None:
+            def publish():
+                self.wl_set_scopes(addr, scopes, expires=expires, note=note, sync=False)
+                self.policy()
+                require(target in self._active_whitelist_nets(self.conf()), "whitelist publication failed")
+
+            self.policy_transaction("source-whitelist.conf", publish)
+            return self.unban(addr, strict=True, publish_locked=True)
 
         if not self.plan.web or any(r.get("target") == "ssh" for r in active):
             self.policy_transaction("source-whitelist.conf", lambda: self.wl(
@@ -2924,13 +3043,19 @@ http {
             require(source != "shield" or self.plan.shield, "unmanaged ticket source")
             require(kind in self.plan.ban_kinds or self.plan.web and op == "unban", "unmanaged ticket kind")
         protected = None
-        if self.standalone and op == "ban":
-            features = self.features()
-            if (kind in ("portscan", "recidive") and not features[kind]
-                    or jail and jail.startswith(("ufw-", "firewalld-")) and not features["portscan"]):
-                return
-            require(jail is None or jail in self.plan.jails, "unmanaged jail")
-            protected = self._ticket_protected(self.conf())
+        if op == "ban":
+            if self.standalone:
+                features = self.features()
+                if (kind in ("portscan", "recidive") and not features[kind]
+                        or jail and jail.startswith(("ufw-", "firewalld-")) and not features["portscan"]):
+                    return
+                require(jail is None or jail in self.plan.jails, "unmanaged jail")
+            try:
+                protected = self._ticket_protected(self.conf())
+            except (OSError, RuntimeError, TypeError, ValueError):
+                # Keep the static fail-closed protections when an offline test
+                # root has no ``ip`` or resolver data available.
+                protected = list(map(ip.ip_network, self.conf().get("protected", ())))
             if in_networks(peer_address(addr), protected):
                 return
         claim = source if jail is None else f"f2b:{jail}"
@@ -3597,6 +3722,14 @@ http {
             commands = []
             if set(c["admin_tcp"]) != set(updated["admin_tcp"]):
                 commands.append(replacement("admin_tcp", list(map(str, updated["admin_tcp"]))).strip())
+            for v, addr in ((4, "ip"), (6, "ip6")):
+                name = f"source_exempt_ssh_v{v}"
+                if name not in sets:
+                    commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags interval; auto-merge; }}")
+                    commands.append(
+                        f"insert rule {TABLE} prerouting fib daddr type local tcp dport @ssh_ports "
+                        f"{addr} saddr @{name} return"
+                    )
             for v in FAMILIES:
                 for set_prefix, flags, rule_fn in (
                     ("f2b_proxy", "flags timeout;", proxy_drop_rules),
@@ -3733,6 +3866,7 @@ http {
                     run("systemctl", "restart", timer)
                     run("systemctl", "is-active", "--quiet", timer)
             self._sync_blacklist_best_effort(updated)
+            self._sync_host_firewall(updated)
             atomic(journal_path, dict(journal, status="complete", step="完成"))
         except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
             if recorded:
@@ -3777,6 +3911,8 @@ http {
     def rollback(self, finish, force):
         if self.standalone:
             return self.rollback_guard(finish, force)
+        if (self.state / host_fw_whitelist.STATE_NAME).exists():
+            print("保留 VPSKit WL-SSH 宿主防火墙规则，避免受限 SSH 主机失联。")
         path = self.state / "rollback.json"
         errors = []
 
@@ -4127,6 +4263,15 @@ http {
                 raise ValueError(f"02-s-ui 已停用，仍放行旧 SUI_NET_IP {addr}，请清理 NPMplus Proxy Host 的 Advanced 配置")
 
     def audit(self):
+        host_report = host_fw_whitelist.inspect_host_ssh_access(
+            getattr(self.plan, "firewall_backend", "ufw"), self.conf().get("ssh_tcp", ()),
+            run_fn=run, root=self.root, state_path=self.state / host_fw_whitelist.STATE_NAME,
+            wan_ifaces=self.conf().get("wan", ()),
+        )
+        crowdsec = host_fw_whitelist.detect_external_crowdsec(run_fn=run)
+        print("Host firewall SSH whitelist", host_report)
+        if crowdsec["detected"]:
+            print("WARN", crowdsec["warning"])
         if self.standalone:
             self.audit_guard()
             if not self.plan.web or self.offline:
@@ -4322,7 +4467,22 @@ http {{
 
     def diagnose(self, target=None):
         if not self.plan.web:
-            return self.diagnose_guard(target)
+            result = self.diagnose_guard(target)
+            crowdsec = host_fw_whitelist.detect_external_crowdsec(run_fn=run)
+            if crowdsec["detected"]:
+                print("CrowdSec", crowdsec["warning"])
+            return result
+        if target:
+            report = host_fw_whitelist.inspect_host_ssh_access(
+                getattr(self.plan, "firewall_backend", "ufw"), self.conf().get("ssh_tcp", ()),
+                target, run_fn=run, root=self.root, state_path=self.state / host_fw_whitelist.STATE_NAME,
+                wan_ifaces=self.conf().get("wan", ()),
+            )
+            print("宿主防火墙 SSH", report.get("allowed"), "active=", report.get("active"),
+                  "global=", report.get("global"))
+        crowdsec = host_fw_whitelist.detect_external_crowdsec(run_fn=run)
+        if crowdsec["detected"]:
+            print("CrowdSec", crowdsec["warning"])
         c = read_json(self.topology, {})
         gateway = c.get("bridge_gateway", "172.22.0.1")
         web_addrs = {str(ip.ip_address(w["address"])) for w in c.get("web", []) if "address" in w}

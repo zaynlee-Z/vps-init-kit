@@ -37,7 +37,7 @@ detect_virt() { VIRT_TYPE=test; }
             ["bash", "-c", prelude + script, "profile-test", *args], cwd=ROOT,
             env={"PATH": os.environ["PATH"], "VPSKIT_HOST_ROOT": str(self.root),
                  "OS_RELEASE_FILE": str(self.release), "VPSKIT_LOG_FILE": str(self.root / "log"),
-                 "VPSKIT_TEST_TTY": "true", "PYTHONDONTWRITEBYTECODE": "1", **env},
+                 "VPSKIT_TEST_TTY": "true", "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(self.root), **env},
             input=stdin, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout)
@@ -523,7 +523,7 @@ class SystemdStatusTests(unittest.TestCase):
     def run_bash(self, script):
         result = subprocess.run(
             ["bash", "-c", "set -Eeuo pipefail\n" + script], cwd=ROOT,
-            env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+            env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "HOME": "/tmp"},
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

@@ -137,10 +137,11 @@ main "$@"
         self.assertEqual(set(re.findall(r"(?m)^    set (\w+)", nft)), {
             "wan_ifaces", "ssh_ports", *(f"{prefix}_v{v}" for prefix in
             ("source_exempt_ssh", "drop", "manual_block", "f2b_ssh", "f2b_portscan", "f2b_recidive") for v in (4, 6))})
+        prerouting = nft.partition("chain prerouting")[2]
         for proto, v in (("ip", 4), ("ip6", 6)):
-            self.assertIn(f"ct state new fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{v} return",
-                          nft.partition("chain prerouting")[0])
-        self.assertNotIn("source_exempt_ssh", nft.partition("chain prerouting")[2])
+            rule = f"fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{v} return"
+            self.assertIn(rule, prerouting)
+            self.assertLess(prerouting.index(rule), prerouting.index("ct state !="))
         jail = e.etc / "fail2ban/jail.d/99-vpskit-edge.local"
         ini = configparser.RawConfigParser()
         ini.read(jail)

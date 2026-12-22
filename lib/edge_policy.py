@@ -215,9 +215,9 @@ def manual_block_drop_rules(v):
     return (f"{addr} saddr @manual_block_v{v} counter drop",)
 
 
-def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True, plan=None):
+def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True,
+             include_ssh_exempt=True, plan=None):
     web = plan is None or plan.web
-    ssh_rescue = plan is not None and plan.layout == "standalone"
     if plan and include_proxy is None:
         include_proxy = plan.sui
     if include_proxy is None:
@@ -239,10 +239,11 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
         prefixes = ["drop"]
         if web:
             prefixes.append("source_exempt_web")
-        if ssh_rescue:
+        # SSH exemptions are part of every layout.  Keeping the sets in the
+        # rendered snapshot makes srv upgrades independent from a later
+        # runtime rescue insertion.
+        if include_ssh_exempt:
             prefixes.append("source_exempt_ssh")
-            exemptions.append(f"        ct state new fib daddr type local tcp dport @ssh_ports "
-                              f"{addr} saddr @source_exempt_ssh_v{v} return")
         if include_manual_block:
             prefixes.append("manual_block")
         for prefix in prefixes:
@@ -288,12 +289,17 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
     template = (TPL / "nft/vpskit-edge.nft").read_text()
     if not web:
         template = "".join(line for line in template.splitlines(True) if "@admin_tcp" not in line)
-    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__BANS__")),
+    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__ALLOW__", "__BANS__")),
             "incomplete nftables template")
+    allow = "\n".join(
+        f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @source_exempt_ssh_v{v} return"
+        for v, addr in ((4, "ip"), (6, "ip6"))
+    ) if include_ssh_exempt else ""
     return (
         template
         .replace("__SETS__", "\n".join(sets))
         .replace("__EXEMPT__", "\n".join(exemptions))
+        .replace("__ALLOW__\n", allow + "\n" if allow else "")
         .replace("__BANS__", "\n".join(bans))
     )
 

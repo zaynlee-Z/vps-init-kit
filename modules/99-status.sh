@@ -517,6 +517,12 @@ except (OSError, RuntimeError, ValueError) as exc:
         _audit_warn "Fail2ban 未运行"
     fi
 
+    _audit_ssh_port_consistency
+    if systemctl is-active --quiet crowdsec 2>/dev/null || systemctl is-active --quiet crowdsec-firewall-bouncer 2>/dev/null ||
+       (command -v nft >/dev/null 2>&1 && nft list tables 2>/dev/null | grep -qi crowdsec); then
+        _audit_warn "检测到外部 CrowdSec 服务或 nft 表，可能与 VPSKit 封禁规则冲突"
+    fi
+
     # 7. DNS 隔离、本机主机名映射与 WARP 内存上限
     _audit_dns_hostname_warp
 
@@ -525,6 +531,19 @@ except (OSError, RuntimeError, ValueError) as exc:
         "$C_GREEN" "$pass_cnt" "$C_RESET" "$C_YELLOW" "$warn_cnt" "$C_RESET" "$C_RED" "$fail_cnt" "$C_RESET"
     if (( fail_cnt > 0 )); then
         return 1
+    fi
+}
+
+_audit_ssh_port_consistency() {
+    local duplicate unexpected effective active socket
+    duplicate="$(awk 'tolower($1)=="port" && $0 !~ /^[[:space:]]*#/ {print FILENAME ":" FNR ":" $0}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null |
+        grep -v '/00-vpskit-hardening.conf:' | sort -u || true)"
+    [[ -z "$duplicate" ]] && _audit_pass "SSH 主配置与非受管 drop-in 无重复活动 Port" || _audit_warn "检测到非受管 SSH 配置中的活动 Port 行: $duplicate"
+    effective="$(sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | sort -n -u | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)"
+    active="$(ss -H -tlnp 2>/dev/null | awk '/sshd/ {sub(/.*:/, "", $4); print $4}' | sort -n -u | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)"
+    [[ -z "$effective" || "$effective" == "$active" ]] && _audit_pass "sshd -T 端口集合与活动监听一致" || _audit_warn "sshd -T 端口=${effective:-unknown}，活动监听=${active:-unknown}"
+    if systemctl is-active --quiet ssh.socket 2>/dev/null && systemctl is-active --quiet ssh.service 2>/dev/null; then
+        _audit_warn "ssh.socket 与 ssh.service 同时运行，可能产生重复监听"
     fi
 }
 

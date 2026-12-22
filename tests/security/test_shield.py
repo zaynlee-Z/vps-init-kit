@@ -1432,6 +1432,51 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(edge.whitelist_text(), rescue)
         self.assertEqual(publish.call_count, 3)
 
+    async def test_whitelist_delete_scopes_requires_fresh_2fa_and_removes_requested_rows(self):
+        host_manifest.write_manifest(self.root, host_manifest.expand_profile("full", guard_layout="standalone"))
+        edge = self.broker.edge = edge_runtime.Edge(self.root)
+        edge.render(ROOT / "templates/edge/edge.example.json")
+        (edge.state / "enabled").touch()
+        firewall_only = "198.51.100.20/32"
+        combined = f"{PEER}/32"
+        edge._write_whitelist(
+            f"{firewall_only} scope=source-exempt target=ssh\n"
+            f"{combined} scope=geo target=public-web\n"
+            f"{combined} scope=source-exempt target=ssh\n"
+        )
+        headers = await self.session()
+        path = "/api/operations/whitelist.del"
+        with patch.object(edge, "policy"):
+            status, _, _ = await self.request("POST", path, {"source": firewall_only, "scopes": ["firewall"]}, headers)
+            self.assertEqual(status, 401)
+            self.assertIn(firewall_only, edge.whitelist_text())
+
+            self.clock.now += 30
+            status, _, reply = await self.request(
+                "POST", path,
+                {"source": firewall_only, "scopes": ["firewall"], "totp_code": totp(SEED, self.clock())}, headers,
+            )
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            self.assertNotIn(firewall_only, edge.whitelist_text())
+            self.assertIn(combined, edge.whitelist_text())
+
+            status, _, _ = await self.request(
+                "POST", path, {"source": combined, "scopes": ["web", "firewall"]}, headers,
+            )
+            self.assertEqual(status, 401)
+            self.assertIn(combined, edge.whitelist_text())
+
+            self.clock.now += 30
+            status, _, reply = await self.request(
+                "POST", path,
+                {"source": combined, "scopes": ["web", "firewall"], "totp_code": totp(SEED, self.clock())}, headers,
+            )
+            self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+            self.assertNotIn(combined, edge.whitelist_text())
+
+        self.assertNotIn("totp_code", json.dumps(self.ledger.audit_list()))
+        self.assertIn("scopes: row.scopes || [row.scope]", (ROOT / "templates/shield/web/app.js").read_text())
+
     async def test_sites_only_show_registered_npm_hosts_and_eligible_stacks(self):
         edge = self.broker.edge = edge_runtime.Edge(self.root)
         edge.render(ROOT / "templates/edge/edge.example.json")
@@ -2047,13 +2092,15 @@ const assertAccessServices = container => {
   await editButtons()[0].fire('click');
   let edit = document.querySelectorAll().at(-1);
   assert.equal(edit.attrs['aria-label'], '修改白名单条目');
-  let [source, permanentField, duration, noteField, exempt] = edit.find(x => x.tag === 'input');
+  let [source, permanentField, duration, noteField, webBox, webDropBox, firewallBox] = edit.find(x => x.tag === 'input');
   assert.equal(source.value, peer + '/32');
   assert.equal(permanentField.checked, true);
   assert.equal(duration.disabled, true);
   assert.equal(duration.value, '7');
   assert.equal(duration.attrs.max, '365');
-  assert.equal(exempt.checked, true);
+  assert.equal(webBox.checked, true);
+  assert.equal(webDropBox.checked, true);
+  assert.equal(firewallBox.checked, false);
   assert.equal(noteField.value, 'Previous note <b>');
   permanentField.checked = false;
   await permanentField.fire('change');
@@ -2062,31 +2109,44 @@ const assertAccessServices = container => {
   duration.value = '365';
   await edit.find(x => x.tag === 'form')[0].fire('submit');
   assert.deepEqual(writes.at(-1), {method: 'whitelist.edit', payload: {
-    old_source: peer + '/32', source: 'updated.example.net', days: 365, exempt: true, note: 'Previous note <b>',
+    old_source: peer + '/32', source: 'updated.example.net', days: 365,
+    scopes: ['web', 'web_drop'], note: 'Previous note <b>',
   }});
   await settle();
   await editButtons()[1].fire('click');
   edit = document.querySelectorAll().at(-1);
-  [source, permanentField, duration] = edit.find(x => x.tag === 'input');
+  [source, permanentField, duration, noteField, webBox, webDropBox, firewallBox] = edit.find(x => x.tag === 'input');
   assert.equal(source.value, 'home.example.net');
   assert.equal(duration.value, '2');
+  assert.equal(webBox.checked, true);
+  assert.equal(webDropBox.checked, false);
+  assert.equal(firewallBox.checked, false);
   permanentField.checked = true;
   await permanentField.fire('change');
   assert.equal(duration.disabled, true);
   await edit.find(x => x.tag === 'form')[0].fire('submit');
   assert.deepEqual(writes.at(-1), {method: 'whitelist.edit', payload: {
-    old_source: 'home.example.net', source: 'home.example.net', exempt: false, note: '',
+    old_source: 'home.example.net', source: 'home.example.net', scopes: ['web'], note: '',
   }});
   await settle();
   await control('添加白名单').fire('click');
   const add = document.querySelectorAll().at(-1);
-  [source, permanentField] = add.find(x => x.tag === 'input');
+  [source, permanentField, duration, noteField, webBox, webDropBox, firewallBox] = add.find(x => x.tag === 'input');
+  assert.equal(webBox.checked, false);
+  assert.equal(webDropBox.checked, false);
+  assert.equal(firewallBox.checked, false);
   source.value = '203.0.113.8';
   permanentField.checked = true;
   await permanentField.fire('change');
-  await add.find(x => x.tag === 'form')[0].fire('submit');
+  const addForm = add.find(x => x.tag === 'form')[0];
+  const writesBeforeAdd = writes.length;
+  await addForm.fire('submit');
+  assert.equal(add.find(x => x.attrs.role === 'alert')[0].textContent, '至少选择一项放行能力。');
+  assert.equal(writes.length, writesBeforeAdd);
+  webBox.checked = true;
+  await addForm.fire('submit');
   assert.deepEqual(writes.at(-1), {method: 'whitelist.add', payload: {
-    source: '203.0.113.8', exempt: false, note: '',
+    source: '203.0.113.8', scopes: ['web'], note: '',
   }});
   location.pathname = '/audit';
   run('render()');
@@ -2493,7 +2553,7 @@ _edge_menu_shield
         dropin = unit_dir / lifecycle.PROXY_GROUP
         proxy = self.root / lifecycle.PROXY_ENV.relative_to("/")
         lifecycle.write_proxy_config(self.root, "https://ops-kit.example.org", 20550, 20551)
-        self.assertEqual(dropin.read_text(), "[Service]\nSupplementaryGroups=20551\n")
+        self.assertEqual(dropin.read_text(), "[Service]\nSupplementaryGroups=20551\nRuntimeDirectoryMode=0750\n")
         self.assertEqual(stat.S_IMODE(dropin.stat().st_mode), 0o644)
         self.assertTrue(install(self.root))
         dropin.unlink()
@@ -2510,7 +2570,8 @@ _edge_menu_shield
                 lifecycle.audit_proxy_group(systemctl, unit_dir, 20551)
         original = proxy.read_text()
         lifecycle.write_proxy_config(self.root, "https://ops-kit.example.org", 20010)
-        lifecycle.audit_proxy_group(Mock(), unit_dir, 20010)
+        with patch.object(lifecycle, "check_mode", return_value=SimpleNamespace(st_gid=0)):
+            lifecycle.audit_proxy_group(Mock(return_value="20010"), unit_dir, 20010)
         proxy.write_text(original)
         self.assertTrue(install(self.root))
         other = dropin.with_name("90-local.conf")

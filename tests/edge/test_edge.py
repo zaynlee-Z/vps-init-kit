@@ -483,9 +483,19 @@ class PolicyTests(unittest.TestCase):
         self.assertLess(cfg.index("ct direction reply return"), cfg.index("saddr @f2b_guard"))
         self.assertLess(cfg.index("saddr @f2b_ssh_v6"), cfg.index("ct state !="))
         self.assertIn("elements = { 80, 443 }", cfg)
-        rules = [l for l in cfg.splitlines() if "saddr @source_exempt" in l]
-        self.assertEqual(len(rules), 4)
-        self.assertTrue(all("ct state new fib daddr type local iifname ." in r for r in rules))
+        rules = [line for line in cfg.splitlines() if "saddr @source_exempt" in line]
+        self.assertEqual(len(rules), 6)
+        web_rules = [rule for rule in rules if "source_exempt_web" in rule]
+        ssh_rules = [rule for rule in rules if "source_exempt_ssh" in rule]
+        self.assertEqual(len(web_rules), 4)
+        self.assertEqual(len(ssh_rules), 2)
+        self.assertTrue(all("ct state new fib daddr type local iifname ." in rule for rule in web_rules))
+        prerouting = cfg.split("chain prerouting", 1)[1]
+        for version, proto in ((4, "ip"), (6, "ip6")):
+            rule = f"fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{version} return"
+            self.assertIn(rule, prerouting)
+            self.assertLess(prerouting.index("@admin_tcp"), prerouting.index(rule))
+            self.assertLess(prerouting.index(rule), prerouting.index("ct state !="))
         self.c["web"][0]["udp"] = []
         cfg = p.firewall(self.c)
         self.assertRegex(cfg, r"set intel_exempt_web_udp_v4 \{[^}]+; \}")
@@ -2085,7 +2095,13 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             self.assertEqual(len(writes), 1)
             self.assertEqual(checks[-1].args, writes[0].args)
             commands = writes[0].args[0].splitlines()
-            self.assertEqual(len(commands), 20)
+            self.assertEqual(len(commands), 24)
+            for version, proto in ((4, "ip"), (6, "ip6")):
+                self.assertTrue(any(command.startswith(f"add set inet vpskit_edge source_exempt_ssh_v{version} ") for command in commands))
+                self.assertIn(
+                    f"insert rule inet vpskit_edge prerouting fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{version} return",
+                    commands,
+                )
             for v in (4, 6):
                 for name, flags, rules_fn in (
                     (f"f2b_proxy_v{v}", "flags timeout;", p.proxy_drop_rules),

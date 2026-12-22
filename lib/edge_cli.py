@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require, srv_domain
+from edge_policy import PUBLIC_ROLES, STACK_SERVICES, read_json, require, srv_domain
 from edge_runtime import Edge, listening_ssh_ports, lock, run
 import guard_engine
 import host_manifest
@@ -100,6 +100,7 @@ def main(argv):
                 command.add_argument("--no-sync", action="store_true")
             command.add_argument("--exempt", action="store_true", help="目标新连接豁免 DROP")
             command.add_argument("--target", choices=("ssh", "public-web"))
+            command.add_argument("--scopes", help="多选能力，逗号分隔 web,web-drop,firewall")
             duration = command.add_mutually_exclusive_group()
             duration.add_argument("--days", type=int, help="entry lifetime in days")
             duration.add_argument("--expires", help="explicit UTC expiry")
@@ -109,6 +110,7 @@ def main(argv):
         del_p.add_argument("source")
         del_p.add_argument("--target", choices=("ssh", "public-web"),
                            help="remove only this target (default: remove both targets for the source)")
+        del_p.add_argument("--force", action="store_true", help="override anti-lockout guard")
         del_p.add_argument("--no-sync", action="store_true")
     elif action == "bl":
         sub = parser.add_subparsers(dest="op", required=True)
@@ -359,16 +361,45 @@ def main(argv):
             edge.sites(args.op, getattr(args, "host", None), getattr(args, "role", None),
                        stack=getattr(args, "stack", None))
         elif action == "wl":
-            if args.op == "edit":
-                edge.policy_transaction("source-whitelist.conf", lambda: edge.wl(
-                    "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
-                    expires=args.expires, note=args.note, old_source=args.old_source, target_scope=args.target,
-                    old_target=args.old_target,
-                ))
-            else:
-                edge.wl(args.op, getattr(args, "source", None), exempt=getattr(args, "exempt", False),
-                        target_scope=getattr(args, "target", None), days=getattr(args, "days", None), expires=getattr(args, "expires", None),
-                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False))
+            if args.op == "list":
+                edge.wl("list")
+                return
+            scopes = [item.strip() for item in (getattr(args, "scopes", None) or "").split(",") if item.strip()]
+            if getattr(args, "scopes", None) is not None:
+                require(scopes, "--scopes must select at least one capability")
+                require(not (args.target or args.exempt or getattr(args, "old_target", None)),
+                        "--scopes cannot be combined with --target, --old-target or --exempt")
+                require(args.op in ("add", "edit"), "--scopes is supported for add/edit")
+                valid = {"web", "web-drop", "firewall"}
+                require(set(scopes) <= valid and len(set(scopes)) == len(scopes), "invalid --scopes")
+            def change():
+                if scopes:
+                    edge.wl_set_scopes(
+                        args.source if args.op == "add" else (args.source or args.old_source),
+                        {scope.replace("-", "_") for scope in scopes},
+                        old_source=getattr(args, "old_source", None),
+                        days=getattr(args, "days", None), expires=getattr(args, "expires", None),
+                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False),
+                        force=getattr(args, "force", False),
+                    )
+                    return
+                target_scope = getattr(args, "target", None)
+                exempt = getattr(args, "exempt", False)
+                if args.op == "edit":
+                    edge.wl("edit", args.source if args.source is not None else args.old_source,
+                            exempt=exempt, days=args.days, expires=args.expires, note=args.note,
+                            old_source=args.old_source, target_scope=target_scope,
+                            old_target=getattr(args, "old_target", None), sync=False)
+                else:
+                    edge.wl(args.op, getattr(args, "source", None), exempt=exempt,
+                            target_scope=target_scope, days=getattr(args, "days", None),
+                            expires=getattr(args, "expires", None), note=getattr(args, "note", ""), sync=False)
+                if not getattr(args, "no_sync", False):
+                    active = (edge.state / "enabled").exists()
+                    if active:
+                        edge.policy(force=getattr(args, "force", False))
+            if args.op in ("add", "edit", "del"):
+                edge.policy_transaction("source-whitelist.conf", change)
         elif action == "bl":
             if args.op == "suggest":
                 edge.bl_suggest(hours=args.hours, min_ips=args.min_ips, as_json=args.json)

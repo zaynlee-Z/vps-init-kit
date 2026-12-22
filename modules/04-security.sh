@@ -205,7 +205,12 @@ _run_ssh_security_transaction() (
     CURRENT_BACKUP_DIR="${parent_backup:-$CURRENT_BACKUP_DIR}"
     if [[ "$with_firewall" == true && "${ENABLE_FAIL2BAN:-true}" == true ]] ||
         systemctl is-active --quiet fail2ban 2>/dev/null; then
-        firewall_setup_fail2ban "$target_port" || return 1
+        if { declare -F edge_managed >/dev/null && edge_managed; } ||
+            [[ -f "${host_root%/}/var/lib/vpskit/guard/state/enabled" ]]; then
+            edge_cli --sync-whitelist || return 1
+        else
+            firewall_setup_fail2ban "$target_port" || return 1
+        fi
     fi
     _harden_sensitive_directories || return 1
     _harden_security_kernel || return 1
@@ -233,7 +238,7 @@ _ssh_apply_listener_config() {
     if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
         os_selinux_restorecon /etc/ssh/sshd_config.d/00-vpskit-hardening.conf || return 1
     fi
-    if ! sshd -t || ! _check_ssh_effective_policy "$target_port" "$SSH_JUMP_USER"; then
+    if ! sshd -t || ! _check_ssh_effective_policy "$target_port" "$SSH_JUMP_USER" "$@"; then
         log_err "sshd 语法或有效策略预检未通过。"
         return 1
     fi
@@ -777,6 +782,7 @@ ssh_rename_jump_user() (
         _setup_ssh_jump_user
     fi
     config_tmp="$(mktemp)"
+    _clean_conflicting_sshd_dropins || return 1
     _render_sshd_hardening "$port" "$new_name" > "$config_tmp"
     install -m 0600 "$config_tmp" /etc/ssh/sshd_config.d/00-vpskit-hardening.conf
     if [[ "${SELINUX_MODE:-disabled}" == enforcing ]]; then
@@ -847,7 +853,11 @@ _render_sshd_hardening() {
     local target_port="$1" ssh_user="$2" root_policy="${CLI_PERMIT_ROOT:-${PERMIT_ROOT_LOGIN:-no}}"
     case "$root_policy" in no|prohibit-password) ;; *) die "无效的 PermitRootLogin: ${root_policy}" ;; esac
     printf '# Managed by vps-init-kit (00- prefix ensures First-Match-Wins precedence)\n'
-    printf 'Port %s\n' "${target_port}" "${@:3}"
+    local -a ports=("$target_port" "${@:3}") unique=() port
+    for port in "${ports[@]}"; do
+        [[ " ${unique[*]} " == *" $port "* ]] || unique+=("$port")
+    done
+    printf 'Port %s\n' "${unique[@]}"
     cat <<EOF
 PermitRootLogin ${root_policy}
 PubkeyAuthentication yes
@@ -887,6 +897,11 @@ _ssh_effective_allowusers() {
 # Check effective policy before reload, including overrides in the main config.
 _check_ssh_effective_policy() {
     local port="$1" user="$2" addr effective actual expected allow
+    shift 2
+    local -a expected_ports=("$port" "$@") unique_ports=() p
+    for p in "${expected_ports[@]}"; do
+        [[ " ${unique_ports[*]} " == *" $p "* ]] || unique_ports+=("$p")
+    done
     expected="$user"
     if [[ "${SSH_ALLOW_TAILSCALE_ROOT:-true}" == true ]]; then
         expected+=" root@100.64.0.0/10 root@fd7a:115c:a1e0::/48 root@127.0.0.1 root@::1"
@@ -905,6 +920,11 @@ _check_ssh_effective_policy() {
     done
     effective="$(sshd -T -C "user=$user,addr=198.51.100.1,host=vpskit-check")" || return 1
     local directive
+    local actual_ports
+    actual_ports="$(awk '$1 == "port" {print $2}' <<< "$effective" | sort -n -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    local expected_port_text
+    expected_port_text="$(printf '%s\n' "${unique_ports[@]}" | sort -n -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    [[ "$actual_ports" == "$expected_port_text" ]] || { log_err "sshd 有效监听端口集合不匹配: ${actual_ports}，期望 ${expected_port_text}"; return 1; }
     for directive in "port $port" 'pubkeyauthentication yes' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'allowtcpforwarding no' 'allowagentforwarding no' 'permittunnel no' 'x11forwarding no' 'gatewayports no' 'loglevel VERBOSE' 'printlastlog yes'; do
         grep -qixF "$directive" <<< "$effective" || { log_err "SSH 专用用户的配置未生效: $directive"; return 1; }
     done
@@ -960,17 +980,25 @@ EOF
 
 # 扫描并安全注释 /etc/ssh/sshd_config.d/ 下其他片段中的冲突项
 _clean_conflicting_sshd_dropins() {
-    local f directives
+    local f directives include_ok=false
+    local include_line match_line
+    if [[ -f /etc/ssh/sshd_config ]] && grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config; then
+        include_ok=true
+        include_line="$(grep -niE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config | head -n1 | cut -d: -f1)"
+        match_line="$(grep -niE '^[[:space:]]*Match([[:space:]]|$)' /etc/ssh/sshd_config | head -n1 | cut -d: -f1 || true)"
+        [[ -z "$match_line" || "$include_line" -lt "$match_line" ]] || include_ok=false
+    fi
+    [[ "$include_ok" == true ]] || die "未找到 /etc/ssh/sshd_config 对 /etc/ssh/sshd_config.d/*.conf 的活动 Include，SSH 加固无法安全生效"
     for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
         [[ -f "$f" && "${f##*/}" != 00-vpskit-hardening.conf ]] || continue
         directives='Port'
         if [[ "${f##*/}" != sshd_config ]]; then
             directives='PasswordAuthentication|KbdInteractiveAuthentication|PermitRootLogin|Port|AllowUsers|AllowGroups|LogLevel|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|X11Forwarding|GatewayPorts|PrintLastLog'
         fi
-        if grep -qiE "^[[:space:]]*(${directives})[[:space:]]+" "$f"; then
+        if grep -qiE "^[[:space:]]*(${directives})([[:space:]]+|[[:space:]]*=[[:space:]]*)" "$f"; then
             [[ ! -L "$f" ]] || die "拒绝修改 SSH 配置符号链接: ${f}"
             backup_register_target "$f" || return 1
-            sed -i -E "s/^[[:space:]]*(${directives})[[:space:]]+/# [vpskit-disabled] &/I" "$f" || return 1
+            sed -i -E "s/^[[:space:]]*(${directives})([[:space:]]+|[[:space:]]*=[[:space:]]*)/# [vpskit-disabled] &/I" "$f" || return 1
             log_info "已注释冲突的 SSH 配置项: ${f}"
         fi
     done

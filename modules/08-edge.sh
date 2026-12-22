@@ -395,19 +395,26 @@ _edge_menu_wl_add() {
 
     echo ""
     echo "  请选择白名单豁免范围："
-    if [[ "${VPSKIT_HOST_PROFILE:-}" == guard-only ]]; then
-        echo "  [1] 加入防误封名单    [2] 同时豁免 SSH 新连接 DROP"
-    else
-        echo "  [1] 仅地区 451    [2] 地区与 Web DROP    [3] 仅 SSH DROP"
-    fi
-    prompt_input "选择豁免范围" "1" scope_choice
+    echo "  [1] 访问放行（地区 451 / NPM 公开站 + Fail2ban）"
+    echo "  [2] Web DROP 豁免（绕过 Spamhaus 恶意网段）"
+    echo "  [3] 防火墙 SSH 放行（同步 UFW / firewalld + nft SSH + Fail2ban）"
+    while true; do
+        prompt_input "选择一个或多个范围（如 1、1 2、3、1 2 3，留空取消）" "" scope_choice
+        [[ -n "$scope_choice" ]] || return 0
+        local normalized="${scope_choice//,/ }" valid=true item
+        for item in $normalized; do [[ "$item" =~ ^[123]$ ]] || valid=false; done
+        [[ "$valid" == true ]] || { log_warn "请输入 1、2、3 的组合。"; continue; }
+        scope_choice="$normalized"
+        break
+    done
 
     prompt_input "有效天数（直接回车表示永久有效，输入正整数如 7 表示 7 天后自动撤权）" "" days_str
     prompt_input "备注说明（可选，直接回车跳过）" "" note_str
 
-    local args=(--wl add "$src")
-    [[ "$scope_choice" == "2" ]] && args+=(--exempt)
-    [[ "$scope_choice" == "3" ]] && args+=(--exempt --target ssh)
+    local args=(--wl add "$src" --scopes "$(tr ' ' ',' <<< "$scope_choice" | sed 's/,$//')")
+    if [[ " $scope_choice " == *" 3 "* ]]; then
+        prompt_confirm_yes "此选择将修改 SSH 宿主防火墙放行规则，确认继续？" || return 0
+    fi
     if [[ -n "$days_str" ]]; then
         if ! [[ "$days_str" =~ ^[0-9]+$ ]] || (( days_str <= 0 )); then
             log_warn "有效天数必须为正整数，已取消添加。"

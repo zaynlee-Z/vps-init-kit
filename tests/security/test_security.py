@@ -31,6 +31,9 @@ class AccountSandbox:
         self.root = Path(root)
         for directory in ('etc/ssh/sshd_config.d', 'etc/pam.d', 'home/sshgate/.ssh'):
             (self.root / directory).mkdir(parents=True)
+        (self.root / 'etc/ssh/sshd_config').write_text(
+            f'Include {self.root}/etc/ssh/sshd_config.d/*.conf\n'
+        )
         self.config = self.root / 'etc/ssh/sshd_config.d/00-vpskit-hardening.conf'
         self.config.write_text('Port 22222\nAllowUsers sshgate\n')
         self.original = self.config.read_text()
@@ -124,6 +127,38 @@ ssh-keygen() { echo test-key-fingerprint; }
 
 
 class SecurityTests(unittest.TestCase):
+    def test_clean_conflicting_sshd_dropins_comments_duplicate_port_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = AccountSandbox(tmp)
+            main = box.root / 'etc/ssh/sshd_config'
+            main.write_text(f'Include {box.root}/etc/ssh/sshd_config.d/*.conf\nPort 22\nPort=22\nPort = 22\n')
+            dropin = box.root / 'etc/ssh/sshd_config.d/50-local.conf'
+            dropin.write_text('Port 22\nPort=22\nPort = 22\n')
+            result = box.run('_clean_conflicting_sshd_dropins')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for path in (main, dropin):
+                self.assertNotRegex(path.read_text(), r'(?m)^\s*Port(?:\s+|\s*=\s*)22')
+                self.assertEqual(path.read_text().count('[vpskit-disabled]'), 3)
+
+    def test_clean_conflicting_sshd_dropins_rejects_missing_or_match_shadowed_include(self):
+        for config in ('# Include omitted\n', 'Match User ops\nInclude /tmp/never/*.conf\n'):
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as tmp:
+                box = AccountSandbox(tmp)
+                (box.root / 'etc/ssh/sshd_config').write_text(config)
+                result = box.run('_clean_conflicting_sshd_dropins', check=False)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_check_ssh_effective_policy_rejects_unexpected_extra_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            box = AccountSandbox(tmp)
+            result = box.run("""
+effective=$'port 22222\\nport 2200\\nport 2201'
+actual=$(awk '$1 == "port" {print $2}' <<< "$effective" | sort -n -u | tr '\\n' ' ')
+expected=$(printf '%s\\n' 22222 2200 | sort -n -u | tr '\\n' ' ')
+[[ "$actual" == "$expected" ]]
+""", check=False)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_live_ssh_detection_merges_socket_and_ss_before_config_fallback(self):
         result = shell(r"""
 source lib/common.sh

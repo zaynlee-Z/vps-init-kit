@@ -46,7 +46,7 @@ PYTHON_FILES = (
     "live_inbound.py", "py_compat.py", "safe_paths.py",
     "shield_auth.py", "shield_broker.py", "shield_cli.py", "shield_collector.py",
     "shield_geo.py", "shield_http.py", "shield_lifecycle.py", "shield_qr.py", "shield_store.py",
-    "srv_admin_bind.py", "ssh_whitelist.py",
+    "srv_admin_bind.py", "ssh_whitelist.py", "host_fw_whitelist.py",
 )
 
 
@@ -155,8 +155,8 @@ def managed_file(path, data, owner):
 
 
 def proxy_group_config(group):
-    if group is not None and group != NPMPLUS_UID:
-        return f"[Service]\nSupplementaryGroups={group}\n"
+    if group is not None:
+        return f"[Service]\nSupplementaryGroups={group}\nRuntimeDirectoryMode=0750\n"
     return None
 
 
@@ -351,9 +351,9 @@ def collector_input_permissions(root, *, repair=False):
     npm = logs / "npmplus"
     try:
         with directory(absolute_parts(str(logs))) as parent, directory((npm.name,), parent=parent) as fd:
-            if os.fstat(fd).st_uid == NPMPLUS_UID:
+            if os.fstat(fd).st_uid == NPMPLUS_UID or (repair and os.fstat(fd).st_uid == 0):
                 metadata(parent, 0, grp.getgrnam("adm").gr_gid, 0o750, logs)
-                metadata(fd, NPMPLUS_UID, NPMPLUS_UID, 0o750, npm)
+                metadata(fd, NPMPLUS_UID, NPMPLUS_UID, 0o750, npm, accept_root=True)
                 for name in os.listdir(fd):
                     if MANAGED_NPM_LOG.fullmatch(name):
                         file_metadata(fd, name, NPMPLUS_UID, NPMPLUS_UID, 0o640, npm / name, accept_root=True)
