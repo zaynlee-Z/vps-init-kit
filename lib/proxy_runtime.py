@@ -194,6 +194,8 @@ def _validate_config(plan):
         if not re.fullmatch("[0-9]+", str(plan[key])):
             raise ValueError(f"invalid integer for {key}")
         plan[key] = int(plan[key])
+    if plan["swap_mb"] not in (1024, 2048):
+        raise ValueError("swap_mb only supports 1024 (1G) or 2048 (2G)")
     if not 1 <= plan["port_min"] < plan["port_max"] <= 65535:
         raise ValueError("expected 1 <= port_min < port_max <= 65535")
     plan["reality_sni"] = _hostname(plan["reality_sni"])

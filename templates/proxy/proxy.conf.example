@@ -26,7 +26,8 @@ PROXY_KOMARI_DISABLE_WEB_SSH="true"
 PROXY_KOMARI_IGNORE_CERT="false"
 
 # 时区留空沿用主机设置。Docker 镜像源可选 auto、official、cn。
-PROXY_SWAP_MB="512"
+# 仅支持 1024 (1G) 或 2048 (2G)，默认 1024 (1G)。
+PROXY_SWAP_MB="1024"
 PROXY_ENABLE_BBR="true"
 PROXY_TIMEZONE=""
 PROXY_DOCKER_MIRROR="auto"

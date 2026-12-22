@@ -189,7 +189,7 @@ class ConfigTests(ProxySandbox):
         result = self.cli("parse-config", "--config", proxy.TEMPLATES / "proxy.conf.example")
         plan = json.loads(result.stdout)
         self.assertEqual(plan, proxy.parse_config(proxy.TEMPLATES / "proxy.conf.example"))
-        self.assertEqual((plan["swap_mb"], plan["port_min"], plan["port_max"]), (512, 10000, 60000))
+        self.assertEqual((plan["swap_mb"], plan["port_min"], plan["port_max"]), (1024, 10000, 60000))
         self.assertEqual(plan["sui_image"], "docker.io/alireza7/s-ui:v1.6.11")
         self.assertEqual(plan["ssh_user"], "sshgate")
         self.assertTrue(plan["komari_disable_web_ssh"])
@@ -201,6 +201,15 @@ class ConfigTests(ProxySandbox):
                             ("ssh_allowlist", "sui_admin_allowlist", "reality_allowlist")))
         for key in (*SECRET_FIELDS, "komari_token"):
             self.assertNotIn(key, plan)
+
+    def test_swap_accepts_only_supported_1g_or_2g_values(self):
+        for value in (1024, 2048, "1024", "2048"):
+            with self.subTest(value=value):
+                self.assertEqual(proxy.parse_config(overrides={"swap_mb": value})["swap_mb"], int(value))
+        for value in (0, 512, 1536, 4096):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, r"swap_mb only supports 1024 \(1G\) or 2048 \(2G\)"):
+                proxy.parse_config(overrides={"swap_mb": value})
 
     def test_shared_config_rejects_secrets_and_shell_syntax_without_execution(self):
         for key in ("KOMARI_TOKEN", "SUI_ADMIN_PASSWORD", "REALITY_PRIVATE_KEY",
@@ -219,6 +228,112 @@ class ConfigTests(ProxySandbox):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 proxy.parse_config(self.file("proxy.conf", text))
         self.assertFalse((self.root / "sentinel").exists())
+
+    def test_interactive_init_config_writes_only_supported_swap_choices(self):
+        for choice, expected in (("1", "1024"), ("2G", "2048")):
+            with self.subTest(choice=choice):
+                result = self.shell(r'''
+NON_INTERACTIVE=false
+SWAP_CHOICE=''' + choice + r'''
+prompt_confirm() { return 0; }
+prompt_input() {
+    local answer=''
+    case "$1" in
+        防火墙*) answer=host-ufw ;;
+        Swap*) answer="$SWAP_CHOICE" ;;
+    esac
+    printf -v "$3" '%s' "$answer"
+}
+                _proxy_init_config "$T/etc/vpskit/proxy/config-$SWAP_CHOICE.conf"
+''')
+                self.assertIn(f'PROXY_SWAP_MB="{expected}"',
+                              (self.root / f"etc/vpskit/proxy/config-{choice}.conf").read_text())
+
+        result = self.shell(r'''
+NON_INTERACTIVE=false
+prompt_confirm() { return 0; }
+prompt_input() {
+    local answer=''
+    case "$1" in
+        防火墙*) answer=host-ufw ;;
+        Swap*) answer=512 ;;
+    esac
+    printf -v "$3" '%s' "$answer"
+}
+_proxy_init_config "$T/etc/vpskit/proxy/invalid.conf"
+''', ok=False)
+        self.assertFalse((self.root / "etc/vpskit/proxy/invalid.conf").exists())
+
+    def test_proxy_helpers_report_memory_and_preview_guard_mode(self):
+        result = self.shell(r'''
+VPSKIT_PROXY_RAM_MB=512
+[[ "$(_proxy_host_ram_mb)" == 512 ]]
+plan="$T/plan.json"
+python3 - "$plan" <<'PY'
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({
+    "firewall_mode": "host-ufw", "swap_mb": 1024,
+    "sui_image": "docker.io/alireza7/s-ui:v1.6.11", "komari_endpoint": "",
+    "ssh_allowlist": [], "sui_admin_allowlist": [], "reality_allowlist": [],
+    "caller_covered": False,
+}))
+PY
+_proxy_preview 198.51.100.7 deploy false < "$plan"
+_proxy_preview 198.51.100.7 deploy true < "$plan"
+''')
+        self.assertIn("独立 Host-Guard（含 Fail2ban）：跳过（最低配模式）", result.stdout)
+        self.assertIn("独立 Host-Guard（含 Fail2ban）：启用", result.stdout)
+        skipped = result.stdout.split("独立 Host-Guard（含 Fail2ban）：启用", 1)[0]
+        self.assertIn("排除组件：NPMplus、Shield、CPA、Fail2ban、CrowdSec", skipped)
+        self.assertIn("排除组件：NPMplus、Shield、CPA、CrowdSec", result.stdout.split("独立 Host-Guard（含 Fail2ban）：启用", 1)[1])
+
+    def test_interactive_apply_uses_selected_swap_and_enables_guard_in_one_shot(self):
+        result = self.shell(r'''
+NON_INTERACTIVE=false
+OS_TIER=1
+VPSKIT_PROXY_RAM_MB=1024
+CLI_PROXY_SKIP_SNI_CHECK=true
+host_profile() { printf 'uninitialized\n'; }
+cap_enabled() { return 1; }
+vpskit_load_capabilities() { :; }
+run_all_detections() { CURRENT_SSH_PORTS=(22); }
+backup_init_session() { :; }
+backup_register_target() { :; }
+run_module_clean() { record clean; }
+run_module_base() { [[ "$SWAP_SIZE_MB:$CLI_SWAP_MB" == 2048:2048 ]] || return 1; record base-2048; }
+run_module_docker() { record docker; }
+_proxy_security() { record security; }
+_proxy_firewall() { record firewall; }
+_proxy_deploy_sui() { record sui; }
+_proxy_komari() { :; }
+_proxy_mark() { :; }
+_proxy_check_existing_panel() { :; }
+_proxy_ssh_signature() { printf signature; }
+_proxy_backup() { record backup; }
+_proxy_wait_sui() { :; }
+proxy_verify_and_report() { record verify; }
+_host_manifest() { record manifest; mkdir -p "$T/etc/vpskit"; : > "$T/etc/vpskit/host.json"; }
+_proxy_enable_guard() { record guard; }
+firewall_detect_caller_ip() { printf '198.51.100.7'; }
+prompt_input() {
+    local answer=''
+    case "$1" in
+        Swap*) answer=2 ;;
+        部署模式*) answer=1 ;;
+        SSH*) answer=198.51.100.7 ;;
+        REALITY*) answer=any ;;
+    esac
+    printf -v "$3" '%s' "$answer"
+}
+prompt_confirm() { return 0; }
+prompt_confirm_yes() { return 0; }
+proxy_profile_apply
+''')
+        self.assertIn("检测到主机物理内存：1024 MB", result.stdout)
+        self.assertIn("1C1G 及以上）可按需开启独立 Host-Guard", result.stdout)
+        self.assertIn("base-2048", self.calls())
+        self.assertIn("guard", self.calls())
 
     def test_management_allowlists_reject_every_form_of_world_access(self):
         for field in ("ssh_allowlist", "sui_admin_allowlist"):
@@ -1042,8 +1157,8 @@ _check_ssh_effective_policy() { return 0; }
 _proxy_ssh_rules_current() { return 0; }
 run_module_clean() { record clean; log_info 'Offline clean step'; }
 run_module_base() {
-    [[ "$SWAP_SIZE_MB:$CLI_SWAP_MB" == 512:512 ]] || return 21
-    record base-512
+    [[ "$SWAP_SIZE_MB:$CLI_SWAP_MB" == 1024:1024 ]] || return 21
+    record base-1024
 }
 run_module_docker() { record docker; }
 run_module_security() {
@@ -1112,7 +1227,7 @@ proxy_profile_apply
     def test_fresh_deploy_order_and_successful_rerun_preserve_database_and_credentials(self):
         with official_sui_server() as (url, rows, saves, requests, errors):
             first = self.apply(url)
-            expected = ["root-pw-check", "clean", "base-512", "config_and_instance", "docker",
+            expected = ["root-pw-check", "clean", "base-1024", "config_and_instance", "docker",
                         "security-22-no-fail2ban", "firewall", "sui", "komari", "host.json", "backup", "verify"]
             self.assertEqual(self.events(), expected)
             self.assertEqual(host.resolve_host(self.root)["profile"], "proxy")
@@ -2257,8 +2372,8 @@ komari_status_kv() { unexpected komari_status_kv; }
 prompt_input() { unexpected prompt_input; }
 run_module_clean() { record clean; }
 run_module_base() {
-    [[ "$SWAP_SIZE_MB:$CLI_SWAP_MB" == 512:512 ]] || return 21
-    record base-512
+    [[ "$SWAP_SIZE_MB:$CLI_SWAP_MB" == 1024:1024 ]] || return 21
+    record base-1024
 }
 run_module_docker() { record docker; }
 _proxy_compose() { :; }
@@ -2314,7 +2429,7 @@ proxy_profile_apply
     def test_unattended_deploy_and_rerun_preserve_database_and_credentials(self):
         with official_sui_server() as (url, rows, saves, requests, errors):
             self.apply(url)
-            first_calls = ["clean", "base-512", "docker", "sui", "host.json", "backup", "verify"]
+            first_calls = ["clean", "base-1024", "docker", "sui", "host.json", "backup", "verify"]
             self.assertEqual(self.calls(), first_calls)
             original = self.assert_deployed_cloud_proxy()
             database = self.root / proxy.ARCHIVE_DB
@@ -2336,7 +2451,7 @@ proxy_profile_apply
     def test_unattended_deploy_resumes_after_sui_failure(self):
         with official_sui_server() as (url, _, saves, requests, errors):
             self.apply(url, fail_at="sui", ok=False)
-            first_calls = ["clean", "base-512", "docker", "sui"]
+            first_calls = ["clean", "base-1024", "docker", "sui"]
             self.assertEqual(self.calls(), first_calls)
             interrupted = self.state()
             self.assertEqual(interrupted["config"]["firewall_mode"], "cloud-sg")

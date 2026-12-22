@@ -157,6 +157,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
   --profile plan proxy | --profile apply proxy
                                               预览或部署临时代理 S-UI VLESS + REALITY + Vision
+                                              --swap-mb 仅接受 1024（1G）或 2048（2G）；交互式部署支持低配 Swap 选择和 Fail2ban/Host-Guard 内存建议
   --proxy <init-config|status|verify|report|sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall>
                                               生成配置、查看状态、核验或维护临时代理
                                               init-config 和 backup 可选输出路径，restore 接收备份路径
@@ -301,7 +302,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --ssh-logs                                查看 SSH 连接、拒绝探测与 su/sudo 日志
   --permit-root <prohibit-password|no>      Root SSH 登录策略 (默认: ${PERMIT_ROOT_LOGIN})
   --timezone <TZ>                           按需修改系统时区（默认不改，保留系统当前默认时区）
-  --swap-mb <MB>                            强制指定要创建的 Swap 大小 (单位 MB，0 表示不创建)
+  --swap-mb <MB>                            代理仅接受 1024（1G）或 2048（2G）的 Swap 大小
   --docker-mirror <auto|official|cn>        Docker 软件源模式 (默认: auto 自动探测国内外)
   --komari-endpoint <https://...>           Komari 主控面板地址（传入后自动部署 Komari Zig Agent）
   --komari-token <TOKEN>                    Komari 节点鉴权 Token

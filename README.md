@@ -148,7 +148,7 @@ sudo vpskit --stacks enable 06-filebrowser
 
 本分支 `feat/proxy-quick-deploy` 是副机专属独立分支，使用 `git clone -b feat/proxy-quick-deploy --single-branch` 拉取，切勿合入 `main`。
 
-适用于 Debian 12（2C2G）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 512 MB Swap，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，默认不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec；可选开启下述独立 Host-Guard。
+适用于 Debian 12（1C1G 及以上）等 Tier 1 临时 VPS，用于代理、线路和 IP 质量测试。该模式复用 `01-clean`、`02-base`（默认 1G Swap，交互式可选 1G/2G，保留已有 Swap）、`03-docker`、`04-security`（保留 SSH 22 端口、仅密钥登录、管理员白名单及 180 秒确认超时回滚）、`05-firewall`（IPv4/IPv6 UFW 和 `DOCKER-USER`）及可选的 `06-komari` Zig Agent。部署固定版本 `docker.io/alireza7/s-ui:v1.6.11` 和 VLESS + REALITY + Vision，默认不安装 NPMplus、Shield、CPA、Fail2ban 或 CrowdSec；首次交互部署会按物理内存提示 Host-Guard 取舍，低于 768 MB 建议关闭，1C1G 及以上可按需开启独立 Host-Guard（含 Fail2ban）。
 
 新部署默认使用 **18475/tcp** 作为 REALITY 端口，多台临时 VPS 可共用同一云安全组模板，无需开放大范围端口；S-UI 面板端口仍随机生成。如果默认端口已被占用，REALITY 端口会改用随机可用端口。
 

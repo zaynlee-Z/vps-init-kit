@@ -4,6 +4,22 @@ _proxy_rt() {
     PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/proxy_runtime.py" "$@"
 }
 
+_proxy_normalize_swap_choice() {
+    case "${1:-}" in
+        1|1g|1G|1024) printf '1024\n' ;;
+        2|2g|2G|2048) printf '2048\n' ;;
+        *) log_err "Swap 仅支持 1/1G/1024（1024 MB）或 2/2G/2048（2048 MB）。"; return 1 ;;
+    esac
+}
+
+_proxy_host_ram_mb() {
+    if [[ "${VPSKIT_PROXY_RAM_MB:-}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$VPSKIT_PROXY_RAM_MB"
+        return 0
+    fi
+    awk '/^MemTotal:[[:space:]]+[0-9]+[[:space:]]+kB/ {print int($2 / 1024); exit}' /proc/meminfo
+}
+
 proxy_is_configured() {
     local root="${VPSKIT_HOST_ROOT:-/}"
     [[ -f "${root%/}/etc/vpskit/proxy/instance.json" || "${VPSKIT_HOST_PROFILE:-}" == proxy ]]
@@ -176,15 +192,20 @@ print(str(json.load(sys.stdin)["capabilities"]["host_guard"]).lower())
 }
 
 _proxy_preview() {
+    local caller="${1:-}" mode="${2:-deploy}" want_guard="${3:-false}"
     "${VPSKIT_PYTHON:-python3}" -c '
 import json, sys
 p = json.load(sys.stdin)
+want_guard = len(sys.argv) > 3 and sys.argv[3].lower() == "true"
+guard_line = "  独立 Host-Guard（含 Fail2ban）：启用" if want_guard else "  独立 Host-Guard（含 Fail2ban）：跳过（最低配模式）"
+excluded = "NPMplus、Shield、CPA、CrowdSec" if want_guard else "NPMplus、Shield、CPA、Fail2ban、CrowdSec"
 if p.get("firewall_mode") == "cloud-sg":
     print("代理部署计划（cloud-sg 云安全组一步到底模式）")
     print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ 03-docker" % p["swap_mb"])
     print("  跳过 04-security（不改动本机 SSH）与 05-firewall（不启用本机 UFW / DOCKER-USER）")
     print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
-    print("  排除组件：NPMplus、Shield、CPA、Fail2ban、CrowdSec")
+    print(guard_line)
+    print("  排除组件：" + excluded)
     print("  云安全组：请直接在云厂商控制台控制 TCP 22、交付报告中的 S-UI 面板端口与 REALITY 端口；Komari 仅需出站。")
     sys.exit(0)
 if sys.argv[2] == "sync":
@@ -194,7 +215,8 @@ else:
     print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ 03-docker" % p["swap_mb"])
     print("  04-security（22/tcp，仅密钥）→ 05-firewall（IPv4/IPv6 UFW 与 DOCKER-USER）")
     print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
-    print("  排除组件：NPMplus、Shield、CPA、Fail2ban、CrowdSec")
+    print(guard_line)
+    print("  排除组件：" + excluded)
 for label, key in (("SSH", "ssh_allowlist"), ("S-UI", "sui_admin_allowlist"), ("REALITY", "reality_allowlist")):
     print(" ", label, "允许来源", ", ".join(p[key]) or "无公网来源")
 if sys.argv[1]:
@@ -202,7 +224,7 @@ if sys.argv[1]:
 print("  caller_covered:", str(p["caller_covered"]).lower(), "" if sys.argv[1] else "（当前 SSH 来源未知）")
 print("  云安全组：保留救援会话，先放行可信来源到 22/tcp，再同步双栈 UFW；")
 print("  按交付报告放行面板和 REALITY 端口，外部实测通过后再移除旧规则。")
-' "$1" "${2:-deploy}"
+' "$caller" "$mode" "$want_guard"
 }
 
 proxy_profile_plan() (
@@ -422,6 +444,14 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
     trap 'rm -rf -- "$work"' EXIT
     plan="$work/plan"
     _proxy_parse > "$plan" || return 1
+    if [[ "${NON_INTERACTIVE:-false}" != true && -z "${CLI_SWAP_MB:-}" &&
+          -z "${CLI_PROXY_CONFIG:-}" && ! -f "$state/instance.json" ]]; then
+        local swap_choice normalized_swap
+        prompt_input "Swap 大小 [1] 1G (1024 MB，最低配默认) / [2] 2G (2048 MB)" "1" swap_choice || return 1
+        normalized_swap="$(_proxy_normalize_swap_choice "$swap_choice")" || return 1
+        CLI_SWAP_MB="$normalized_swap"
+        _proxy_parse > "$plan" || return 1
+    fi
     if [[ "${NON_INTERACTIVE:-false}" != true && -z "${CLI_PROXY_FIREWALL_MODE:-}" &&
           -z "${CLI_PROXY_CONFIG:-}" && ! -f "$state/instance.json" ]]; then
         local mode_choice=""
@@ -436,6 +466,19 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
     fi
     fw_mode="$(_proxy_firewall_mode "$plan")" || return 1
     if [[ "${NON_INTERACTIVE:-false}" != true ]]; then
+        if [[ "$want_guard" != true && ! -f "$state/instance.json" ]]; then
+            local ram_mb
+            ram_mb="$(_proxy_host_ram_mb)"
+            printf '检测到主机物理内存：%s MB\n' "${ram_mb:-未知}"
+            if [[ "${ram_mb:-0}" =~ ^[0-9]+$ ]] && (( ram_mb < 768 )); then
+                printf '%s\n' '低于 768 MB（如 512M 机型）建议保持最低配模式（不开启 Fail2ban / Host-Guard），避免内存吃紧；推荐配合 cloud-sg 云安全组。'
+            else
+                printf '%s\n' '>= 768 MB（如 1C1G 及以上）可按需开启独立 Host-Guard（含 nftables + Fail2ban 防爆破/防扫段，无 Web 面板，常驻额外占用约 30~60 MB）。'
+            fi
+            if prompt_confirm "是否同时开启独立 Host-Guard（含 Fail2ban，无 Web 面板）？" n; then
+                want_guard=true
+            fi
+        fi
         local CLI_SSH_ALLOWLIST="${CLI_SSH_ALLOWLIST:-}" CLI_REALITY_ALLOWLIST="${CLI_REALITY_ALLOWLIST:-}"
         local CLI_KOMARI_ENDPOINT="${CLI_KOMARI_ENDPOINT:-}"
         if [[ "$fw_mode" == host-ufw ]]; then
@@ -454,7 +497,7 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
             fi
         fi
         _proxy_parse > "$plan" || return 1
-        _proxy_preview "$(firewall_detect_caller_ip)" < "$plan" || return 1
+        _proxy_preview "$(firewall_detect_caller_ip)" deploy "$want_guard" < "$plan" || return 1
         prompt_confirm_yes "执行代理部署或恢复未完成步骤" || return 1
     fi
     if [[ "$fw_mode" != cloud-sg ]]; then
@@ -574,6 +617,7 @@ _proxy_init_config() (
     trap 'rm -rf -- "$stage"' EXIT
     cp -- "$VPSKIT_ROOT/templates/proxy/proxy.conf.example" "$stage/config" || return 1
     local config_mode="${CLI_PROXY_FIREWALL_MODE:-host-ufw}"
+    local swap_choice normalized_swap
     if [[ -n "${CLI_PROXY_FIREWALL_MODE:-}" ]]; then
         fields+=(PROXY_FIREWALL_MODE); values+=("$config_mode")
     fi
@@ -586,6 +630,9 @@ _proxy_init_config() (
             *) log_err "防火墙与 SSH 模式仅接受 host-ufw 或 cloud-sg。"; return 1 ;;
         esac
         fields+=(PROXY_FIREWALL_MODE); values+=("$config_mode")
+        prompt_input "Swap 大小 [1] 1G (1024 MB) / [2] 2G (2048 MB)" "1" swap_choice || return 1
+        normalized_swap="$(_proxy_normalize_swap_choice "$swap_choice")" || return 1
+        fields+=(PROXY_SWAP_MB); values+=("$normalized_swap")
         mapfile -t questions <<'FIELDS'
 PROXY_SSH_ALLOWLIST SSH 白名单
 PROXY_SUI_ADMIN_ALLOWLIST S-UI 管理白名单
