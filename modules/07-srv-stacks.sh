@@ -1542,15 +1542,22 @@ srv_stacks_menu() {
     done
 }
 
+srv_sui_sni_menu() {
+    require_root
+    PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/sui_sni.py" --interactive
+}
+
 # 主菜单 [6]: 容器与服务
 srv_services_menu() {
     require_root
-    local npm=true cpa=true komari=true
+    local npm=true cpa=true komari=true sui=false
     if declare -F stack_enabled >/dev/null; then
         stack_enabled 01-npmplus || npm=false
         stack_enabled 03-cpa || cpa=false
         cap_enabled komari_agent || cap_enabled komari_server || komari=false
+        stack_enabled 02-s-ui && sui=true
     fi
+    [[ -f "$SRV_ROOT/data/s-ui/db/s-ui.db" || -f "/usr/local/s-ui/db/s-ui.db" ]] && sui=true
     while true; do
         ui_screen_header "主菜单 > 容器与服务" \
             "管理容器和当前模式已启用的服务。"
@@ -1559,6 +1566,7 @@ srv_services_menu() {
         [[ "$cpa" == true ]] && printf '  %b[3]%b CPA 插件同步校验与镜像升级\n' "$C_CYAN" "$C_RESET"
         if cap_enabled srv; then echo "  [5] 业务栈清单、预览、启用与停用"; fi
         [[ "$komari" == true ]] && printf '  %b[4]%b Komari 探针管理\n' "$C_YELLOW" "$C_RESET"
+        [[ "$sui" == true ]] && printf '  %b[6]%b s-ui Reality 伪装域名探测与切换\n' "$C_CYAN" "$C_RESET"
         printf '  %b[0]%b 返回主菜单\n' "$C_RED" "$C_RESET"
         echo ""
         local s_choice=""
@@ -1573,6 +1581,7 @@ srv_services_menu() {
             3) srv_cpa_sync_plugins || true ;;
             4) run_module_komari || true ;;
             5) if cap_enabled srv; then srv_stacks_menu; return; fi ;;
+            6) if [[ "$sui" == true ]]; then srv_sui_sni_menu || true; fi ;;
             0|q|Q) return 0 ;;
             *) log_warn "无效选项: ${s_choice}" ;;
         esac

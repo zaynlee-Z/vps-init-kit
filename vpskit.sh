@@ -127,6 +127,7 @@ CLI_LIVE_DENY_ONLY="false"
 CLI_LIVE_WHITELIST_ONLY="false"
 CLI_LIVE_RAW="false"
 CLI_LIVE_NO_COLOR="false"
+CLI_SUI_ARGS=()
 
 show_help() {
     cat <<EOF
@@ -231,6 +232,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               从网卡与 ports.env 生成 edge.json，可跳过 systemd 单元安装
                                               两个 --root 入口均读取 DIR 下的能力声明，未声明时沿用 Legacy（含 Shield）
   --cpa-plugins [--pull]                    校验 SHA-256、文件名与 ELF 架构，整批发布 03-cpa 插件与归档器（--pull 同步拉取重建最新 cpa 镜像）
+  --sui-sni [--status|--probe|--set <domain>|--rollback] [--tls <name>] [--domains <a,b>] [--no-probe] [--no-subboost] [--yes]
+                                              探测并切换 s-ui Reality SNI，支持独立运行、备份与回滚
   -m, --module <name>                       单独运行指定模块:
                                               clean | base | docker | security | firewall | komari | srv | edge | notify | status | audit
   --bans                                    封禁雷达：查看当前被封禁 IP、具体触发的网站域名与拦截原因分析
@@ -308,7 +311,7 @@ parse_args() {
     local prune_requested=false action_count=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --profile|--capabilities|--all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
+            --profile|--capabilities|--all|--init-srv|--backup-srv|--restore-srv|--bans|--unban|--npm-reset-pw|--npm-repair|--npm-fix|--live|--live-inbound|--watch-inbound|--cpa-plugins|--cpa-sync-plugins|--sui-sni|--audit|-m|--module|--allow-docker-port|--deny-docker-port|--list-backups|--rollback|--install-cli|--self-update|--passwd-root|--passwd-ssh-user|--rename-ssh-user|--ssh-user-manage|--ssh-rollback|--ssh-logs|--prune-backups)
                 action_count=$((action_count + 1)) ;;
         esac
         case "$1" in
@@ -461,6 +464,12 @@ parse_args() {
             --cpa-plugins|--cpa-sync-plugins)
                 ACTION_MODE="cpa-plugins"
                 shift
+                ;;
+            --sui-sni)
+                ACTION_MODE="sui-sni"
+                shift
+                CLI_SUI_ARGS=("$@")
+                break
                 ;;
             --pull)
                 CLI_CPA_PULL="true"
@@ -1258,6 +1267,18 @@ main() {
         cpa-plugins)
             require_root
             srv_cpa_sync_plugins
+            ;;
+        sui-sni)
+            trap - ERR
+            local sui_sni_help=false sui_sni_arg
+            for sui_sni_arg in "${CLI_SUI_ARGS[@]}"; do
+                if [[ "$sui_sni_arg" == "--help" || "$sui_sni_arg" == "-h" ]]; then
+                    sui_sni_help=true
+                    break
+                fi
+            done
+            [[ "$sui_sni_help" == true ]] || require_root
+            PYTHONDONTWRITEBYTECODE=1 "${VPSKIT_PYTHON:-python3}" "${VPSKIT_ROOT}/lib/sui_sni.py" "${CLI_SUI_ARGS[@]}"
             ;;
         backup-srv)
             require_root
