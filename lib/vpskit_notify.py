@@ -9,14 +9,12 @@ from __future__ import annotations
 
 import argparse
 import copy
-import email.message
 import ipaddress
 import json
 import os
 import re
 import shutil
 import shlex
-import smtplib
 import socket
 import ssl
 import stat
@@ -53,17 +51,13 @@ CORE_UNITS = (
     "vpskit-shield.service", "vpskit-shield-broker.socket",
 )
 DEFAULT_CONFIG: dict[str, Any] = {
-    "schema_version": 1,
+    "schema_version": 2,
     "enabled": False,
     "host_label": "",
     "cooldown_minutes": 360,
     "send_recovery": True,
     "channels": {
-        "smtp": {"enabled": False, "mode": "local-relay", "host": "127.0.0.1", "port": 0,
-                 "security": "none", "username": "", "password": "", "from_addr": "", "to_addrs": []},
-        "telegram": {"enabled": False, "bot_token": "", "chat_id": "", "api_base": "https://api.telegram.org"},
-        "bark": {"enabled": False, "server_url": "", "group": "vps-init-kit"},
-        "webhook": {"enabled": False, "url": "", "headers": {}},
+        "webhook": {"enabled": False, "url": "", "token": "", "headers": {}},
     },
     "patrol": {"enabled": True, "interval_minutes": 15, "disk_threshold_pct": 85,
                "mem_available_min_pct": 10, "swap_threshold_pct": 85, "mem_hard_used_pct": 92,
@@ -97,6 +91,16 @@ def iso(ts: float | None = None) -> str:
 def redact_text(value: Any) -> str:
     text = str(value)
     text = SECRET_URL_RE.sub(r"\1:[REDACTED]@", text)
+    def _safe_url(match: re.Match[str]) -> str:
+        raw = match.group(0).rstrip(".,;)")
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            if parsed.scheme and parsed.netloc:
+                return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], "/[REDACTED]", "", ""))
+        except ValueError:
+            pass
+        return "[REDACTED]"
+    text = re.sub(r"(?i)https?://[^\s,;]+", _safe_url, text)
     text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(password|token|secret|api[_-]?key)\s*[=:]\s*([^\s,;]+)", r"\1=[REDACTED]", text)
     return text
@@ -175,6 +179,10 @@ def load_config(root: Path) -> dict[str, Any]:
     cfg = _load_json(config_path(root), DEFAULT_CONFIG)
     merged = copy.deepcopy(DEFAULT_CONFIG)
     _deep_merge(merged, cfg if isinstance(cfg, dict) else {})
+    channels = merged.setdefault("channels", {})
+    webhook = channels.get("webhook", {}) if isinstance(channels.get("webhook", {}), dict) else {}
+    merged["channels"] = {"webhook": webhook}
+    merged["schema_version"] = 2
     return merged
 
 
@@ -333,7 +341,6 @@ class Notifier:
         self.run_cmd = kwargs.get("run_cmd", self.deps.run_cmd or _default_run_cmd)
         self.tcp_probe = kwargs.get("tcp_probe", self.deps.tcp_probe or _default_tcp_probe)
         self.http_request = kwargs.get("http_request", self.deps.http_request or _default_http_request)
-        self.smtp_send = kwargs.get("smtp_send", self.deps.smtp_send or self._smtp_default)
         self.warp_probe = kwargs.get("warp_probe", self.deps.warp_probe or self._warp_default)
         self.disk_usage_fn = kwargs.get("disk_usage_fn", self.deps.disk_usage_fn or _default_disk)
         self.meminfo_fn = kwargs.get("meminfo_fn", self.deps.meminfo_fn or _default_meminfo)
@@ -353,78 +360,38 @@ class Notifier:
     def _channel_enabled(self, name: str) -> bool:
         return bool(self.config.get("channels", {}).get(name, {}).get("enabled"))
 
-    def _smtp_default(self, **kwargs: Any) -> None:
-        cfg = kwargs["config"]
-        host, port = cfg.get("host", "127.0.0.1"), int(cfg.get("port") or 0)
-        security = cfg.get("security", "none")
-        msg = kwargs["message"]
-        if security == "ssl":
-            client = smtplib.SMTP_SSL(host, port or 465, timeout=10)
-        else:
-            client = smtplib.SMTP(host, port or 25, timeout=10)
-        with client:
-            if security == "starttls":
-                client.starttls(context=ssl.create_default_context())
-            if cfg.get("username"):
-                client.login(cfg["username"], cfg.get("password", ""))
-            client.send_message(msg)
-
-    def _send_smtp(self, subject: str, body: str) -> None:
-        cfg = copy.deepcopy(self.config["channels"]["smtp"])
-        if cfg.get("mode") == "local-relay" and not cfg.get("port"):
-            raw = self._ports().get("SMTP_RELAY_LOCAL_PORT", "")
-            try:
-                cfg["port"] = int(raw)
-            except ValueError:
-                cfg["port"] = 0
-            cfg["port"] = cfg["port"] or 25
-        msg = email.message.EmailMessage()
-        msg["Subject"] = redact_text(subject)
-        msg["From"] = cfg.get("from_addr") or "vpskit@localhost"
-        recipients = cfg.get("to_addrs") or []
-        if isinstance(recipients, str):
-            recipients = [recipients]
-        msg["To"] = ", ".join(recipients)
-        msg.set_content(redact_text(body))
-        self.smtp_send(config=cfg, message=msg, timeout=10)
-
     def _send_http_json(self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
         self.http_request(url, method="POST", data=payload, headers={"Content-Type": "application/json", **(headers or {})}, timeout=10)
 
     def send(self, subject: str, body: str, *, severity: str = "warning", keys: Iterable[str] = ()) -> list[dict[str, str]]:
-        errors: list[dict[str, str]] = []
-        channels = self.config.get("channels", {})
-        for name in ("smtp", "telegram", "bark", "webhook"):
-            cfg = channels.get(name, {})
-            if not cfg.get("enabled"):
-                continue
-            try:
-                if name == "smtp":
-                    self._send_smtp(subject, body)
-                elif name == "telegram":
-                    token, chat = cfg.get("bot_token", ""), cfg.get("chat_id", "")
-                    if not token or not chat:
-                        raise ValueError("telegram is missing configuration")
-                    base = str(cfg.get("api_base", "https://api.telegram.org")).rstrip("/")
-                    self._send_http_json(f"{base}/bot{token}/sendMessage", {"chat_id": chat, "text": redact_text(f"{subject}\n{body}")})
-                elif name == "bark":
-                    url = str(cfg.get("server_url", "")).rstrip("/")
-                    if not url:
-                        raise ValueError("bark is missing configuration")
-                    key = str(cfg.get("key", ""))
-                    if key and key not in urllib.parse.urlsplit(url).path.strip("/").split("/"):
-                        url += "/" + key
-                    self._send_http_json(url, {"title": redact_text(subject), "body": redact_text(body), "group": cfg.get("group", "vps-init-kit")})
-                else:
-                    url = cfg.get("url", "")
-                    if not url:
-                        raise ValueError("webhook is missing configuration")
-                    host_label = self.config.get("host_label") or (socket.gethostname() if self.root == Path("/") else self.root.name)
-                    self._send_http_json(url, {"host": host_label, "severity": severity,
-                                               "title": redact_text(subject), "body": redact_text(body), "timestamp": iso(self.now_fn()), "keys": list(keys)}, cfg.get("headers") or {})
-            except Exception as exc:  # isolate channel failures
-                errors.append({"channel": name, "error": redact_text(exc)})
-        return errors
+        cfg = self.config.get("channels", {}).get("webhook", {})
+        if not cfg.get("enabled"):
+            return []
+        try:
+            url = str(cfg.get("url", "")).strip()
+            parsed = urllib.parse.urlsplit(url)
+            if not url or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("webhook URL must use http:// or https://")
+            headers = {"Content-Type": "application/json"}
+            headers.update(cfg.get("headers") or {})
+            if cfg.get("token") and not any(str(key).lower() == "authorization" for key in headers):
+                headers["Authorization"] = f"Bearer {cfg['token']}"
+            host_label = self.config.get("host_label") or (socket.gethostname() if self.root == Path("/") else self.root.name)
+            tag_list = list(keys)
+            payload = {
+                "source": "vpskit",
+                "host": host_label,
+                "severity": severity,
+                "title": redact_text(subject),
+                "body": redact_text(body),
+                "timestamp": iso(self.now_fn()),
+                "tags": tag_list,
+                "keys": tag_list,
+            }
+            self._send_http_json(url, payload, headers)
+        except Exception as exc:
+            return [{"channel": "webhook", "error": redact_text(exc)}]
+        return []
 
     def _default_warp_probe(self, **_: Any) -> bool:
         kwargs = _
@@ -543,14 +510,14 @@ class Notifier:
         if ( _result_ok(enabled) or enabled_text in {"enabled", "enabled-runtime", "static", "indirect", "generated"}) and not _result_ok(result):
             findings.append(AlertItem("security.fail2ban_down", "critical", "security", "Fail2ban is inactive", "structural security service failure"))
         ports = self._ports()
-        for service in ("WARP", "SUBBOOST", "SMTP_RELAY"):
+        for service in ("WARP", "SUBBOOST"):
             port = ports.get(f"{service}_PORT") or ports.get(f"{service}_LOCAL_PORT")
             exposed = False
             if port:
                 ss = self.run_cmd("ss", "-ltn")
                 text = _result_text(ss)
                 exposed = _result_ok(ss) and (f"0.0.0.0:{port}" in text or f":::{port}" in text)
-            docker_name = {"WARP": "warp", "SUBBOOST": "subboost", "SMTP_RELAY": "smtp-relay"}[service]
+            docker_name = {"WARP": "warp", "SUBBOOST": "subboost"}[service]
             docker = self.run_cmd("docker", "port", docker_name)
             docker_text = _result_text(docker)
             exposed = exposed or (_result_ok(docker) and ("0.0.0.0:" in docker_text or ":::" in docker_text))
@@ -748,7 +715,8 @@ class Notifier:
             if recovered and self.config.get("send_recovery", True):
                 parts.append("Recovered: " + ", ".join(str(item.get("title", item.get("key", ""))) for item in recovered))
             label = self.config.get("host_label") or (socket.gethostname() if self.root == Path("/") else self.root.name)
-            sent_errors = self.send(f"vpskit patrol ({label})", "\n".join(parts), keys=[item.key for item in fresh])
+            severity = "critical" if any(item.severity == "critical" for item in fresh) else "warning" if fresh else "info"
+            sent_errors = self.send(f"vpskit patrol ({label})", "\n".join(parts), severity=severity, keys=[item.key for item in fresh])
         if fresh or recovered:
             self.state.setdefault("history", []).append({"timestamp": iso(now), "alerts": [x.public() for x in fresh], "recovered": recovered})
         if not dry_run:
@@ -867,6 +835,13 @@ def audit(root: Path) -> dict[str, Any]:
     except Exception:
         checks["cloudflare_downgraded"] = False
     checks["warnings"] = ["Cloudflare DNS is currently downgraded"] if checks["cloudflare_downgraded"] else []
+    try:
+        cfg = load_config(root)
+        webhook = cfg.get("channels", {}).get("webhook", {})
+        if cfg.get("enabled") and (not webhook.get("enabled") or not str(webhook.get("url", "")).strip()):
+            checks["warnings"].append("Notifications are enabled but webhook is not configured")
+    except Exception as exc:
+        checks["warnings"].append(redact_text(exc))
     return checks
 
 
@@ -892,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-config")
     status = sub.add_parser("status"); status.add_argument("--json", action="store_true")
-    test = sub.add_parser("test"); test.add_argument("--channel", choices=("smtp", "telegram", "bark", "webhook"))
+    test = sub.add_parser("test"); test.add_argument("--channel", choices=("webhook",), default="webhook")
     patrol = sub.add_parser("patrol"); patrol.add_argument("--dry-run", action="store_true"); patrol.add_argument("--json", action="store_true")
     vpn = sub.add_parser("vpn-check"); vpn.add_argument("--no-action", action="store_true"); vpn.add_argument("--json", action="store_true")
     restore = sub.add_parser("vpn-restore"); restore.add_argument("--json", action="store_true")
@@ -926,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.json: _json_print(value)
         else: print(json.dumps(redact(value), ensure_ascii=False, indent=2))
     elif args.command == "test":
-        channels = [args.channel] if args.channel else [name for name in notifier.config.get("channels", {}) if notifier._channel_enabled(name)]
+        channels = [args.channel]
         if not channels:
             _json_print({"channels": [], "errors": [{"error": "no notification channel is enabled"}]})
             return 1

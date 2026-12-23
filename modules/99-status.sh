@@ -419,17 +419,6 @@ except (OSError, RuntimeError, ValueError) as exc:
                 fi
             fi
 
-            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smtp-relay'; then
-                local smtp_ports smtp_nets
-                smtp_ports="$(docker port smtp-relay 2>/dev/null || true)"
-                smtp_nets="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' smtp-relay 2>/dev/null || true)"
-                if grep -q '0\.0\.0\.0:\|:::' <<< "$smtp_ports" || ! grep -qw 'net_core' <<< "$smtp_nets"; then
-                    _audit_fail "10-smtp-relay 端口或网络边界不安全 (ports=${smtp_ports:-none}, nets=${smtp_nets:-none})！"
-                else
-                    _audit_pass "10-smtp-relay 严格绑定本地回环并接入 net_core，零公网暴露"
-                fi
-            fi
-
             local sb_internal
             for sb_internal in subboost-db subboost-cron; do
                 if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$sb_internal"; then

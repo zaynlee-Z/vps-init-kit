@@ -534,7 +534,7 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("$http_x_forwarded_for", s)
             self.assertNotIn("ordinary.conf", s)
             self.assertIn("$vpskit_peer", s)
-        self.assertEqual(len(list((REPO / "templates/srv/stacks").glob("*/compose.yaml"))), 11)
+        self.assertEqual(len(list((REPO / "templates/srv/stacks").glob("*/compose.yaml"))), 10)
         custom = dict(self.c, status_sites=["kom"], api_sites=["api", "api2.example.org"])
         p.config(custom)
         custom_http = rt.base_http(

@@ -23,7 +23,7 @@ class NotifyTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_cli_test_requires_channel(self):
+    def test_cli_test_defaults_to_webhook(self):
         result = subprocess.run(
             [sys.executable, str(ROOT / "lib/vpskit_notify.py"), "--root", str(self.root), "init-config"],
             check=True, capture_output=True, text=True,
@@ -33,7 +33,7 @@ class NotifyTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(json.loads(result.stdout)["channels"], [])
+        self.assertEqual(json.loads(result.stdout)["channels"], ["webhook"])
 
     def test_default_patrol_vpn_intervals_and_timer_jitter(self):
         self.assertEqual(notify.DEFAULT_CONFIG["patrol"]["interval_minutes"], 15)
@@ -48,7 +48,7 @@ class NotifyTests(unittest.TestCase):
         release = self.root / "os-release"
         release.write_text("ID=debian\nVERSION_ID=13\n")
         result = subprocess.run(
-            ["bash", str(ROOT / "vpskit.sh"), "--stacks", "add", "10-smtp-relay"],
+            ["bash", str(ROOT / "vpskit.sh"), "--stacks", "add", "08-warp"],
             env={
                 **os.environ,
                 "VPSKIT_HOST_ROOT": str(self.root),
@@ -66,18 +66,10 @@ class NotifyTests(unittest.TestCase):
         self.assertIn("--profile", output)
         self.assertNotIn("执行在行号", output)
 
-    def test_smtp_relay_template_registry_and_audit_invariants(self):
-        compose = (ROOT / "templates/srv/stacks/10-smtp-relay/compose.yaml").read_text()
-        self.assertIn("boky/postfix:latest", compose)
-        self.assertIn('127.0.0.1:${SMTP_RELAY_LOCAL_PORT}:25/tcp', compose)
-        self.assertIn("no-new-privileges:true", compose)
-        self.assertIn("net_core", compose)
-        self.assertIn("10-smtp-relay", stack_registry.STACKS)
-        self.assertIn("smtp_vaultwarden", stack_registry.INTEGRATIONS)
-        self.assertNotIn("SMTP_RELAY_LOCAL_PORT", srv_restore.REQUIRED_PORTS)
-        status = (ROOT / "modules/99-status.sh").read_text()
-        self.assertIn("10-smtp-relay 端口或网络边界不安全", status)
-        self.assertIn("0\\.0\\.0\\.0:", status)
+    def test_smtp_relay_stack_removed(self):
+        self.assertNotIn("10-smtp-relay", stack_registry.STACKS)
+        self.assertNotIn("smtp_vaultwarden", stack_registry.INTEGRATIONS)
+        self.assertFalse((ROOT / "templates/srv/stacks/10-smtp-relay").exists())
 
     def test_cidr_whitelist_and_hook_refresh(self):
         (self.root / "srv/ops").mkdir(parents=True)
@@ -127,34 +119,41 @@ class NotifyTests(unittest.TestCase):
             self.assertNotIn(secret, rendered)
         self.assertIn("[REDACTED]", rendered)
 
-    def test_local_relay_port_is_discovered_from_ports_env(self):
-        ports = self.root / "srv/ops/ports.env"
-        ports.parent.mkdir(parents=True)
-        ports.write_text('SMTP_RELAY_LOCAL_PORT="21025"\n')
+    def test_webhook_delivery_and_legacy_config_migration(self):
+        path = self.root / "etc/vpskit/notify.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"enabled": True, "channels": {"smtp": {"password": "secret"}, "telegram": {"bot_token": "tg"}, "bark": {"server_url": "https://bark.example/key"}, "webhook": {"enabled": True, "url": "http://127.0.0.1:18080/v1/notify", "token": "bearer-secret"}}, "vpn": {"enabled": True}, "ssh_login": {"enabled": True}, "patrol": {"interval_minutes": 15}}))
         cfg = notify.load_config(self.root)
-        cfg["channels"]["smtp"].update(enabled=True, mode="local-relay", to_addrs=["ops@example.test"])
-        captured = {}
-        def send(**kwargs):
-            captured.update(kwargs["config"])
-        notifier = notify.Notifier(self.root, config=cfg, smtp_send=send)
-        notifier._send_smtp("subject", "body")
-        self.assertEqual(captured["port"], 21025)
-        self.assertEqual(captured["host"], "127.0.0.1")
-
-    def test_channel_failures_are_isolated(self):
-        cfg = notify.load_config(self.root)
-        cfg["channels"]["smtp"].update(enabled=True, to_addrs=["ops@example.test"])
-        cfg["channels"]["telegram"].update(enabled=True, bot_token="token", chat_id="chat")
+        self.assertEqual(set(cfg["channels"]), {"webhook"})
+        self.assertTrue(cfg["vpn"]["enabled"])
         calls = []
-        def smtp(**_):
-            raise RuntimeError("password=smtp-secret")
-        def http(url, **kwargs):
-            calls.append(url)
-            return 200, b"{}"
-        errors = notify.Notifier(self.root, config=cfg, smtp_send=smtp, http_request=http).send("s", "b")
-        self.assertEqual(calls, ["https://api.telegram.org/bottoken/sendMessage"])
-        self.assertEqual(errors[0]["channel"], "smtp")
-        self.assertNotIn("secret", json.dumps(errors))
+        def http(url, **kwargs): calls.append((url, kwargs)); return 200, b"{}"
+        errors = notify.Notifier(self.root, config=cfg, http_request=http).send("subject", "body", severity="critical", keys=["k"])
+        self.assertEqual(errors, [])
+        url, kwargs = calls[0]
+        self.assertEqual(url, "http://127.0.0.1:18080/v1/notify")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer bearer-secret")
+        self.assertEqual(kwargs["data"]["source"], "vpskit")
+        self.assertEqual(kwargs["data"]["severity"], "critical")
+        self.assertEqual(kwargs["data"]["tags"], ["k"])
+
+    def test_patrol_assigns_critical_warning_and_recovery_info_severity(self):
+        cfg = notify.load_config(self.root)
+        cfg.update(enabled=True, cooldown_minutes=0, send_recovery=True)
+        cfg["patrol"].update(check_systemd=False, check_docker=False, check_security=False)
+        for expected, findings, state in (
+            ("critical", [notify.AlertItem("critical", "critical", "test", "critical", "detail")], None),
+            ("warning", [notify.AlertItem("warning", "warning", "test", "warning", "detail")], None),
+            ("info", [], {"active": {"old": {"title": "old"}}, "last_sent": {}, "vpn": {}, "history": []}),
+        ):
+            sent = []
+            notifier = notify.Notifier(self.root, config=cfg, state=state or {"active": {}, "last_sent": {}, "vpn": {}, "history": []})
+            notifier.system_findings = lambda findings=findings: findings
+            notifier.security_findings = lambda _pressure: []
+            notifier.vpn_check = lambda no_action=False: []
+            notifier.send = lambda *args, **kwargs: sent.append(kwargs["severity"])
+            notifier.patrol()
+            self.assertEqual(sent, [expected])
 
     def test_system_and_container_findings_matrix(self):
         cfg = notify.load_config(self.root)

@@ -23,8 +23,7 @@ from safe_paths import (absolute_parts, apply_metadata, directory, ensure_dir, l
 import stack_registry as registry
 
 PORTS = set(registry.required_ports(None))
-REQUIRED_PORTS = PORTS - {"CPA_KEEPER_PORT", "DERP_PORT", "DERP_STUN_PORT", "WARP_LOCAL_PORT", "SUBBOOST_LOCAL_PORT",
-                          "SMTP_RELAY_LOCAL_PORT"}
+REQUIRED_PORTS = PORTS - {"CPA_KEEPER_PORT", "DERP_PORT", "DERP_STUN_PORT", "WARP_LOCAL_PORT", "SUBBOOST_LOCAL_PORT"}
 NET_CORE_ADDRESSES = {
     spec.static_ip[0]: (stack, f"172.22.0.{spec.static_ip[1]}")
     for stack, spec in registry.STACKS.items() if spec.static_ip
@@ -115,12 +114,6 @@ def selected_runbook(root, stacks, shield):
         if "01-npmplus" in ids:
             for name in (*spec.admin_hosts, *(n for n, role in spec.public_hosts)):
                 print(f"- https://{name}.{ports['SRV_DOMAIN']}")
-    if "10-smtp-relay" in ids:
-        print("\n### 10-smtp-relay 使用说明\n\n容器间使用 smtp-relay:25，宿主机仅绑定回环端口 "
-              f"127.0.0.1:{ports['SMTP_RELAY_LOCAL_PORT']}。")
-        print("Komari UI SMTP 参数可直接填 Host=smtp-relay、Port=25、TLS=None、Auth 留空。")
-    if {"05-vaultwarden", "10-smtp-relay"} <= set(ids):
-        print("Vaultwarden 已自动接入 smtp-relay:25，默认发件人 noreply@" + ports["SRV_DOMAIN"] + "。")
     if "01-npmplus" in ids:
         print("\n配置 Proxy Host 时将 /srv/ops/nginx-snippets 对应片段粘贴至 Advanced。")
         if "02-s-ui" not in ids:

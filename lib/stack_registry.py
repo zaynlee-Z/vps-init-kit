@@ -63,7 +63,6 @@ STACKS = {
                          secrets=("SUBBOOST_DB_PASSWORD", "SUBBOOST_ENCRYPTION_KEY", "SUBBOOST_JWT_SECRET",
                                   "SUBBOOST_CRON_SECRET", "SUBBOOST_SETUP_TOKEN"),
                          sidecars=("subboost-cron",), databases=("subboost-db",)),
-    "10-smtp-relay": Stack("smtp-relay", ("SMTP_RELAY_LOCAL_PORT",)),
 }
 STACK_IDS = tuple(STACKS)
 PANELS = tuple(k for k, s in STACKS.items() if s.is_panel)
@@ -76,7 +75,6 @@ INTEGRATIONS = {
     "sui_rescue": {"01-npmplus", "02-s-ui"},
     "sui_warp": {"01-npmplus", "02-s-ui", "08-warp"},
     "cpa_proxy": {"01-npmplus", "03-cpa"},
-    "smtp_vaultwarden": {"05-vaultwarden", "10-smtp-relay"},
     "warp_timer": {k for k, spec in STACKS.items() if spec.has_warp_timer},
 }
 

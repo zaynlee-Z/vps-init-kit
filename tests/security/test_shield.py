@@ -1206,7 +1206,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         headers = await self.session()
         status, _, reply = await self.request("GET", "/api/stacks", headers=headers)
         self.assertEqual(status, 200)
-        self.assertEqual(len(reply["data"]), 12)
+        self.assertEqual(len(reply["data"]), 11)
         self.assertEqual(reply["data"][3], {"id": "03-cpa", "installed": True, "running": None, "uid": 20030,
                                            "service": "cpa", "url": None})
         self.assertNotIn("never-display-this", json.dumps(reply))
