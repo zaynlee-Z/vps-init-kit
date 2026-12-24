@@ -254,6 +254,34 @@ class NotifyTests(unittest.TestCase):
         broken = notify.Notifier(self.root, config=cfg, send=mock.Mock(side_effect=RuntimeError("down")))
         self.assertEqual(broken.ssh_event({"PAM_TYPE": "open_session", "PAM_USER": "u", "PAM_RHOST": "198.51.100.2"}), 0)
 
+    def test_ssh_event_includes_user_source_service_and_separate_host(self):
+        cfg = notify.load_config(self.root)
+        cfg.update(enabled=True, host_label="Rak-US-4837")
+        cfg["ssh_login"]["enabled"] = True
+        cfg["channels"]["webhook"].update(enabled=True, url="http://127.0.0.1:18080/v1/notify")
+        calls = []
+
+        def http(url, **kwargs):
+            calls.append((url, kwargs))
+            return 200, b"{}"
+
+        notifier = notify.Notifier(self.root, config=cfg, http_request=http)
+        self.assertEqual(
+            notifier.ssh_event({
+                "PAM_TYPE": "open_session",
+                "PAM_USER": "zayn",
+                "PAM_RHOST": "203.0.113.8",
+                "PAM_SERVICE": "sshd-custom",
+            }),
+            0,
+        )
+
+        self.assertEqual(len(calls), 1)
+        payload = calls[0][1]["data"]
+        self.assertEqual(payload["host"], "Rak-US-4837")
+        self.assertEqual(payload["title"], "SSH Login (Rak-US-4837)")
+        self.assertEqual(payload["body"], "User: zayn\nSource IP: 203.0.113.8\nService: sshd-custom")
+
     def test_shell_hook_lifecycle_and_rollback(self):
         result = subprocess.run(["bash", str(ROOT / "vpskit.sh"), "--notify", "init-config", "--root", str(self.root)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)

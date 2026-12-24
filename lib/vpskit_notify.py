@@ -747,11 +747,12 @@ class Notifier:
             return 0
         if sshcfg.get("ignore_whitelist") and ip and any(ip in network for network in self._whitelist_sources()) and not (user == "root" and sshcfg.get("always_alert_root", True)):
             return 0
-        item = AlertItem("ssh.login", "warning", "ssh", f"SSH login: {user}", f"source {source} service {env.get('PAM_SERVICE', 'sshd')}")
+        body = f'User: {user or "unknown"}\nSource IP: {source}\nService: {env.get("PAM_SERVICE", "sshd")}'
+        item = AlertItem("ssh.login", "warning", "ssh", f"SSH login: {user}", body)
         if self.config.get("enabled"):
             label = self.config.get("host_label") or (socket.gethostname() if self.root == Path("/") else self.root.name)
             try:
-                self.send(f"vpskit SSH login ({label})", item.detail, severity="warning", keys=[item.key])
+                self.send(f"SSH Login ({label})", item.detail, severity="warning", keys=[item.key])
             except Exception:
                 pass
         return 0
