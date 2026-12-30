@@ -504,19 +504,18 @@ class Edge:
     def stack_defaults(self, c):
         ids = self.selected_stacks()
         updated = selected_sites(c, ids, self.shield_enabled())
-        if ids is None:
-            return updated
         ports = srv_ports(self.root)
         # Preserve operator-defined protection while reconciling managed admin ports.
-        selected = set(registry.required_admin_ports(ids))
-        admin = set(c["admin_tcp"])
-        for key in registry.required_admin_ports(None):
-            value = ports.get(key, "")
-            if value.isdigit():
-                if key in selected and int(value) not in {80, 443, *c["ssh_tcp"]}:
-                    admin.add(int(value))
-                else:
-                    admin.discard(int(value))
+        admin = set(updated["admin_tcp"])
+        if ids is not None:
+            selected = set(registry.required_admin_ports(ids))
+            for key in registry.required_admin_ports(None):
+                value = ports.get(key, "")
+                if value.isdigit():
+                    if key in selected and int(value) not in {80, 443, *c["ssh_tcp"]}:
+                        admin.add(int(value))
+                    else:
+                        admin.discard(int(value))
         public_tcp = set(c.get("public_tcp", ()))
         public_udp = set(c.get("public_udp", ()))
         for stack in self.stacks():
@@ -531,7 +530,8 @@ class Edge:
                     public_udp.add(int(value))
         public_tcp -= {80, 443, *c["ssh_tcp"], *admin}
         public_udp.discard(443)
-        return config(dict(updated, admin_tcp=sorted(admin), public_tcp=sorted(public_tcp),
+        admin_tcp = updated["admin_tcp"] if ids is None else sorted(admin)
+        return config(dict(updated, admin_tcp=admin_tcp, public_tcp=sorted(public_tcp),
                            public_udp=sorted(public_udp)))
 
     def shield_origin(self):
@@ -3999,6 +3999,9 @@ http {
                     run("systemctl", "is-active", "--quiet", timer)
             self._sync_blacklist_best_effort(updated)
             self._sync_host_firewall(updated)
+            if active:
+                with contextlib.suppress(OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    self._reconcile_whitelisted_bans(updated)
             atomic(journal_path, dict(journal, status="complete", step="完成"))
         except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
             if recorded:

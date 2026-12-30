@@ -2087,6 +2087,37 @@ main "$@"
             self.assertEqual(result["before"], journal["before"])
             self.assertEqual(rotate.read_bytes(), (p.TPL / "logrotate/npmplus").read_bytes())
 
+    def test_legacy_stack_defaults_ports_and_active_upgrade_reconciles_bans(self):
+        e = self.edge
+        original_admin = list(self.c["admin_tcp"])
+        (e.ops / "ports.env").write_text(
+            "SUI_REALITY_PORT=54433\nSUI_ANYTLS_PORT=54434\nSUI_HY2_PORT=54435\n"
+        )
+        self.assertIsNone(e.selected_stacks())
+        updated = e.stack_defaults(self.c)
+        self.assertEqual(updated["public_tcp"], [54433, 54434])
+        self.assertEqual(updated["public_udp"], [54435])
+        self.assertEqual(updated["admin_tcp"], original_admin)
+
+        p.atomic(e.state / "migration.json", {"phase": "active"})
+        with (
+            patch.object(rt, "run", return_value='{"nftables":[]}'),
+            patch.object(rt, "nft"),
+            patch.object(e, "_fail2ban_overlay", return_value={}),
+            patch.object(e, "_preflight_upgrade"),
+            patch.object(e, "backup_rescue_default"),
+            patch.object(e, "backup_extra_filters"),
+            patch.object(e, "_sync_fail2ban_overlay"),
+            patch.object(e, "publish_sites"),
+            patch.object(e, "_sync_blacklist_best_effort"),
+            patch.object(e, "_sync_host_firewall"),
+            patch.object(e, "_reconcile_whitelisted_bans") as reconcile,
+        ):
+            e.upgrade_runtime()
+        self.assertEqual(p.read_json(e.state / "upgrade.json")["status"], "complete")
+        reconcile.assert_called_once()
+        self.assertEqual(reconcile.call_args.args[0]["public_tcp"], updated["public_tcp"])
+
     def test_cli_timer_enable_and_active_failures_propagate_for_every_unit(self):
         e = self.edge
         (e.state / "enabled").touch()
