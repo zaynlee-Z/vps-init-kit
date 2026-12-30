@@ -1123,14 +1123,17 @@ class Edge:
         if not self.plan.web:
             allowed = {rules, firewall(c, plan=self.plan, include_ssh_exempt=False)}
         else:
-            allowed = {
+            allowed = {rules}
+            allowed.update(
                 firewall(c, plan=self.plan, include_proxy=ipx, include_manual_block=imb,
-                         include_extended_bans=ieb, include_ssh_exempt=ise)
+                         include_extended_bans=ieb, include_ssh_exempt=ise,
+                         legacy_web_exempt=lwe)
                 for ipx in (True, False)
                 for imb in (True, False)
                 for ieb in (True, False)
                 for ise in (True, False)
-            }
+                for lwe in (False, True)
+            )
         require(
             snapshot in allowed,
             "active topology changed; coordinate C2/C3 reconfiguration",

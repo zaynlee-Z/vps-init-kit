@@ -231,7 +231,7 @@ def manual_block_drop_rules(v):
 
 
 def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True,
-             include_ssh_exempt=True, plan=None):
+             include_ssh_exempt=True, legacy_web_exempt=False, plan=None):
     web = plan is None or plan.web
     if plan and include_proxy is None:
         include_proxy = plan.sui
@@ -245,7 +245,9 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
     ]
     exemptions, bans = [], []
     for proto in ("tcp", "udp") if web else ():
-        ports = {80, 443} if proto == "tcp" else {443}
+        ports = {p for row in c["web"] for p in row[proto]}
+        if proto == "tcp":
+            ports.add(80)
         sets.append(nft_set("ban_web_" + proto, "inet_service", sorted(ports)))
     for v in FAMILIES:
         typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
@@ -286,39 +288,48 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                     f"        fib daddr type local {proto} dport @{ports} {addr} saddr @{name} counter drop"
                 )
         for proto in ("tcp", "udp") if web else ():
-            endpoints = sorted(
-                {
-                    f'"{r["wan"]}" . {r["address"]} . {port}'
-                    for r in c["web"]
-                    if ip.ip_address(r["address"]).version == v
-                    for port in (p for p in r[proto] if p == 443)
-                }
-            )
-            public = c.get("public_tcp" if proto == "tcp" else "public_udp", [])
-            name = f"intel_exempt_web_{proto}_v{v}"
-            endpoints = sorted(set(endpoints) | {
+            endpoints = sorted({
                 f'"{r["wan"]}" . {r["address"]} . {port}'
                 for r in c["web"]
                 if ip.ip_address(r["address"]).version == v
-                for port in public
+                for port in r[proto] if legacy_web_exempt or port == 443
             })
+            name = f"intel_exempt_web_{proto}_v{v}"
+            if not legacy_web_exempt:
+                public = c.get("public_tcp" if proto == "tcp" else "public_udp", [])
+                endpoints = sorted(set(endpoints) | {
+                    f'"{r["wan"]}" . {r["address"]} . {port}'
+                    for r in c["web"]
+                    if ip.ip_address(r["address"]).version == v
+                    for port in public
+                })
             sets.append(nft_set(name, "ifname . " + typ + " . inet_service", endpoints))
             exemptions.append(
-                f"        fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
+                f"        {'ct state new ' if legacy_web_exempt else ''}fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
             )
     template = (TPL / "nft/vpskit-edge.nft").read_text()
     if not web:
         template = "".join(line for line in template.splitlines(True) if "@admin_tcp" not in line)
-    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__ALLOW__", "__BANS__")),
+    if web and legacy_web_exempt:
+        template = template.replace(
+            "    chain intel_drop_check {\n        ip saddr @drop_v4 counter drop",
+            "    chain intel_drop_check {\n__EXEMPT__\n        ip saddr @drop_v4 counter drop",
+        )
+    markers = ("__SETS__", "__ALLOW__", "__BANS__")
+    if web and legacy_web_exempt:
+        markers += ("__EXEMPT__",)
+    require(all(template.count(marker) == 1 for marker in markers),
             "incomplete nftables template")
     allow = "\n".join(
         f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @source_exempt_ssh_v{v} return"
         for v, addr in ((4, "ip"), (6, "ip6"))
     ) if include_ssh_exempt else ""
-    allow = "\n".join(item for item in (*exemptions, allow) if item)
+    if not legacy_web_exempt:
+        allow = "\n".join(item for item in (*exemptions, allow) if item)
     return (
         template
         .replace("__SETS__", "\n".join(sets))
+        .replace("__EXEMPT__", "\n".join(exemptions))
         .replace("__ALLOW__\n", allow + "\n" if allow else "")
         .replace("__BANS__", "\n".join(bans))
     )

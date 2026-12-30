@@ -507,6 +507,35 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("tcp dport != @ssh_ports ip saddr @f2b_portscan_v4 counter drop", cfg)
         self.assertIn("ip saddr @f2b_recidive_v4 counter drop", cfg)
 
+    def test_legacy_web_exempt_snapshot_upgrade(self):
+        legacy = p.firewall(self.c, legacy_web_exempt=True)
+        intel = legacy.split("chain intel_drop_check", 1)[1].split("chain prerouting", 1)[0]
+        self.assertIn("ct state new fib daddr type local", intel)
+        self.assertIn("@source_exempt_web_v4 return", intel)
+        self.assertNotIn("public_tcp", legacy)
+        self.assertNotIn("public_udp", legacy)
+        self.assertNotIn("source_exempt_web", legacy.split("chain prerouting", 1)[1])
+
+        e = self.edge
+        e.paths.nft.write_text(legacy)
+        rules = p.firewall(self.c, plan=e.plan)
+        self.assertEqual(e.firewall_snapshot(self.c, rules), legacy)
+
+        def run(*args, **kwargs):
+            if args[:2] == ("nft", "-j"):
+                return '{"nftables": []}'
+            return ""
+
+        with (patch.object(rt, "run", side_effect=run), patch.object(rt, "nft"),
+              patch.object(e, "_preflight_upgrade"), patch.object(e, "_fail2ban_overlay", return_value={}),
+              patch.object(e, "publish_sites"), patch.object(e, "_sync_blacklist_best_effort"),
+              patch.object(e, "_sync_host_firewall")):
+            e.upgrade_runtime()
+        upgraded = e.paths.nft.read_text()
+        self.assertIn("chain prerouting", upgraded)
+        self.assertIn("@source_exempt_web_v4 return", upgraded.split("chain prerouting", 1)[1])
+        self.assertNotIn("ct state new", upgraded)
+
     def test_t05_t08_routing_and_admin_guards(self):
         routing = json.loads((REPO / "templates/srv/s-ui-snippets/routing-and-warp.json").read_text())[
             "rules"
