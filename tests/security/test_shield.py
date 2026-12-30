@@ -1413,11 +1413,16 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         headers = await self.session()
         prefix = "/api/operations/whitelist."
 
-        with patch.object(edge, "policy") as publish:
-            status, _, reply = await self.request("POST", prefix + "add", {"source": PEER, "note": "Web"}, headers)
+        with patch.object(edge, "policy") as publish, patch.object(edge, "_reconcile_whitelisted_bans"):
+            self.clock.now += 30
+            status, _, reply = await self.request("POST", prefix + "add", {
+                "source": PEER, "note": "Web", "totp_code": totp(SEED, self.clock()),
+            }, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             self.assertEqual(len(edge_policy.whitelist(edge.whitelist_text())), 2)
-            edit = {"old_source": PEER, "source": PEER, "note": "Web edited"}
+            self.clock.now += 30
+            edit = {"old_source": PEER, "source": PEER, "note": "Web edited",
+                    "totp_code": totp(SEED, self.clock())}
             status, _, reply = await self.request("POST", prefix + "edit", edit, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             status, _, reply = await self.request("GET", "/api/whitelist", headers=headers)
@@ -1427,7 +1432,10 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
 
             status, _, _ = await self.request("POST", prefix + "del", {"source": PEER, "target": "ssh"}, headers)
             self.assertEqual(status, 400)
-            status, _, reply = await self.request("POST", prefix + "del", {"source": PEER}, headers)
+            self.clock.now += 30
+            status, _, reply = await self.request("POST", prefix + "del", {
+                "source": PEER, "totp_code": totp(SEED, self.clock()),
+            }, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             self.assertEqual(edge.whitelist_text(), rescue)
         self.assertEqual(publish.call_count, 3)
@@ -1535,7 +1543,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         self.http.collector = SimpleNamespace(country_lookup=lookup)
         self.edge.ops = self.root / "ops"
         self.edge.ops.mkdir()
-        (self.edge.ops / "source-whitelist.conf").write_text(f"{PEER}\n100.64.0.0/10\nddns.example.org\n")
+        (self.edge.ops / "source-whitelist.conf").write_text(f"{PEER}\n100.64.1.0/24\nddns.example.org\n")
         self.edge.whitelist_text.side_effect = (self.edge.ops / "source-whitelist.conf").read_text
         (self.edge.ops / "source-blacklist.conf").write_text(f"{subnet}\n")
         self.edge.bl_suggest.return_value = [{"cidr": subnet}]
@@ -1561,6 +1569,44 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
         status, _, result = await self.request("GET", f"/api/priors?target={PEER}", headers=headers)
         self.assertEqual(status, 200)
         self.assertEqual(result["data"], {"blacklist.add": 1, "fail2ban": 3})
+
+    async def test_package3_broker_bans_pool_filter_and_fresh_2fa(self):
+        self.edge.bans.return_value = [
+            {"ip": str(ipaddress.ip_address("45.141.0.0") + index), "kind": "proxy", "expiry": -1}
+            for index in range(1, 351)
+        ]
+        headers = await self.session()
+        target = str(ipaddress.ip_address("45.141.0.0") + 350)
+        status, _, reply = await self.request("GET", "/api/bans?pool=proxy&ip=" + target, headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(reply["data"]), 1)
+        self.assertEqual(reply["data"][0]["ip"], target)
+        self.edge.whitelist_text.return_value = f"{PEER}/32 scope=source-exempt target=ssh\n"
+        status, _, _ = await self.request(
+            "POST", "/api/operations/unban.whitelist", {"ip": PEER}, headers,
+        )
+        self.assertEqual(status, 401)
+        self.clock.now += 30
+        status, _, reply = await self.request(
+            "POST", "/api/operations/unban.whitelist",
+            {"ip": PEER, "totp_code": totp(SEED, self.clock())}, headers,
+        )
+        self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
+        self.edge.unban_whitelist.assert_called_once_with(PEER, days=7, note="", exempt=False)
+
+    async def test_package3_diagnose_passes_wan_and_all_ssh_ports(self):
+        self.edge.diagnose.return_value = [{"state": "clear"}] * 5
+        self.edge.conf.return_value = {"ssh_tcp": [22, 2222], "wan": ["ens7", "ens8"]}
+        self.edge.plan = SimpleNamespace(firewall_backend="ufw")
+        self.edge.shield_protected_sources.return_value = []
+        with patch("shield_broker.host_fw_whitelist.inspect_host_ssh_access",
+                   return_value={"allowed": {22: True, 2222: False}, "ports": [22, 2222]}) as inspect:
+            headers = await self.session()
+            status, _, reply = await self.request("GET", f"/api/diagnose?ip={PEER}", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["data"]["host_firewall"]["ports"], [22, 2222])
+        self.assertEqual(inspect.call_args.args[:3], ("ufw", [22, 2222], PEER))
+        self.assertEqual(inspect.call_args.kwargs["wan_ifaces"], ["ens7", "ens8"])
 
     async def test_inherited_socket_remains_owned_by_systemd_and_broker_idles(self):
         path = self.root / "inherited.sock"

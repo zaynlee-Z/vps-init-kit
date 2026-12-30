@@ -61,6 +61,15 @@ def require(ok, message):
         raise ValueError(message)
 
 
+class BlacklistRecord(dict):
+    """Parsed blacklist row with non-serialised provenance for policy decisions."""
+    __slots__ = ("auto",)
+
+    def __init__(self, *args, auto=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.auto = auto
+
+
 def atomic(path, data, mode=0o600, *, owner=None, replace=True):
     if isinstance(data, (list, dict)):
         data = json.dumps(data, sort_keys=True, indent=2) + "\n"
@@ -166,6 +175,12 @@ def config(data):
     require(data["web"] and data["ssh_tcp"], "web and SSH entries required")
     backend = set(port_list(data["admin_tcp"]))
     ssh = set(port_list(data["ssh_tcp"]))
+    data.setdefault("public_tcp", [])
+    data.setdefault("public_udp", [])
+    require(isinstance(data["public_tcp"], list), "invalid public_tcp")
+    require(isinstance(data["public_udp"], list), "invalid public_udp")
+    data["public_tcp"] = [p for p in port_list(data["public_tcp"]) if p not in ssh | backend | {80, 443}]
+    data["public_udp"] = [p for p in port_list(data["public_udp"]) if p != 443]
     for row in data["web"]:
         require(row["wan"] in data["wan"], "web WAN")
         row["address"] = str(ip.ip_address(row["address"]))
@@ -230,9 +245,7 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
     ]
     exemptions, bans = [], []
     for proto in ("tcp", "udp") if web else ():
-        ports = {p for row in c["web"] for p in row[proto]}
-        if proto == "tcp":
-            ports.add(80)
+        ports = {80, 443} if proto == "tcp" else {443}
         sets.append(nft_set("ban_web_" + proto, "inet_service", sorted(ports)))
     for v in FAMILIES:
         typ, addr = f"ipv{v}_addr", "ip" if v == 4 else "ip6"
@@ -278,27 +291,34 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                     f'"{r["wan"]}" . {r["address"]} . {port}'
                     for r in c["web"]
                     if ip.ip_address(r["address"]).version == v
-                    for port in r[proto]
+                    for port in (p for p in r[proto] if p == 443)
                 }
             )
+            public = c.get("public_tcp" if proto == "tcp" else "public_udp", [])
             name = f"intel_exempt_web_{proto}_v{v}"
+            endpoints = sorted(set(endpoints) | {
+                f'"{r["wan"]}" . {r["address"]} . {port}'
+                for r in c["web"]
+                if ip.ip_address(r["address"]).version == v
+                for port in public
+            })
             sets.append(nft_set(name, "ifname . " + typ + " . inet_service", endpoints))
             exemptions.append(
-                f"        ct state new fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
+                f"        fib daddr type local iifname . {addr} daddr . {proto} dport @{name} {addr} saddr @source_exempt_web_v{v} return"
             )
     template = (TPL / "nft/vpskit-edge.nft").read_text()
     if not web:
         template = "".join(line for line in template.splitlines(True) if "@admin_tcp" not in line)
-    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__ALLOW__", "__BANS__")),
+    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__ALLOW__", "__BANS__")),
             "incomplete nftables template")
     allow = "\n".join(
         f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @source_exempt_ssh_v{v} return"
         for v, addr in ((4, "ip"), (6, "ip6"))
     ) if include_ssh_exempt else ""
+    allow = "\n".join(item for item in (*exemptions, allow) if item)
     return (
         template
         .replace("__SETS__", "\n".join(sets))
-        .replace("__EXEMPT__", "\n".join(exemptions))
         .replace("__ALLOW__\n", allow + "\n" if allow else "")
         .replace("__BANS__", "\n".join(bans))
     )
@@ -363,7 +383,7 @@ def whitelist(raw):
             source = source.lower()
         else:
             require(
-                net.prefixlen
+                net.prefixlen >= (24 if net.version == 4 else 64)
                 and "%" not in source
                 and ("/" not in source or source.rsplit("/", 1)[1] == str(net.prefixlen)),
                 f"invalid network line {n}",
@@ -380,16 +400,19 @@ def whitelist(raw):
 
 def blacklist(raw):
     result = []
+    raw_lines = raw.split("\n")
     for n, line in lines(raw):
         source, *fields = line.split()
         opts = {}
         for field in fields:
             key, sep, value = field.partition("=")
             require(
-                sep and key == "expires" and key not in opts,
+                sep and key in ("expires", "mode") and key not in opts,
                 f"bad field on line {n}",
             )
             opts[key] = value
+        mode = opts.get("mode", "soft")
+        require(mode in ("soft", "hard"), f"invalid blacklist mode on line {n}")
         expiry = None
         if "expires" in opts:
             require(
@@ -405,8 +428,37 @@ def blacklist(raw):
             net.prefixlen > 0 and "%" not in source,
             f"invalid blacklist network line {n}",
         )
-        result.append(dict(source=str(net), expiry=expiry))
+        comment = raw_lines[n - 1].partition("#")[2].replace("\t", " ")
+        note = "".join(char for char in comment if char.isprintable()).strip()
+        result.append(BlacklistRecord(source=str(net), expiry=expiry, mode=mode,
+                                      auto=note.startswith(("auto-", "auto:"))))
     return result
+
+
+def subtract_networks(allowed_nets, block_nets):
+    """Subtract CIDRs from allowed ranges while retaining family boundaries."""
+    allowed = [ip.ip_network(n, strict=False) for n in allowed_nets]
+    blocks = [ip.ip_network(n, strict=False) for n in block_nets]
+    result = []
+    for original in allowed:
+        pieces = [original]
+        for block in blocks:
+            if block.version != original.version:
+                continue
+            next_pieces = []
+            for piece in pieces:
+                if not piece.overlaps(block):
+                    next_pieces.append(piece)
+                elif block.subnet_of(piece):
+                    next_pieces.extend(piece.address_exclude(block))
+            pieces = next_pieces
+            if not pieces:
+                break
+        result.extend(pieces)
+    collapsed = []
+    for family in (4, 6):
+        collapsed.extend(ip.collapse_addresses(n for n in result if n.version == family))
+    return [str(n) for n in collapsed]
 
 
 def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
@@ -419,6 +471,7 @@ def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
         except ValueError:
             continue
         whitelist_by_fam[net.version].append(net)
+    hard = {4: [], 6: []}
     for r in records:
         if r["expiry"] is not None and r["expiry"] <= now:
             continue
@@ -428,7 +481,14 @@ def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
                 net.version != p.version or not net.overlaps(p),
                 f"blacklist {net} overlaps protected network {p}",
             )
-        nets_by_fam[net.version].append(net)
+        strict_manual = not getattr(r, "auto", r.get("auto", False)) and any(
+            net.version == allowed.version and net != allowed and net.subnet_of(allowed)
+            for allowed in whitelist_by_fam[net.version]
+        )
+        if r.get("mode", "soft") == "hard" or strict_manual:
+            hard[net.version].append(net)
+        else:
+            nets_by_fam[net.version].append(net)
     out = []
     for v in FAMILIES:
         blocks = list(ip.collapse_addresses(nets_by_fam[v]))
@@ -440,7 +500,7 @@ def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
                 elif not block.subnet_of(allowed):
                     remaining.extend(block.address_exclude(allowed))
             blocks = remaining
-        out.extend(map(str, ip.collapse_addresses(blocks)))
+        out.extend(map(str, ip.collapse_addresses([*blocks, *hard[v]])))
     return out
 
 
@@ -528,7 +588,12 @@ def resolve(name):
         for line in out.stdout.splitlines():
             fields = line.split()
             if len(fields) == 5 and fields[2:4] == ["IN", rr]:
-                answers.append(str(ip.ip_network(fields[-1])))
+                try:
+                    addr = ip.ip_address(fields[-1])
+                except ValueError:
+                    continue
+                if is_global_unicast(addr) and sum(1 for answer in answers if ip.ip_network(answer).version == addr.version) < 4:
+                    answers.append(str(ip.ip_network(addr)))
     return "ok", answers
 
 
@@ -548,7 +613,7 @@ def memberships(records, cache, now, gateway=None, lookup=resolve, *, split=None
                 status, answers = lookup(source)
                 if status == "temporary":
                     cached = cache.get(source, {})
-                    if now - cached.get("time", 0) < 86400:
+                    if now - cached.get("time", 0) < 14400:
                         fresh[source] = cached
                 elif status == "ok":
                     fresh[source] = dict(time=now, answers=answers)
@@ -850,6 +915,8 @@ def build_edge_config(
     *,
     include_shield=True,
     stacks=None,
+    public_tcp=None,
+    public_udp=None,
 ):
     """Build and validate an edge.json dict from discovered /srv and host topology."""
     base = inherited if isinstance(inherited, dict) else {}
@@ -869,6 +936,10 @@ def build_edge_config(
     ssh_ports = port_list(list(ssh_tcp))
     excluded = set(ssh_ports) | {80, 443}
     admin_ports = sorted({int(p) for p in admin_tcp if 0 < int(p) <= 65535 and int(p) not in excluded})
+    public_tcp_values = base.get("public_tcp", []) if public_tcp is None else public_tcp
+    public_udp_values = base.get("public_udp", []) if public_udp is None else public_udp
+    public_tcp = [p for p in port_list(list(public_tcp_values or [])) if p not in set(ssh_ports) | set(admin_ports) | {80, 443}]
+    public_udp = [p for p in port_list(list(public_udp_values or [])) if p != 443]
 
     data = {
         "domain": domain,
@@ -882,6 +953,8 @@ def build_edge_config(
         "web": web,
         "ssh_tcp": ssh_ports,
         "admin_tcp": admin_ports,
+        "public_tcp": public_tcp,
+        "public_udp": public_udp,
         "bridge_gateway": str(ip.ip_address(bridge_gateway)),
         "protected": list(base.get("protected") or []),
         "allow_probe": list(base.get("allow_probe") or ["223.5.5.5", "CN"]),

@@ -315,7 +315,7 @@ main "$@"
                                                call.args[0], re.MULTILINE)}
                 expected = {"45.44.42.8", "45.44.43.8"}
                 if cache != valid_cache:
-                    expected.add("45.44.41.8")
+                    expected.update(("45.44.40.8", "45.44.41.8"))
                 self.assertEqual(adds, expected)
 
     def test_logging_and_kernel_audit(self):

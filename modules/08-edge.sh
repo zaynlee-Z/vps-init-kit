@@ -127,8 +127,9 @@ edge_status_summary_line() {
 import json,sys
 try:
     d = json.load(open(sys.argv[1]))
-    v4 = d.get("families", {}).get("4", {}).get("distinct_cidrs", "-")
-    v6 = d.get("families", {}).get("6", {}).get("distinct_cidrs", "-")
+    families = d.get("active") or d.get("families") or {}
+    v4 = families.get("4", {}).get("distinct_cidrs", "-")
+    v6 = families.get("6", {}).get("distinct_cidrs", "-")
     print(f" | DROP: v4={v4}/v6={v6}")
 except Exception:
     pass
@@ -165,16 +166,11 @@ edge_show_bans_pretty() {
     fi
 
     echo ""
-    if [[ -z "$raw" ]]; then
-        log_ok "当前无活动动态封禁记录。"
-        return 0
-    fi
-
     local total=0 caller_banned="false"
     local kind ip _ttl_word ttl label self_tag
     printf '  %-4s %-24s %-22s %s\n' "编号" "来源类型" "被封禁 IP" "剩余时长"
     echo "  ------------------------------------------------------------------"
-    while read -r kind ip _ttl_word ttl; do
+    if [[ -n "$raw" ]]; then while read -r kind ip _ttl_word ttl; do
         [[ -z "${kind:-}" || -z "${ip:-}" ]] && continue
         total=$((total + 1))
         _EDGE_LAST_BANNED_IPS+=("$ip")
@@ -193,7 +189,9 @@ edge_show_bans_pretty() {
             caller_banned="true"
         fi
         printf '  %-4s %-24s %b%-22s%b %s%b\n' "${total}." "$label" "$C_YELLOW" "$ip" "$C_RESET" "$(_edge_format_ttl "$ttl")" "$self_tag"
-    done <<< "$raw"
+    done <<< "$raw"; else
+        log_ok "当前无活动动态封禁记录。"
+    fi
     echo ""
 
     if [[ "$caller_banned" == "true" ]]; then
@@ -201,6 +199,28 @@ edge_show_bans_pretty() {
     else
         log_info "共 ${total} 条活动封禁记录。"
     fi
+
+    local blacklist_raw=""
+    blacklist_raw="$(edge_cli --bl list 2>&1 || true)"
+    local auto_count=0 manual_count=0 active_count=0 line source status expires comment
+    if [[ -n "$blacklist_raw" && "$blacklist_raw" != "(empty blacklist)" ]]; then
+        while read -r source status expires _; do
+            [[ -z "${source:-}" || "$source" == "blacklist" || "$status" != "status=active" ]] && continue
+            active_count=$((active_count + 1))
+            comment="$(awk -v needle="$source" '
+                { body=$0; sub(/#.*/, "", body); gsub(/^[[:space:]]+|[[:space:]]+$/, "", body)
+                  if (body == needle) { sub(/^[^#]*#/, ""); print; exit } }
+            ' "${GUARD_CONFIG_DIR:-/srv/ops}/source-blacklist.conf" 2>/dev/null || true)"
+            if [[ "$comment" =~ ^[[:space:]]*auto[-:] ]]; then
+                auto_count=$((auto_count + 1))
+            else
+                manual_count=$((manual_count + 1))
+            fi
+        done <<< "$blacklist_raw"
+    fi
+    printf '  source-blacklist.conf 当前生效：%s 条（auto- 自动拉黑 %s，手工条目 %s）\n' \
+        "$active_count" "$auto_count" "$manual_count"
+    log_info "明细：vpskit --bl list；单 IP 诊断：vpskit --diagnose <IP>。"
 }
 
 # 顶部状态卡片
@@ -395,8 +415,8 @@ _edge_menu_wl_add() {
 
     echo ""
     echo "  请选择白名单豁免范围："
-    echo "  [1] 访问放行（地区 451 / NPM 公开站 + Fail2ban）"
-    echo "  [2] Web DROP 豁免（绕过 Spamhaus 恶意网段）"
+    echo "  [1] 访问放行（覆盖 Web 443、已配置的 s-ui/DERP 公网业务端口 + 地区 451 / Fail2ban）"
+    echo "  [2] Web DROP 豁免（覆盖 Web 443、已配置的 s-ui/DERP 公网业务端口，并清理存量动态封禁）"
     echo "  [3] 防火墙 SSH 放行（同步 UFW / firewalld + nft SSH + Fail2ban）"
     while true; do
         prompt_input "选择一个或多个范围（如 1、1 2、3、1 2 3，留空取消）" "" scope_choice
@@ -411,7 +431,25 @@ _edge_menu_wl_add() {
     prompt_input "有效天数（直接回车表示永久有效，输入正整数如 7 表示 7 天后自动撤权）" "" days_str
     prompt_input "备注说明（可选，直接回车跳过）" "" note_str
 
-    local args=(--wl add "$src" --scopes "$(tr ' ' ',' <<< "$scope_choice" | sed 's/,$//')")
+    local scope_names=() scope_name seen
+    for item in $scope_choice; do
+        case "$item" in
+            1) scope_name="web" ;;
+            2) scope_name="web-drop" ;;
+            3) scope_name="firewall" ;;
+            *) continue ;;
+        esac
+        seen=false
+        for existing in "${scope_names[@]}"; do
+            [[ "$existing" == "$scope_name" ]] && seen=true && break
+        done
+        [[ "$seen" == false ]] && scope_names+=("$scope_name")
+    done
+    local scopes_csv="" old_ifs="$IFS"
+    IFS=,
+    scopes_csv="${scope_names[*]}"
+    IFS="$old_ifs"
+    local args=(--wl add "$src" --scopes "$scopes_csv")
     if [[ " $scope_choice " == *" 3 "* ]]; then
         prompt_confirm_yes "此选择将修改 SSH 宿主防火墙放行规则，确认继续？" || return 0
     fi

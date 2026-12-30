@@ -565,7 +565,7 @@ _check_ssh_effective_policy 22222 sshgate''', check=False)
     def test_whitelist_expiry_and_ddns(self):
         now = 1800000000
         raw = '''192.0.2.4
-2001:db8:1::/48 scope=source-exempt
+2001:db8:1::/64 scope=source-exempt
 198.51.100.1 expires=2020-01-01T00:00:00Z
 active.example scope=geo expires=2099-01-01T00:00:00Z
 stale.example
@@ -579,7 +579,7 @@ expired.example expires=2020-01-01T00:00:00Z
         )}
         got = ignore_ips(raw, cache, now)
         self.assertEqual(got[:5], RESCUE)
-        self.assertEqual(got[5:], ['192.0.2.4/32', '2001:db8:1::/48', '203.0.113.8/32', '2001:db8::8/128'])
+        self.assertEqual(got[5:], ['192.0.2.4/32', '2001:db8:1::/64', '203.0.113.8/32', '2001:db8::8/128'])
         for invalid in ('192.0.2.1 expires=invalid', '0.0.0.0/0', '192.0.2.1 surprise=yes'):
             with self.assertRaises(ValueError):
                 ignore_ips(invalid, {}, now)

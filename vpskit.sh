@@ -183,6 +183,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
                                               管理内核来源黑名单。del <IP> 可移除覆盖该地址的条目
                                               删除的 IP 或网段 24 小时内免于自动拉黑，手工 add 可覆盖冷却期
+  --bl add SOURCE [--hard] [--force]            --hard 保留与白名单重叠的显式硬封；--force 覆盖重叠保护
   --bl suggest [--hours 24] [--min-ips 4] [--json]
                                               建议高危 IPv4 /24 与 IPv6 /64 网段
   --bl auto [--hours 24] [--min-ips 4] [--days 30] [--max-add 20] [--repeat-bans 3] [--dry-run] [--no-single-ip]

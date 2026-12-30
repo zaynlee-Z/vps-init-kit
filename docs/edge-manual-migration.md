@@ -73,7 +73,7 @@ vpskit --edge-render --config "$backup/edge.json"
 vpskit --edge-check-ports
 ```
 
-现网有效的两个手工文件均为 root:root 0600。初始空名单有效。地区文件 `/srv/ops/geo-deny-countries.conf` 每行一个 ISO 国家码。来源文件 `/srv/ops/source-whitelist.conf` 每行格式为 `IP、规范 CIDR 或 DDNS [scope=geo|source-exempt] [target=public-web] [expires=YYYY-MM-DDTHH:MM:SSZ]`，可加行尾注释。默认 geo 仅跳过普通站地区判断。source-exempt 额外豁免指定本机 Web 监听的 **new** 连接的 DROP 情报。两者仍受行为 ban 和后端鉴权。把经过来源校验的 Country MMDB 安装为 `/srv/ops/Country.mmdb`（0600）。后续更新用同目录临时文件加 rename，然后运行探针与同步。
+现网有效的两个手工文件均为 root:root 0600。初始空名单有效。地区文件 `/srv/ops/geo-deny-countries.conf` 每行一个 ISO 国家码。来源文件 `/srv/ops/source-whitelist.conf` 每行格式为 `IP、规范 CIDR 或 DDNS [scope=geo|source-exempt] [target=public-web] [expires=YYYY-MM-DDTHH:MM:SSZ]`，可加行尾注释。入站裁决优先级固定为 `@admin_tcp` 硬隔离、显式可信白名单、自动或普通手工黑名单、动态行为封禁 `@f2b_*`、威胁情报 `@drop_v4/v6`。可信白名单覆盖 Web 443 以及配置中的 s-ui、Reality、AnyTLS、Hy2、DERP 等精确公网业务端点，白名单规则不受 `ct state new` 限制，新增白名单会自动清理已存在的 `f2b_*` 封禁。自动与普通手工黑名单按最长前缀匹配，`mode=hard` 的显式硬封优先于白名单。两者仍受后端鉴权。把经过来源校验的 Country MMDB 安装为 `/srv/ops/Country.mmdb`（0600）。后续更新用同目录临时文件加 rename，然后运行探针与同步。
 
 ### 切换日志与站点片段
 
@@ -111,13 +111,13 @@ systemctl enable --now vpskit-drop-sync.timer
 
 2. 执行 `vpskit --edge-migrate`。在 `/srv/ops/edge-runtime/state/handoff.json` 检查旧 jail/action、IP、起止与绝对到期。旧 Web ticket 一次交给 guard，SSH 交给 ssh；从到期减去当前时间写 timeout。失败、无法识别或永久的旧票据保留旧防护。用独立受控来源、独立测试连接和 `nft -a list chain inet vpskit_edge prerouting` 前后计数验证新表确实接管。使用非管理来源，分别验证新表与旧 UFW 动作；同时存在两套阻断时只看连接超时无法归因。复查 `vpskit --edge-bans` 与旧票据剩余期限。
 3. 归属和计数均一致后执行 `vpskit --edge-migrate --commit`。短暂暂停旧 jail 写入，保留 UFW 拦截，最后复读活动 ban，保存精确规则和原配置覆盖文件；重启 Fail2ban、核验三项动作与新集合后才清理已归属的旧规则。过程支持重试。保留用户的全局 ignoreip，检查三个新 jail 的生效 ignoreip，记录与 C1 的差异。名单工具从不写入 ignoreip。Web 使用文件后端 `auto`（优先 `pyinotify`，缺失自动回退 `polling`）并监听 `/srv/logs/npmplus/*access.log`，sshd 保持 `systemd`。用 `LC_ALL=C ufw status numbered` 对照静态规则内容，自动识别 Debian 13 `sshd` 默认 `# by Fail2Ban ...` 注释且不误删管理员手工注释规则，不按旧编号删规则。
-4. 执行 `vpskit --sync-whitelist`，核对 `vpskit --edge-audit`、`state/publish.json` 以及 api/sub/status 的真实结果。**再次核对 api. 的现网已由旧八字符预检换为六字符，且两行 buffering off 生效**。黑名单和未知来源在路径和凭证判断之前收到 451/no-store；合法地区继续认证。通过后运行 `systemctl enable --now vpskit-whitelist-sync.timer`。此后每 15 分钟或手动同步处理 expires；DDNS 临时失败最多保留上次成功地址 24 小时，NXDOMAIN 当次撤权。开机先以零地区白名单和零内核情报例外恢复，再同步。行为 ban 始终排在情报例外之前。
+4. 执行 `vpskit --sync-whitelist`，核对 `vpskit --edge-audit`、`state/publish.json` 以及 api/sub/status 的真实结果。**再次核对 api. 的现网已由旧八字符预检换为六字符，且两行 buffering off 生效**。按 `@admin_tcp`、可信白名单、黑名单、`@f2b_*`、`@drop_v4/v6` 的顺序核对裁决。黑名单和未知来源在路径和凭证判断之前收到 451/no-store；合法地区继续认证。通过后运行 `systemctl enable --now vpskit-whitelist-sync.timer`。此后每 15 分钟或手动同步处理 expires；DDNS 临时失败最多保留上次成功地址 4 小时，NXDOMAIN 当次撤权。开机先以零地区白名单和零内核情报例外恢复，再同步。显式 `mode=hard` 黑名单优先于白名单，动态行为 ban 仍先于威胁情报例外。
 5. 用下表记录每项的时间、策略版本、来源、入口/协议、预期、实测、计数前后值和判定。遇到异常停在当前层，保留 C1 快照和仍工作的管理入口。
 
 | 验收 | C 阶段须取得的证据 |
 |---|---|
 | T01–T02 | 两条 API 路径、三类假测试凭证、并发 SSE 首包和中断；黑名单/未知先 451/no-store；401 来自预检或后端，429/499/451 在两个 Web jail 的该测试来源增量均为零。候选坏 MMDB 被拒，活动版本不变。 |
-| T03–T04 | 零名单，手填 geo 仍需凭证；指定 source-exempt 的新 Web 连接绕过 DROP，SSH/DERP/节点/关闭的 80 无情报例外，同一来源的行为 ban 仍生效。 |
+| T03–T04 | 零名单，手填 geo 仍需凭证；可信白名单覆盖 Web 443 和已配置的 s-ui/DERP 公网业务端点并绕过 DROP，`@admin_tcp` 仍硬隔离，显式 `mode=hard` 黑名单仍优先于白名单，同一来源的行为 ban 仍生效。 |
 | T05–T06 | 两条管理路径变更前后均可登录，普通用户和公网高位直连均失败；同一 IP 的 guard、scan TTL 独立，Web ban 不连坐 SSH。观察新连接和已建立连接后续匹配的入站包计数，定点解封。 |
 | T07–T09 | 直连双栈与 s-ui 至 api/sub/status 的“路径、真实 peer、规则、鉴权”；普通/管理站均不受转发头改写，空 Host 或非白名单对端访问后台一律 `444` 拒绝（泛域名证书下保留浏览器 HTTP/2 连接复用），含端口或 IP 的 Host 不影响入 ban 的来源。验证出站测速 sh-ct-v4.ip.zstaticcdn.com:80。 |
 | T10–T11 | 双族源记录和内核区间覆盖；坏候选、过期、临时 DNS 失败及 NXDOMAIN；在同一宿主机 logrotate state 下受控轮转，reopen 后再次发测试请求，每个新事件只被消费一次。 |

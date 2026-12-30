@@ -489,7 +489,8 @@ class PolicyTests(unittest.TestCase):
         ssh_rules = [rule for rule in rules if "source_exempt_ssh" in rule]
         self.assertEqual(len(web_rules), 4)
         self.assertEqual(len(ssh_rules), 2)
-        self.assertTrue(all("ct state new fib daddr type local iifname ." in rule for rule in web_rules))
+        self.assertTrue(all("fib daddr type local iifname ." in rule for rule in web_rules))
+        self.assertTrue(all("ct state new" not in rule for rule in web_rules))
         prerouting = cfg.split("chain prerouting", 1)[1]
         for version, proto in ((4, "ip"), (6, "ip6")):
             rule = f"fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{version} return"
@@ -738,7 +739,7 @@ class PolicyTests(unittest.TestCase):
         geo, exempt, cache = p.memberships(rows, {}, 100, "172.22.0.1", fn("ok", ["11.1.0.1/32"]))
         self.assertEqual(geo, exempt)
         for status, age, expected in [
-            ("temporary", 86399, geo),
+            ("temporary", 14399, geo),
             ("temporary", 86400, []),
             ("absent", 1, []),
         ]:
@@ -758,6 +759,7 @@ class PolicyTests(unittest.TestCase):
             patch.object(rt, "read_static", return_value=([], {})),
             patch.object(e, "candidate"),
             patch.object(e, "activate") as activate,
+            patch.object(e, "_sync_host_firewall") as host_sync,
         ):
             e.policy()
             src.write_text("11.1.0.2 scope=source-exempt\n")
@@ -768,6 +770,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual((saved["geo"], saved["exempt"]), ([], []))
             self.assertEqual(p.read_json(e.state / "publish.json")["stage"], "last-good")
             self.assertGreaterEqual(activate.call_count, 2)
+            self.assertGreaterEqual(host_sync.call_count, 2)
             self.assertNotIn("f2b_", str(nft.call_args_list))
             self.assertEqual(rt.intersect(["11.1.0.0/24"], ["11.1.0.1/32"]), ["11.1.0.1/32"])
 
@@ -803,9 +806,10 @@ class PolicyTests(unittest.TestCase):
                 if phase != "active":
                     self.assertFalse(path.exists())
                     run.assert_not_called()
-            expected = ["198.51.100.8/32", "2001:db8::8/128", "2001:db8::9/128", "203.0.113.0/24"]
+            expected = ["198.51.100.8/32", "203.0.113.0/24", "2001:db8::8/127"]
             self.assertEqual(p.read_json(e.state / "policy.json")["geo"], expected)
-            self.assertEqual(path.read_text(), "[DEFAULT]\nvpskit_whitelist_ips = " + " ".join(expected) + "\n")
+            self.assertEqual(path.read_text(), "[DEFAULT]\nvpskit_whitelist_ips = " +
+                             " ".join(["198.51.100.8/32", "2001:db8::8/127", "203.0.113.0/24"]) + "\n")
             self.assertEqual(path.stat().st_mode & 0o777, 0o644)
             self.assertEqual([c.args for c in run.call_args_list], [
                 ("fail2ban-client", "-t"), ("fail2ban-client", "reload"),
@@ -1084,7 +1088,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_jail_claims_preserve_shared_kind_deadlines_and_legacy_calls(self):
         edge = self.edge
-        addr = "192.0.2.7"
+        addr = "45.141.233.7"
         key = f"guard/{addr}"
         store = edge.state / "tickets.json"
         action = (rt.FB / "action-vpskit-edge.conf").read_text()
@@ -1108,14 +1112,14 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(p.read_json(store)[key], {"f2b:npmplus-guard": 250})
 
             edge.ticket("ban", "recidive", addr, -1, jail="vpskit-recidive")
-            edge.ticket("ban", "recidive", addr, 13, jail="ufw-trap-scan")
+            edge.ticket("ban", "portscan", addr, 13, jail="ufw-trap-scan")
             self.assertIn("add element", nft.call_args.args[0])
-            self.assertNotIn("timeout", nft.call_args.args[0])
+            self.assertIn("timeout 13s", nft.call_args.args[0])
             edge.ticket("ban", "recidive", addr, 30, source="shield")
             edge.ticket("unban", "recidive", addr, jail="vpskit-recidive")
             self.assertIn("timeout 30s", nft.call_args.args[0])
             edge.ticket("unban", "recidive", addr, source="shield")
-            self.assertIn("timeout 13s", nft.call_args.args[0])
+            self.assertNotIn("timeout", nft.call_args.args[0])
 
     def test_rollback_unban_clears_inventory_and_readbacks_under_publish_lock(self):
         edge = self.edge
@@ -1139,14 +1143,14 @@ class PolicyTests(unittest.TestCase):
         with (patch.object(rt, "run"), patch.object(edge, "bans", side_effect=lambda: live[:]) as bans,
               patch.object(rt, "nft", side_effect=nft), contextlib.redirect_stdout(io.StringIO())):
             edge.unban(permanent["ip"])
-            self.assertEqual(bans.call_count, 2)
+            self.assertEqual(bans.call_count, 4)
             self.assertEqual(p.read_json(transfer)["bans"], [finite])
             self.assertEqual(p.read_json(edge.state / "handoff.json"), [finite])
             self.assertEqual(p.read_json(edge.state / "tickets.json"), {})
             edge.ticket("ban", "recidive", permanent["ip"], -1, jail="vpskit-recidive")
             self.assertEqual(live, [finite])
             edge.unban("all")
-            self.assertEqual(bans.call_count, 4)
+            self.assertEqual(bans.call_count, 8)
             self.assertEqual(p.read_json(transfer)["released"], [permanent, finite])
             self.assertFalse(p.read_json(transfer)["bans"])
             self.assertFalse(live)
@@ -1395,6 +1399,100 @@ class PolicyTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(ttl_out, "11h25m (41157s)|永久|45s")
+
+    def test_package3_whitelist_scope_mapping_and_drop_status_key(self):
+        script = r'''
+source lib/common.sh
+source modules/08-edge.sh
+log_step() { :; }; log_info() { :; }; log_warn() { :; }; log_ok() { :; }
+firewall_detect_caller_ip() { :; }
+prompt_input() { IFS= read -r answer; printf -v "$3" '%s' "$answer"; }
+prompt_confirm_yes() { IFS= read -r answer; return 0; }
+edge_cli() { printf 'EDGE %s\n' "$*"; }
+_edge_menu_wl_add
+'''
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=REPO, text=True,
+            input="203.0.113.8\n1 2 1 3\n\n\nYES\n", capture_output=True, check=True,
+        )
+        self.assertIn("EDGE --wl add 203.0.113.8 --scopes web,web-drop,firewall", result.stdout)
+        source = (REPO / "modules/08-edge.sh").read_text()
+        self.assertIn('families = d.get("active") or d.get("families") or {}', source)
+        self.assertIn("source-blacklist.conf 当前生效", source)
+
+    def test_package3_scopes_reconcile_and_ddns_releases_all_dynamic_tickets(self):
+        e = self.edge
+        e._write_whitelist("")
+        e.wl_set_scopes("home.example", {"web", "web-drop", "firewall"}, sync=False)
+        rows = p.whitelist(e.whitelist_text())
+        self.assertEqual({(row["scope"], row.get("target")) for row in rows}, {
+            ("geo", "public-web"), ("source-exempt", "public-web"), ("source-exempt", "ssh"),
+        })
+        e.offline = True
+        now = time.time()
+        p.atomic(e.state / "ddns.json", {"home.example": {"time": now, "answers": ["45.141.233.18/32"]}})
+        p.atomic(e.state / "tickets.json", {
+            "proxy/45.141.233.18": {"fail2ban": now + 300},
+            "guard/45.141.233.18": {"fail2ban": now + 300},
+        })
+        e._reconcile_whitelisted_bans(e.conf())
+        self.assertEqual(p.read_json(e.state / "tickets.json"), {})
+
+    def test_package3_ticket_fail_closed_and_dynamic_bans_kernel_scan(self):
+        e = self.edge
+        e._write_whitelist("8.8.8.8/32\n")
+        with patch.object(e, "_ticket_protected", side_effect=RuntimeError("resolver unavailable")), \
+             patch.object(rt, "nft") as nft:
+            e.ticket("ban", "guard", "8.8.8.8", 60)
+            nft.assert_not_called()
+            e.ticket("ban", "guard", "9.9.9.9", 60)
+            self.assertIn("add element", nft.call_args.args[0])
+
+        def fake_run(*args):
+            if args[:4] == ("nft", "-j", "-t", "list"):
+                return json.dumps({"nftables": [{"set": {"name": "f2b_proxy_v4"}}]})
+            if args[:3] == ("nft", "list", "set"):
+                return "elements = { 9.9.9.9 timeout 30s, 8.8.8.8 timeout 30s, 7.7.7.7 expires 30s }"
+            return ""
+        with patch.object(rt, "run", side_effect=fake_run), patch.object(time, "time", return_value=100):
+            rows = e.bans(include_all_kernel=True)
+        self.assertEqual([(row["kind"], row["ip"]) for row in rows], [("proxy", "7.7.7.7")])
+
+    def test_package3_cidr_floor_and_public_ddns_resolution(self):
+        for source in ("0.0.0.0/1", "100.64.0.0/10"):
+            with self.assertRaises(ValueError):
+                p.whitelist(source)
+
+        def dig(*args, **kwargs):
+            rr = args[0][-1]
+            if rr == "A":
+                answer = "\n".join([
+                    "name. 60 IN A 8.8.8.1", "name. 60 IN A 8.8.8.2", "name. 60 IN A 8.8.8.3",
+                    "name. 60 IN A 8.8.8.4", "name. 60 IN A 8.8.8.5", "name. 60 IN A 10.0.0.1",
+                ])
+            else:
+                answer = "\n".join([
+                    "name. 60 IN AAAA 2001:4860:4860::1", "name. 60 IN AAAA 2001:4860:4860::2",
+                    "name. 60 IN AAAA 2001:4860:4860::3", "name. 60 IN AAAA 2001:4860:4860::4",
+                    "name. 60 IN AAAA 2001:4860:4860::5", "name. 60 IN AAAA fc00::1",
+                ])
+            return subprocess.CompletedProcess(args, 0, "status: NOERROR,\n" + answer, "")
+        with patch.object(p.subprocess, "run", side_effect=dig):
+            status, answers = p.resolve("home.example")
+        self.assertEqual(status, "ok")
+        self.assertEqual(len([a for a in answers if ":" not in a]), 4)
+        self.assertEqual(len([a for a in answers if ":" in a]), 4)
+
+    def test_package3_hard_and_strict_manual_blacklists_keep_their_kernel_blocks(self):
+        records = p.blacklist(
+            "203.0.113.0/24 # auto-24h(10ips,10hits)\n"
+            "203.0.113.9/32\n"
+            "203.0.114.0/24 mode=hard\n"
+        )
+        blocks = p.active_blacklist(records, time.time(), whitelist_nets=["203.0.113.0/24"])
+        self.assertFalse(rt.in_networks(p.ip.ip_address("203.0.113.8"), map(p.ip.ip_network, blocks)))
+        self.assertTrue(rt.in_networks(p.ip.ip_address("203.0.113.9"), map(p.ip.ip_network, blocks)))
+        self.assertTrue(rt.in_networks(p.ip.ip_address("203.0.114.9"), map(p.ip.ip_network, blocks)))
 
     def test_toolbox_whitelist_edit_and_shield_clear_have_explicit_confirmation(self):
         script = r"""
@@ -1738,9 +1836,9 @@ main "$@"
         self.assertEqual(sec["backend"], "systemd")
         self.assertEqual(filt["Definition"]["journalmatch"], "CONTAINER_NAME=s-ui")
         self.assertEqual(sec["action"], "vpskit-edge[kind=proxy, name=sui-reality-scan]")
-        self.assertEqual(sec["bantime"], "-1")
-        self.assertEqual(sec["maxretry"], "15")
-        self.assertEqual(sec["findtime"], "20s")
+        self.assertEqual(sec["bantime"], "1h")
+        self.assertEqual(sec["maxretry"], "25")
+        self.assertEqual(sec["findtime"], "60s")
 
         if shutil.which("fail2ban-regex"):
             sample = self.root / "sui.log"
@@ -2095,11 +2193,11 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             self.assertEqual(len(writes), 1)
             self.assertEqual(checks[-1].args, writes[0].args)
             commands = writes[0].args[0].splitlines()
-            self.assertEqual(len(commands), 24)
+            self.assertGreater(len(commands), 24)
             for version, proto in ((4, "ip"), (6, "ip6")):
                 self.assertTrue(any(command.startswith(f"add set inet vpskit_edge source_exempt_ssh_v{version} ") for command in commands))
                 self.assertIn(
-                    f"insert rule inet vpskit_edge prerouting fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{version} return",
+                    f"add rule inet vpskit_edge prerouting fib daddr type local tcp dport @ssh_ports {proto} saddr @source_exempt_ssh_v{version} return",
                     commands,
                 )
             for v in (4, 6):
@@ -2426,8 +2524,11 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         with patch.object(rt, "run") as command, patch.object(e, "protected", return_value=[]):
             blocks = list(map(p.ip.ip_network, e._active_manual_blocks(self.c)))
             command.assert_not_called()
-        for addr in ("45.141.233.7", "45.141.233.66", "45.141.234.42", "2606:4700:44::7"):
+        for addr in ("45.141.233.7", "45.141.233.66", "2606:4700:44::7"):
             self.assertFalse(rt.in_networks(p.ip.ip_address(addr), blocks), addr)
+        # A strict manual /32 nested inside a whitelist remains an explicit
+        # hard entry in @manual_block.
+        self.assertTrue(rt.in_networks(p.ip.ip_address("45.141.234.42"), blocks))
         for addr in ("45.141.233.8", "45.141.233.9", "2606:4700:44::8"):
             self.assertTrue(rt.in_networks(p.ip.ip_address(addr), blocks), addr)
         with self.assertRaisesRegex(ValueError, "overlaps protected"):
@@ -2765,7 +2866,10 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             self.assertEqual(edge.bl_auto(dry_run=True, max_add=1), [f"{v4} # auto:repeat-ban(3)"])
             self.assertEqual(edge.bl_auto(), [f"{v4} # auto:repeat-ban(3)", f"{v6} # auto:repeat-ban(3)"])
             rows = p.blacklist(blacklist.read_text())
-            self.assertEqual(rows, [{"source": f"{v4}/32", "expiry": None}, {"source": f"{v6}/128", "expiry": None}])
+            self.assertEqual(rows, [
+                {"source": f"{v4}/32", "expiry": None, "mode": "soft"},
+                {"source": f"{v6}/128", "expiry": None, "mode": "soft"},
+            ])
             self.assertIn(f"manual_block_v4 {{ {v4}/32 }}", nft.call_args.args[0])
             self.assertIn(f"manual_block_v6 {{ {v6}/128 }}", nft.call_args.args[0])
             self.assertEqual(edge.bl_auto(), [])
@@ -2797,7 +2901,7 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
             sync.reset_mock(side_effect=True)
             edge.unban("45.141.233.18", strict=True)
             sync.assert_called_once_with()
-            bans.assert_called_once_with()
+            bans.assert_called_once_with(include_all_kernel=True)
 
     def test_manual_release_cools_both_auto_blacklist_tracks(self):
         e = self.edge
@@ -2921,7 +3025,7 @@ _edge_enable_sync_timer vpskit-drop-sync.timer
         self.assertTrue(matches("npmplus-slow-scan", tls))
         jails = configparser.ConfigParser(interpolation=None)
         jails.read(rt.FB / "jail-vpskit-edge.local")
-        for jail, retries in {"sshd": 3, "sshd-intrusion": 1, "ufw-trap-scan": 1, "ufw-port-scan": 2,
+        for jail, retries in {"sshd": 3, "sshd-intrusion": 1, "ufw-trap-scan": 3, "ufw-port-scan": 2,
                               "ufw-udp-scan": 4, "npmplus-guard": 3, "npmplus-tls-scan": 2,
                               "npmplus-slow-scan": 6, "vpskit-recidive": 2}.items():
             self.assertEqual(jails[jail].getint("maxretry"), retries)

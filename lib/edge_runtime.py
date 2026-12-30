@@ -74,6 +74,7 @@ from edge_policy import (
     sha,
     srv_ports,
     suggest_blacklist_subnets,
+    subtract_networks,
     validate_feed,
     whitelist,
     with_site_defaults,
@@ -516,7 +517,22 @@ class Edge:
                     admin.add(int(value))
                 else:
                     admin.discard(int(value))
-        return config(dict(updated, admin_tcp=sorted(admin)))
+        public_tcp = set(c.get("public_tcp", ()))
+        public_udp = set(c.get("public_udp", ()))
+        for stack in self.stacks():
+            entry = registry.STACKS[stack]
+            for key in entry.public_tcp:
+                value = ports.get(key, "")
+                if value.isdigit():
+                    public_tcp.add(int(value))
+            for key in entry.public_udp:
+                value = ports.get(key, "")
+                if value.isdigit():
+                    public_udp.add(int(value))
+        public_tcp -= {80, 443, *c["ssh_tcp"], *admin}
+        public_udp.discard(443)
+        return config(dict(updated, admin_tcp=sorted(admin), public_tcp=sorted(public_tcp),
+                           public_udp=sorted(public_udp)))
 
     def shield_origin(self):
         if not self.shield_enabled():
@@ -595,15 +611,10 @@ class Edge:
         records = whitelist(raw)
         extra = ""
         if not self.standalone:
-            # Legacy snapshots remain byte-identical. Attach optional rescue rules only on demand.
+            # Reconcile the complete owned chain so rescue rules cannot drift
+            # ahead of wan/admin guards during an upgrade.
             existing = set() if boot else self.kernel_sets()
-            for v in FAMILIES:
-                name = f"source_exempt_ssh_v{v}"
-                if name not in existing:
-                    proto = "ip" if v == 4 else "ip6"
-                    extra += (f"add set {TABLE} {name} {{ type ipv{v}_addr; flags interval; auto-merge; }}\n"
-                              f"insert rule {TABLE} prerouting fib daddr type local tcp dport @ssh_ports "
-                              f"{proto} saddr @{name} return\n")
+            extra = guard.online_delta(firewall(c, plan=self.plan), existing)
             atomic(self.state / "ssh-rescue", "1\n")
         if boot:
             records = [r for r in records if "/" in r["source"]]
@@ -621,6 +632,8 @@ class Edge:
             else:
                 ssh.extend(fresh.get(record["source"], {}).get("answers", []))
         ssh = sorted(set(ssh))
+        hard_blocks = self._hard_blacklist_nets(c, ssh)
+        ssh = subtract_networks(ssh, hard_blocks)
         if self.standalone and not self.features()["whitelist"]:
             ssh = []
         if not self.offline:
@@ -640,6 +653,7 @@ class Edge:
         self._nft(batch, check=True)
         self._nft(batch)
         self._sync_fail2ban_whitelist(sources)
+        self._reconcile_whitelisted_bans(c, allowed_nets=sources)
         self._sync_host_firewall(c, force=force)
         self.sync_blacklist()
 
@@ -851,7 +865,7 @@ class Edge:
         with lock(self.state / "tickets.lock", emergency=force):
             if not path.exists():
                 require(not finish or force, "先执行 --edge-rollback")
-                atomic(path, {"bans": [] if self.offline or not table_exists() else self.bans()})
+                atomic(path, {"bans": [] if self.offline or not table_exists() else self.bans(include_all_kernel=True)})
         inventory = read_json(path)
         firewalld = self.plan.firewall_backend == "firewalld"
         if not inventory.get("restored"):
@@ -904,7 +918,7 @@ class Edge:
             elif table_exists():
                 require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
                         "refusing to remove unowned table")
-                pending = self.bans()
+                pending = self.bans(include_all_kernel=True)
                 if pending and firewalld:
                     old = {(r["kind"], r["ip"]): r["expiry"] for r in self.legacy()}
                     pending = [r for r in pending if not ticket_covers(old.get((r["kind"], r["ip"]), 0), r["expiry"])]
@@ -1012,7 +1026,7 @@ class Edge:
                                ("黑名单", self._active_manual_blocks(self.conf()))):
                 print(name, in_networks(addr, map(ip.ip_network, nets)))
             if not self.offline:
-                print("封禁", [r for r in self.bans() if r["ip"] == str(addr)])
+                print("封禁", [r for r in self.bans(include_all_kernel=True) if r["ip"] == str(addr)])
 
     def render(self, supplied=None, domain="example.com"):
         if not self.plan.web:
@@ -1283,11 +1297,16 @@ class Edge:
         except (RuntimeError, OSError, ValueError, KeyError):
             pass
 
-        public_tcp = {80, 443}
+        public_tcp = set()
+        public_udp = set()
         for k in (key for stack in self.stacks() for key in registry.STACKS[stack].public_tcp):
             val = ports.get(k, "")
             if val.isdigit():
                 public_tcp.add(int(val))
+        for k in (key for stack in self.stacks() for key in registry.STACKS[stack].public_udp):
+            val = ports.get(k, "")
+            if val.isdigit():
+                public_udp.add(int(val))
         admin_ports = [p for p in admin_ports if p not in public_tcp]
 
         return build_edge_config(
@@ -1298,6 +1317,7 @@ class Edge:
             bridge_gateway=bridge_gw,
             inherited=inherited,
             include_shield=self.shield_enabled(), stacks=self.selected_stacks(),
+            public_tcp=sorted(public_tcp), public_udp=sorted(public_udp),
         )
 
     def init_from_srv(
@@ -1731,11 +1751,20 @@ http {
                 raise
             records, codes, invalid = prev["records"], prev["countries"], str(e)
             geo, exempt, cache = memberships(records, read_json(cachepath, {}), now, c["bridge_gateway"])
+        hard_blocks = self._hard_blacklist_nets(c, [*geo, *exempt])
+        geo = subtract_networks(geo, hard_blocks)
+        exempt = subtract_networks(exempt, hard_blocks)
         if invalid:
             geo = intersect(prev["geo"], geo)
             exempt = intersect(prev["exempt"], exempt)
             codes = prev["countries"]
         atomic(cachepath, cache)
+        # Host SSH rules have an independent expiry lifecycle. Reconcile them
+        # before the NPMplus probe so a failed Web publication still removes
+        # expired grants instead of extending their lifetime until the next
+        # successful probe.
+        if self.offline or (self.state / "enabled").exists():
+            self._sync_host_firewall(c, force=force)
         if not invalid:
             self._sync_blacklist_best_effort(c)
         old_geo = prev.get("geo", [])
@@ -1795,6 +1824,8 @@ http {
         except Exception as e:
             atomic(journal, dict(stage="recovering", error=str(e), recovery=recovery))
             self._nft(hold)
+            with contextlib.suppress(Exception):
+                self._sync_host_firewall(c, force=force)
             if prev:
                 self.activate(recovery, old_probes)
                 self._nft(revision_batch(recovery))
@@ -1813,6 +1844,7 @@ http {
             self._sync_fail2ban_whitelist(self._active_whitelist_nets(c))
         else:
             self._sync_fail2ban_whitelist(geo)
+        self._reconcile_whitelisted_bans(c)
         keep = {version, recovery, BOOT}
         for child in self.ng.iterdir():
             if re.fullmatch("[0-9a-f]{24}", child.name) and child.name not in keep:
@@ -1852,7 +1884,7 @@ http {
                       note="", sync=True, force=False):
         """Atomically reconcile all capabilities for one canonical source."""
         valid = {"web", "web_drop", "firewall"}
-        scopes = set(scopes or ())
+        scopes = {str(scope).replace("-", "_") for scope in (scopes or ())}
         require(scopes and scopes <= valid, "invalid or empty whitelist scopes")
         target = whitelist_source(source)
         previous = whitelist_source(old_source) if old_source is not None else target
@@ -1882,10 +1914,10 @@ http {
             if clean_note:
                 suffix.append("# " + clean_note)
         new_entries = []
+        if "web" in scopes:
+            new_entries.append(" ".join([target, "scope=geo", "target=public-web", *suffix]))
         if "web_drop" in scopes:
             new_entries.append(" ".join([target, "scope=source-exempt", "target=public-web", *suffix]))
-        elif "web" in scopes:
-            new_entries.append(" ".join([target, "scope=geo", "target=public-web", *suffix]))
         if "firewall" in scopes:
             new_entries.append(" ".join([target, "scope=source-exempt", "target=ssh", *suffix]))
         kept = [line for index, line in enumerate(entries) if index not in remove]
@@ -1898,6 +1930,9 @@ http {
         self._write_whitelist(content)
         if sync and (self.state / "enabled").exists():
             self.policy(force=force)
+        if self.topology.exists() and (self.offline or (self.state / "enabled").exists()):
+            with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                self._reconcile_whitelisted_bans(self.conf())
         print("whitelist updated:", target, " ".join(sorted(scopes)))
 
     def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True,
@@ -2002,7 +2037,7 @@ http {
                 if target in geo:
                     # Remove every active ticket covered by the new network,
                     # including CIDR entries, after ignoreip was applied.
-                    covered = [row["ip"] for row in self.bans()
+                    covered = [row["ip"] for row in self.bans(include_all_kernel=True)
                                if ip.ip_address(row["ip"]) in net]
                     if not covered and net.num_addresses == 1:
                         # Keep the legacy single-host behaviour when a backend
@@ -2023,6 +2058,10 @@ http {
                         self.unban(addr, strict=False, publish_locked=True)
         else:
             self._sync_if_enabled(sync)
+        if op in ("add", "edit") and self.topology.exists() and (
+                self.offline or (self.state / "enabled").exists()):
+            with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                self._reconcile_whitelisted_bans(self.conf())
         print({"add": "whitelist added:", "edit": "whitelist updated:", "del": "whitelist removed:"}[op],
               f"{target} ({len(matches)} 条)" if op == "del" else entry)
 
@@ -2093,7 +2132,7 @@ http {
                 if not strict:
                     return "temporary", []
                 entry = cache.get(name, {})
-                if (0 <= now - entry.get("time", 0) < 86400
+                if (0 <= now - entry.get("time", 0) < 14400
                         and isinstance(entry.get("answers"), list)):
                     return "ok", entry["answers"]
                 status, answers = resolve(name)
@@ -2108,6 +2147,26 @@ http {
         except (AttributeError, ValueError, OSError, TypeError):
             if strict:
                 raise ValueError("cannot verify source whitelist for automatic blacklist") from None
+            return []
+
+    def _reconcile_whitelisted_bans(self, c, *, allowed_nets=None):
+        """Release dynamic bans that are now covered by the effective whitelist."""
+        try:
+            allowed = [ip.ip_network(n, strict=False) for n in
+                       (self._active_whitelist_nets(c) if allowed_nets is None else allowed_nets)]
+            if not allowed:
+                return []
+            released = []
+            for row in self.bans(include_all_kernel=True):
+                addr = ip.ip_address(row["ip"])
+                if any(addr.version == net.version and addr in net for net in allowed):
+                    self._unban_locked(row["ip"], strict=False, clear_blacklist=False)
+                    released.append(row["ip"])
+            return sorted(set(released))
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+            if self.offline:
+                return []
+            print(f"WARN whitelist ban reconciliation skipped ({error})")
             return []
 
     def source_whitelist_networks(self):
@@ -2175,8 +2234,16 @@ http {
             expires = datetime.fromtimestamp(expiry, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         exempt = exempt or any(item["scope"] == "source-exempt" for item in active)
         if scopes is not None:
+            merged_scopes = set(scopes)
+            for item in active:
+                if item.get("target", "public-web") == "ssh":
+                    merged_scopes.add("firewall")
+                elif item["scope"] == "source-exempt":
+                    merged_scopes.add("web_drop")
+                else:
+                    merged_scopes.add("web")
             def publish():
-                self.wl_set_scopes(addr, scopes, expires=expires, note=note, sync=False)
+                self.wl_set_scopes(addr, merged_scopes, expires=expires, note=note, sync=False)
                 self.policy()
                 require(target in self._active_whitelist_nets(self.conf()), "whitelist publication failed")
 
@@ -2262,6 +2329,25 @@ http {
                 raise
             return []
 
+    def _hard_blacklist_nets(self, c, allowed_nets=()):
+        path = self.sources / "source-blacklist.conf"
+        if not path.exists():
+            return []
+        try:
+            records = blacklist(path.read_text())
+            allowed = [ip.ip_network(n, strict=False) for n in allowed_nets]
+            result = []
+            for record in records:
+                net = ip.ip_network(record["source"])
+                if record.get("mode", "soft") == "hard" or (
+                    not getattr(record, "auto", record.get("auto", False))
+                    and any(net.version == a.version and net != a and net.subnet_of(a) for a in allowed)
+                ):
+                    result.append(str(net))
+            return result
+        except (OSError, ValueError, TypeError):
+            return []
+
     def _ensure_manual_block_sets(self):
         if self.offline:
             return False
@@ -2328,7 +2414,7 @@ http {
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic(path, {str(net): expiry for net, expiry in entries.items()})
 
-    def bl(self, op, source=None, days=None, expires=None, note="", sync=True):
+    def bl(self, op, source=None, days=None, expires=None, note="", sync=True, *, force=False, mode="soft"):
         path = self.sources / "source-blacklist.conf"
         raw = path.read_text() if path.exists() else (TPL / "source-blacklist.conf").read_text()
         records = blacklist(raw)
@@ -2353,6 +2439,7 @@ http {
         require(source, "source required")
         target = blacklist(source)[0]["source"]
         target_net = ip.ip_network(target)
+        require(mode in ("soft", "hard"), "invalid blacklist mode")
         removed = {target}
         if op == "del":
             exact = any(r["source"] == target for r in records)
@@ -2389,7 +2476,14 @@ http {
                     )
             if self.topology.exists():
                 active_blacklist([dict(source=target, expiry=None)], time.time(), self._protected_for_blacklist(self.conf()))
+                if not force and mode != "hard":
+                    allowed = self._active_whitelist_nets(self.conf())
+                    require(not any(target_net.version == net.version and target_net.subnet_of(net)
+                                    for net in map(ip.ip_network, allowed)),
+                            f"refusing to blacklist whitelisted source {target}; use --hard or --force")
             parts = [target]
+            if mode != "soft":
+                parts.append("mode=" + mode)
             if days is not None:
                 require(days > 0, "days must be > 0")
                 exp_str = datetime.fromtimestamp(time.time() + days * 86400, tz=timezone.utc).strftime(
@@ -2780,7 +2874,7 @@ http {
 
         banned_kinds = {}
         with contextlib.suppress(RuntimeError, OSError, ValueError):
-            for r in self.bans():
+            for r in self.bans(include_all_kernel=True):
                 banned_kinds.setdefault(r["ip"], set()).add(r["kind"])
 
         backend = "firewalld" if self.plan.firewall_backend == "firewalld" else "UFW"
@@ -3051,11 +3145,35 @@ http {
                     return
                 require(jail is None or jail in self.plan.jails, "unmanaged jail")
             try:
-                protected = self._ticket_protected(self.conf())
-            except (OSError, RuntimeError, TypeError, ValueError):
-                # Keep the static fail-closed protections when an offline test
-                # root has no ``ip`` or resolver data available.
-                protected = list(map(ip.ip_network, self.conf().get("protected", ())))
+                c = self.conf()
+                protected = self._ticket_protected(c)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                # Fail closed even when resolver, ``ip`` or host firewall
+                # discovery is unavailable. Literal whitelist rows are parsed
+                # independently so a resolver failure cannot make them unsafe.
+                with contextlib.suppress(Exception):
+                    c = self.conf()
+                c = c if isinstance(c, dict) else {}
+                protected = set(PROTECTED)
+                for source in c.get("protected", ()):
+                    with contextlib.suppress(ValueError, TypeError):
+                        protected.add(ip.ip_network(source))
+                for row in c.get("web", ()):
+                    with contextlib.suppress(ValueError, TypeError, KeyError):
+                        protected.add(ip.ip_network(row["address"]))
+                with contextlib.suppress(ValueError, TypeError, KeyError):
+                    if c.get("bridge_gateway"):
+                        protected.add(ip.ip_network(c["bridge_gateway"]))
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                    for row in whitelist(self.whitelist_text()):
+                        if "/" in row["source"]:
+                            protected.add(ip.ip_network(row["source"]))
+                    cache = read_json(self.state / "ddns.json", {})
+                    if isinstance(cache, dict):
+                        for row in whitelist(self.whitelist_text()):
+                            if "/" not in row["source"]:
+                                for answer in cache.get(row["source"], {}).get("answers", ()):
+                                    protected.add(ip.ip_network(answer))
             if in_networks(peer_address(addr), protected):
                 return
         claim = source if jail is None else f"f2b:{jail}"
@@ -3093,17 +3211,44 @@ http {
         return {"fail2ban": value} if isinstance(value, int) else value.copy()
 
     def _ticket_protected(self, c, *, resolve_ddns=True):
-        dynamic = self.protected(c, allow_missing_resolv=not resolve_ddns) if not self.offline else map(ip.ip_network, c["protected"])
-        if resolve_ddns:
-            allowed = self._active_whitelist_nets(c, strict=True)
-        else:
-            cache = {}
-            with contextlib.suppress(OSError, ValueError):
+        nets = set(PROTECTED)
+        nets.update(ip.ip_network(s) for s in c.get("protected", ()))
+        nets.update(ip.ip_network(r["address"]) for r in c.get("web", ()) if r.get("address"))
+        try:
+            if not self.offline:
+                nets.update(self.protected(c, allow_missing_resolv=True))
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            pass
+        try:
+            if resolve_ddns:
+                allowed = self._active_whitelist_nets(c, strict=True)
+            else:
                 cache = read_json(self.state / "ddns.json", {})
-            allowed = ignore_ips(self.whitelist_text(), cache if isinstance(cache, dict) else {}, time.time())
-        nets = {*PROTECTED, *dynamic, *map(ip.ip_network, allowed)}
+                allowed = ignore_ips(self.whitelist_text(), cache if isinstance(cache, dict) else {}, time.time())
+            nets.update(map(ip.ip_network, allowed))
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                cache = read_json(self.state / "ddns.json", {})
+                nets.update(map(ip.ip_network, ignore_ips(self.whitelist_text(), cache, time.time())))
+        # Independently retain literal entries and cached DDNS answers when a
+        # higher-level whitelist calculation failed.
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            now = time.time()
+            cache = read_json(self.state / "ddns.json", {})
+            for record in whitelist(self.whitelist_text()):
+                if record["expiry"] is not None and record["expiry"] <= now:
+                    continue
+                if "/" in record["source"]:
+                    nets.add(ip.ip_network(record["source"]))
+                else:
+                    entry = cache.get(record["source"], {})
+                    if isinstance(entry, dict):
+                        nets.update(ip.ip_network(answer) for answer in entry.get("answers", ()) if isinstance(answer, str))
         if not self.standalone or self.offline:
-            nets.update(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=not self.offline)))
+            try:
+                nets.update(map(ip.ip_network, ssh_peers(run, c["ssh_tcp"], strict=False)))
+            except (OSError, RuntimeError, ValueError, TypeError):
+                pass
         if c.get("bridge_gateway"):
             nets.add(ip.ip_network(c["bridge_gateway"]))
         return nets
@@ -3145,7 +3290,7 @@ http {
             for kind, addr in sorted(keys):
                 self.write_ticket(kind, addr, live, now, protected=protected)
 
-    def bans(self):
+    def bans(self, *, include_all_kernel=False):
         result = []
         if self.offline:
             for key, claims in read_json(self.state / "tickets.json", {}).items():
@@ -3156,8 +3301,19 @@ http {
                     result.append(dict(kind=kind, ip=addr, expiry=expiry))
             return result
         # Mixed layouts can still be running the host-only table during Web attachment.
-        existing = self.kernel_sets() if self.standalone and self.plan.web else None
-        for kind in dict.fromkeys(self.jails().values()):
+        existing = None
+        if include_all_kernel or (self.standalone and self.plan.web):
+            try:
+                existing = self.kernel_sets()
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                existing = None
+        kinds = set(dict.fromkeys(self.jails().values()))
+        if include_all_kernel and existing is not None:
+            kinds.update(
+                match[1] for name in existing
+                if (match := re.fullmatch(r"f2b_(guard|scan|proxy|portscan|recidive|ssh)_v[46]", name))
+            )
+        for kind in sorted(kinds):
             for v in FAMILIES:
                 name = f"f2b_{kind}_v{v}"
                 if existing is not None and name not in existing:
@@ -3173,7 +3329,8 @@ http {
                     expiry = -1
                     duration = None
                     if "timeout" in words or "expires" in words:
-                        require("expires" in words, "missing dynamic expiry")
+                        if "expires" not in words:
+                            continue
                         expiry = time.time() + duration_seconds(words[words.index("expires") + 1])
                         if "timeout" in words:
                             duration = duration_seconds(words[words.index("timeout") + 1])
@@ -3248,14 +3405,17 @@ http {
         with lock(self.state / "tickets.lock"):
             path = self.state / "rollback.json"
             transfer = read_json(path)
-            rows = self.bans()
+            try:
+                rows = self.bans(include_all_kernel=True)
+            except TypeError:
+                rows = self.bans()
             records = read_json(self.state / "handoff.json", [])
             atomic(self.state / "handoff.json", [r for r in records if addr and r["ip"] != addr])
             live = read_json(self.state / "tickets.json", {})
             if addr is None:
                 live = {}
             else:
-                for kind in self.plan.ban_kinds:
+                for kind in BAN_KINDS:
                     live.pop(f"{kind}/{addr}", None)
             atomic(self.state / "tickets.json", live)
             if transfer is not None:
@@ -3272,7 +3432,11 @@ http {
             if batch:
                 self._nft("".join(batch))
             if transfer is not None:
-                require(not any(addr is None or r["ip"] == addr for r in self.bans()),
+                try:
+                    remaining = self.bans(include_all_kernel=True)
+                except TypeError:
+                    remaining = self.bans()
+                require(not any(addr is None or r["ip"] == addr for r in remaining),
                         "rollback unban: kernel readback still contains the released address")
 
     def legacy(self, *, include_retired=False):
@@ -3352,7 +3516,7 @@ http {
         if not records:
             return
         protected = self._ticket_protected(self.conf())
-        current = {(r["kind"], r["ip"]): r["expiry"] for r in self.bans()}
+        current = {(r["kind"], r["ip"]): r["expiry"] for r in self.bans(include_all_kernel=True)}
         for r in records:
             if (r["expiry"] == -1 or r["expiry"] > time.time() + 2) and not in_networks(
                     peer_address(r["ip"]), protected):
@@ -3719,40 +3883,8 @@ http {
             # Terse output omits elements, including potentially large DROP lists.
             objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
             sets = {obj["set"]["name"] for obj in objects if "set" in obj}
-            commands = []
-            if set(c["admin_tcp"]) != set(updated["admin_tcp"]):
-                commands.append(replacement("admin_tcp", list(map(str, updated["admin_tcp"]))).strip())
-            for v, addr in ((4, "ip"), (6, "ip6")):
-                name = f"source_exempt_ssh_v{v}"
-                if name not in sets:
-                    commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; flags interval; auto-merge; }}")
-                    commands.append(
-                        f"insert rule {TABLE} prerouting fib daddr type local tcp dport @ssh_ports "
-                        f"{addr} saddr @{name} return"
-                    )
-            for v in FAMILIES:
-                for set_prefix, flags, rule_fn in (
-                    ("f2b_proxy", "flags timeout;", proxy_drop_rules),
-                    ("f2b_portscan", "flags timeout;", portscan_drop_rules),
-                    ("f2b_recidive", "flags timeout;", recidive_drop_rules),
-                    ("manual_block", "flags interval; auto-merge;", manual_block_drop_rules),
-                ):
-                    if set_prefix == "f2b_proxy" and "02-s-ui" not in self.stacks():
-                        continue
-                    name = f"{set_prefix}_v{v}"
-                    if name not in sets:
-                        commands.append(f"add set {TABLE} {name} {{ type ipv{v}_addr; {flags} }}")
-                        commands.extend(f"add rule {TABLE} prerouting {rule}" for rule in rule_fn(v))
-            if "02-s-ui" not in self.stacks() and sets & {"f2b_proxy_v4", "f2b_proxy_v6"}:
-                # Only detach references to the retired sets in our own prerouting chain.
-                chain = json.loads(run("nft", "-j", "-a", "list", "chain", "inet", "vpskit_edge", "prerouting"))
-                for entry in chain["nftables"]:
-                    rule = entry.get("rule", {})
-                    if re.search(r'"@f2b_proxy_v[46]"', json.dumps(rule.get("expr"))):
-                        commands.append(f"delete rule {TABLE} prerouting handle {int(rule['handle'])}")
-                for name in sorted(sets & {"f2b_proxy_v4", "f2b_proxy_v6"}):
-                    commands.append(f"delete set {TABLE} {name}")
-            delta = "\n".join(commands)
+            remove_sets = {name for name in sets if name.startswith("f2b_proxy_v") and "02-s-ui" not in self.stacks()}
+            delta = guard.online_delta(rules, sets, remove_sets=remove_sets)
             overlay = self._fail2ban_overlay(upgrade=True, update_cache=False)
             units = {name: (TPL / "systemd" / name).read_bytes() for name in SYNC_UNITS}
             npm_files = {name: (TPL / "npmplus" / name).read_bytes() for name in ("Dockerfile", "patch-logging.sh")}
@@ -4580,14 +4712,14 @@ http {{
 
         # 1. Fail2ban dynamic sets
         try:
-            active_bans = [r for r in self.bans() if r["ip"] == addr]
+            active_bans = [r for r in self.bans(include_all_kernel=True) if r["ip"] == addr]
             dynamic.update(state="blocked" if active_bans else "clear", bans=active_bans)
             if active_bans:
                 for b in active_bans:
                     rem = "永久" if b["expiry"] == -1 else f"剩余 {max(0, round(b['expiry'] - time.time()))}s"
                     print(f"  1. 动态行为封禁 (Fail2ban) : [拦截!] 命中集合 f2b_{b['kind']}_v{ver_fam} ({rem}) -> 解封: vpskit --unban {addr}")
             else:
-                print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / proxy / ssh 封禁集合中")
+                print("  1. 动态行为封禁 (Fail2ban) : [正常] 未在 guard / scan / proxy / portscan / recidive / ssh 封禁集合中")
         except (RuntimeError, ValueError):
             print("  1. 动态行为封禁 (Fail2ban) : [跳过] inet vpskit_edge 表尚未加载")
 
@@ -4613,21 +4745,48 @@ http {{
                         f"  2a. 手工来源黑名单         : [拦截!] 命中手工黑名单 ({', '.join(bl_hit)})，内核 prerouting 全端口静默丢弃\n"
                         f"                               -> 移除: vpskit --bl del {bl_hit[0]}"
                     )
+                try:
+                    kernel_bl = run("nft", "get", "element", "inet", "vpskit_edge",
+                                    f"manual_block_v{ver_fam}", f"{{ {addr} }}")
+                    kernel_match = bool(re.search(r"elements\s*=\s*\{\s*[^}]+", kernel_bl))
+                    if kernel_match != bool(bl_hit):
+                        print("  2a. 手工来源黑名单         : [运行态漂移] 配置推断与 manual_block 内核集合不一致，请执行 vpskit --bl sync")
+                except RuntimeError:
+                    pass
             except (ValueError, OSError) as e:
                 print(f"  2a. 手工来源黑名单         : [异常] 名单解析失败 ({e})")
 
         # 2. Spamhaus DROP kernel set
         try:
+            effective_exempt = set()
+            wl_path = self.sources / "source-whitelist.conf"
+            if wl_path.exists():
+                try:
+                    _, exempt_now, _, _ = memberships(
+                        whitelist(wl_path.read_text()), read_json(self.state / "ddns.json", {}),
+                        time.time(), gateway, split=True,
+                    )
+                    effective_exempt = set(exempt_now)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    # A missing resolver must not abort an otherwise useful
+                    # diagnostic report. Cached or literal layers are shown
+                    # by the dedicated whitelist section below.
+                    effective_exempt = set()
             run("nft", "list", "table", "inet", "vpskit_edge")
             try:
                 drop_out = run("nft", "get", "element", "inet", "vpskit_edge", f"drop_v{ver_fam}", f"{{ {addr} }}")
                 m_el = re.search(r"elements\s*=\s*\{\s*([^}\s]+)", drop_out)
                 matched_net = m_el[1] if m_el else "drop_v" + str(ver_fam)
-                intelligence.update(drop=matched_net, state="blocked")
-                print(
-                    f"  2. 恶意网段情报 (DROP)     : [拦截!] 命中 Spamhaus DROP 网段 ({matched_net})，连接会在内核层静默丢弃\n"
-                    f"                               -> 若确认误伤需豁免公网 Web 访问: vpskit --wl add {addr} --exempt"
-                )
+                if in_networks(addr_obj, map(ip.ip_network, effective_exempt)):
+                    intelligence.update(drop=matched_net, state="exempt")
+                    ports = [443, *c.get("public_tcp", ()), *c.get("public_udp", ())]
+                    print(f"  2. 恶意网段情报 (DROP)     : [已豁免] 命中 {matched_net}，source_exempt_web 覆盖公网端口 {','.join(map(str, sorted(set(ports))))}")
+                else:
+                    intelligence.update(drop=matched_net, state="blocked")
+                    print(
+                        f"  2. 恶意网段情报 (DROP)     : [拦截!] 命中 Spamhaus DROP 网段 ({matched_net})，连接会在内核层静默丢弃\n"
+                        f"                               -> 若确认误伤需豁免公网 Web 访问: vpskit --wl add {addr} --exempt"
+                    )
             except RuntimeError:
                 if intelligence["state"] != "blocked":
                     intelligence["state"] = "exempt" if intelligence.get("exempt") else "clear"
@@ -4641,12 +4800,15 @@ http {{
         try:
             records = whitelist(wl_raw)
             now = time.time()
-            geo_nets, exempt_nets, _ = memberships(
+            geo_nets, exempt_nets, ssh_nets, _ = memberships(
                 records, read_json(self.state / "ddns.json", {}), now, gateway,
                 lookup=lambda _: ("temporary", []),
+                split=True, all_sources=True,
             )
+            public_ports = sorted({443, *c.get("public_tcp", ()), *c.get("public_udp", ())})
             in_exempt = any(addr_obj in ip.ip_network(n) for n in exempt_nets if ip.ip_network(n).version == ver_fam)
             in_geo = any(addr_obj in ip.ip_network(n) for n in geo_nets if ip.ip_network(n).version == ver_fam)
+            in_ssh = any(addr_obj in ip.ip_network(n) for n in ssh_nets if ip.ip_network(n).version == ver_fam)
             expired_hit = any(
                 r["expiry"] is not None
                 and r["expiry"] <= now
@@ -4657,7 +4819,10 @@ http {{
             )
             if in_exempt:
                 trusted.update(state="exempt", scope="source-exempt")
-                print("  3. 手工来源白名单          : [已豁免] 命中 scope=source-exempt (豁免普通站地区 451 + 公网 Web 新连接 DROP)")
+                print(f"  3. 手工来源白名单          : [已豁免] 命中 scope=source-exempt (豁免普通站地区 451 + 公网端口 {','.join(map(str, public_ports))} 新连接 DROP)")
+            elif in_ssh:
+                trusted.update(state="exempt", scope="ssh")
+                print(f"  3. 手工来源白名单          : [已豁免] 命中 target=ssh (保护 SSH 端口 {','.join(map(str, c.get('ssh_tcp', ())))})")
             elif in_geo:
                 trusted.update(state="exempt", scope="geo")
                 print("  3. 手工来源白名单          : [已豁免] 命中 scope=geo (豁免普通站地区 451)")

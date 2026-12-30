@@ -265,7 +265,7 @@ class StackSelectionTests(unittest.TestCase):
               patch("builtins.print")):
             edge.upgrade_runtime()
             batch = next(call.args[0] for call in nft.call_args_list if not call.kwargs.get("check"))
-            self.assertIn("delete rule inet vpskit_edge prerouting handle 42", batch)
+            self.assertIn("flush chain inet vpskit_edge prerouting", batch)
             self.assertIn("delete set inet vpskit_edge f2b_proxy_v6", batch)
             self.assertNotIn("ops-sui", (self.ops / "edge.json").read_text())
             self.assertNotIn("f2b_proxy", (edge.nftdir / "edge.nft").read_text())

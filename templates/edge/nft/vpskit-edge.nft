@@ -1,7 +1,6 @@
 table inet vpskit_edge {
 __SETS__
     chain intel_drop_check {
-__EXEMPT__
         ip saddr @drop_v4 counter drop
         ip6 saddr @drop_v6 counter drop
     }

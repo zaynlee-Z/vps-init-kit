@@ -273,6 +273,7 @@ function notify(message, danger = false) {
 
 function errorText(error) {
   if (error.message === 'invalid or expired challenge') return t('challengeError');
+  if (error.message === 'fresh 2FA required') return t('fresh2fa');
   return t({
     auth: 'authError', locked: 'lockedError', invalid: 'inputError', request: 'inputError',
     inactive: 'inactiveError', operation_failed: 'operationError', audit: 'auditError',
@@ -735,6 +736,18 @@ function peerChannel(ip) {
   if (ip === '127.0.0.1' || ip === '::1') return 'peerLoopback';
   if (ip && ip === state.suiNetIP) return 'peerSui';
   return '';
+}
+
+function rescueAddress(value, suiNetIP) {
+  const ip = String(value || '').trim().toLowerCase();
+  if (!ip) return false;
+  if (ip === String(suiNetIP || '').trim().toLowerCase()) return true;
+  if (ip === '::1' || ip.startsWith('fd7a:115c:a1e0:')) return true;
+  const octets = ip.split('.');
+  if (octets.length !== 4 || octets.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) return false;
+  const [first, second] = octets.map(Number);
+  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31)
+    || (first === 192 && second === 168) || (first === 100 && second >= 64 && second <= 127);
 }
 
 function sourceWithCountry(label, country, ip, whitelisted) {
@@ -1336,7 +1349,7 @@ async function blockSource(source, changed) {
   }
 }
 
-function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
+function trustedDialog({ entry, source = '', notice = '', changed = () => {} } = {}) {
   const { dialog, body } = createDialog(t(entry ? 'editTrusted' : 'addTrusted'));
   const src = input({ value: entry?.source ?? source, maxlength: 253, required: true, spellcheck: 'false',
     placeholder: '203.0.113.8' });
@@ -1386,7 +1399,7 @@ function trustedDialog({ entry, source = '', changed = () => {} } = {}) {
     changed();
     notify(t('saved'));
   }, (failure) => failure.code === 'invalid' ? failure.message : errorText(failure));
-  body.append(form);
+  body.append(notice && text('p', notice, 'form-hint'), form);
   dialog.showModal();
 }
 
@@ -1452,9 +1465,11 @@ function radar(container) {
     const rows = div('radar-results');
     const filters = segments([['all', 'all'], ...pools.map((name) => [name, 'pool.' + name])], filter.pool,
       (value) => { filter.pool = value; redraw(); }, t('pool'), 'chips');
-    const cidr = filter.search.includes('/') ? filter.search : undefined;
-    const refresh = () => load(rows, () => request('bans', { query: { ip: cidr } }), (data) => {
-      const selected = data.filter((ban) => (cidr || matches(ban.ip)) && (filter.pool === 'all' || ban.kind === filter.pool));
+    const refresh = () => load(rows, () => request('bans', { query: {
+      ip: filter.search.trim() || undefined,
+      pool: filter.pool !== 'all' ? filter.pool : undefined,
+    } }), (data) => {
+      const selected = data;
       if (!selected.length) { rows.replaceChildren(empty('noMatches', 'radar')); return; }
       const actions = (ban) => div('row-actions',
         button(t('diag'), () => diagnose(ban.ip), { kind: 'button small', glyph: 'search' }),
@@ -1473,14 +1488,19 @@ function radar(container) {
     refresh();
   } else if (filter.mode === 'trusted') {
     const rows = div('policy-list');
-    const refresh = () => load(rows, () => request('whitelist'), (data) =>
-      rows.replaceChildren(policyRows(data.filter((row) => matches(row.source)), true, refresh)));
+    const refresh = () => load(rows, () => request('whitelist', { query: { q: filter.search.trim() || undefined } }), (data) =>
+      rows.replaceChildren(policyRows(data, true, refresh)));
     const add = button(t('addTrusted'), () => trustedDialog({ changed: refresh }), { kind: 'button primary', glyph: 'plus' });
     const self = button(t('allowSelf'), async () => {
       self.disabled = true;
       try {
-        const { client_ip: ip } = await request('status');
-        trustedDialog({ source: ip, changed: refresh });
+        const { client_ip: ip, sui_net_ip: suiNetIP } = await request('status');
+        const rescue = rescueAddress(ip, suiNetIP);
+        trustedDialog({
+          source: rescue ? '' : ip,
+          notice: rescue ? t('allowSelfRescue', { ip }) : undefined,
+          changed: refresh,
+        });
       } catch (error) { if (state.authenticated) notify(errorText(error), true); }
       finally { self.disabled = false; }
     }, { glyph: 'shield' });
@@ -1503,8 +1523,8 @@ function radar(container) {
             }
           }, { kind: 'button small soft-danger', glyph: 'block' })))) : empty('noCandidates', 'network'));
       });
-      load(entries, () => request('blacklist'), (data) =>
-        entries.replaceChildren(policyRows(data.filter((row) => matches(row.source)), false, refresh)));
+      load(entries, () => request('blacklist', { query: { q: filter.search.trim() || undefined } }), (data) =>
+        entries.replaceChildren(policyRows(data, false, refresh)));
       load(ledger, () => request('history', { query: { limit: 100 } }), (data) =>
         ledger.replaceChildren(historyRows(data.filter((row) => matches(row.target || '')))));
     };
@@ -1618,6 +1638,32 @@ function diagnose(ip) {
       await operate(method, data, updated);
     } finally { control.disabled = false; }
   };
+  const fresh2faRequired = (error) => error?.status === 401 &&
+    (error.code === 'fresh_2fa' || /fresh 2fa/i.test(error.message || ''));
+  const unbanAllow = async (event) => {
+    const control = event.currentTarget;
+    const payload = { ip, days: 7 };
+    control.disabled = true;
+    try {
+      try {
+        await write('unban.whitelist', payload);
+        updated();
+        notify(t('saved'));
+      } catch (error) {
+        if (!fresh2faRequired(error)) {
+          if (error.code !== 'cancelled' && state.authenticated) notify(errorText(error), true);
+          return;
+        }
+        const verified = await freshOtpDialog(t('fresh2fa'), async (totp_code) => {
+          await write('unban.whitelist', { ...payload, totp_code });
+        });
+        if (verified) {
+          updated();
+          notify(t('saved'));
+        }
+      }
+    } finally { control.disabled = false; }
+  };
   const fullHistory = button(t('all30'), () => {
     dialog.close();
     openHistory({ ip });
@@ -1626,7 +1672,7 @@ function diagnose(ip) {
     panel('trail', trail, { glyph: 'traffic', className: 'inset-panel', accessory: fullHistory }));
   dialog.append(div('sticky-actions', blockHint, div('dialog-actions',
     button(t('unbanOnly'), action('unban', { ip }), { glyph: 'unlock' }),
-    button(t('unbanAllow'), action('unban.whitelist', { ip, days: 7, scopes: ['web'] }), { kind: 'button primary', glyph: 'shield' }),
+    button(t('unbanAllow'), unbanAllow, { kind: 'button primary', glyph: 'shield' }),
     permanent)));
   dialog.showModal();
   show();

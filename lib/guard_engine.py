@@ -21,14 +21,14 @@ JAILS = {
     "sui-reality-scan": "proxy",
     "ufw-port-scan": "portscan",
     "ufw-udp-scan": "portscan",
-    "ufw-trap-scan": "recidive",
-    "npmplus-slow-scan": "recidive",
+    "ufw-trap-scan": "portscan",
+    "npmplus-slow-scan": "guard",
     "vpskit-recidive": "recidive",
     "sshd": "ssh",
     "sshd-intrusion": "recidive",
     "firewalld-port-scan": "portscan",
     "firewalld-udp-scan": "portscan",
-    "firewalld-trap-scan": "recidive",
+    "firewalld-trap-scan": "portscan",
 }
 HOST_JAILS = ("sshd", "sshd-intrusion", "ufw-port-scan", "ufw-udp-scan", "ufw-trap-scan", "vpskit-recidive")
 FIREWALLD_JAILS = tuple(name.replace("ufw-", "firewalld-") for name in HOST_JAILS)
@@ -405,27 +405,55 @@ def restore_host(root, archive):
     print("已恢复策略，未加载运行态。请执行 --edge-init --wan IFACE 重新探测本机网卡和 SSH 端口。")
 
 
-def online_delta(rules, existing):
-    """Replace only the two owned chains, keeping all live address/timeout sets."""
-    commands = []
-    chain = None
-    for line in rules.splitlines():
-        text = line.strip()
+def online_delta(rules, existing, *, remove_sets=None):
+    """Refresh policy-owned scalar sets and rebuild both owned chains in template order.
+
+    Dynamic fail2ban sets are deliberately left untouched so their addresses and
+    timeout values survive an online upgrade.
+    """
+    managed = {"wan_ifaces", "ssh_ports", "admin_tcp", "ban_web_tcp", "ban_web_udp"}
+    managed.update(name for name in existing if name.startswith("intel_exempt_web_"))
+    sets = []
+    chains = {}
+    current_chain = None
+    depth = 0
+    for raw in rules.splitlines():
+        text = raw.strip()
+        if not text:
+            continue
         if text.startswith("set "):
             name = text.split()[1]
-            if name not in existing:
-                commands.append(f"add set inet vpskit_edge {text[4:]}")
-            elif name in ("wan_ifaces", "ssh_ports", "admin_tcp", "ban_web_tcp", "ban_web_udp") or name.startswith("intel_exempt_web_"):
-                commands.append(f"flush set inet vpskit_edge {name}")
-                if "elements = " in text:
-                    values = text.partition("elements = ")[2].split(";", 1)[0]
-                    commands.append(f"add element inet vpskit_edge {name} {values}")
-        elif text.startswith("chain "):
-            chain = text.split()[1]
-            require(chain in ("prerouting", "intel_drop_check"), "unexpected chain")
-            commands.append(f"flush chain inet vpskit_edge {chain}")
-        elif text == "}":
-            chain = None
-        elif chain and text and not text.startswith(("type ", "#")):
-            commands.append(f"add rule inet vpskit_edge {chain} {text}")
-    return "\n".join(commands) + "\n"
+            sets.append((name, text[4:]))
+            continue
+        if text.startswith("chain "):
+            current_chain = text.split()[1]
+            require(current_chain in ("prerouting", "intel_drop_check"), "unexpected chain")
+            chains[current_chain] = []
+            depth = 1
+            continue
+        if current_chain:
+            if text == "}":
+                current_chain = None
+                depth = 0
+            elif not text.startswith(("type ", "#")):
+                chains[current_chain].append(text)
+    commands = []
+    rendered_names = {name for name, _ in sets}
+    for name, definition in sets:
+        if name not in existing:
+            commands.append(f"add set inet vpskit_edge {definition}")
+        elif name in managed or name.startswith("intel_exempt_web_"):
+            commands.append(f"flush set inet vpskit_edge {name}")
+            if "elements = " in definition:
+                values = definition.partition("elements = ")[2].split(";", 1)[0]
+                commands.append(f"add element inet vpskit_edge {name} {values}")
+    removed = set(remove_sets or ())
+    removed.update(name for name in existing if name.startswith("f2b_proxy_v") and name not in rendered_names)
+    for name in ("prerouting", "intel_drop_check"):
+        if name in chains:
+            commands.append(f"flush chain inet vpskit_edge {name}")
+            commands.extend(f"add rule inet vpskit_edge {name} {rule}" for rule in chains[name])
+    for name in sorted(removed):
+        if name in existing:
+            commands.append(f"delete set inet vpskit_edge {name}")
+    return "\n".join(commands) + ("\n" if commands else "")

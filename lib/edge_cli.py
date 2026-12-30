@@ -132,6 +132,8 @@ def main(argv):
         add_p.add_argument("--days", type=int)
         add_p.add_argument("--expires")
         add_p.add_argument("--note", default="")
+        add_p.add_argument("--hard", action="store_true", help="keep a hard block even when it overlaps a whitelist")
+        add_p.add_argument("--force", action="store_true", help="override whitelist overlap protection")
         add_p.add_argument("--no-sync", action="store_true")
         del_p = sub.add_parser("del")
         del_p.add_argument("source")
@@ -350,7 +352,7 @@ def main(argv):
         elif action == "edge-bans":
             import time
 
-            for r in edge.bans():
+            for r in edge.bans(include_all_kernel=True):
                 print(
                     r["kind"],
                     r["ip"],
@@ -393,9 +395,11 @@ def main(argv):
                         {scope.replace("-", "_") for scope in scopes},
                         old_source=getattr(args, "old_source", None),
                         days=getattr(args, "days", None), expires=getattr(args, "expires", None),
-                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False),
+                        note=getattr(args, "note", ""), sync=False,
                         force=getattr(args, "force", False),
                     )
+                    if not getattr(args, "no_sync", False) and (edge.state / "enabled").exists():
+                        edge.policy(force=getattr(args, "force", False))
                     return
                 target_scope = getattr(args, "target", None)
                 exempt = getattr(args, "exempt", False)
@@ -437,6 +441,8 @@ def main(argv):
                     getattr(args, "expires", None),
                     getattr(args, "note", ""),
                     not getattr(args, "no_sync", False),
+                    force=getattr(args, "force", False),
+                    mode="hard" if getattr(args, "hard", False) else "soft",
                 )
         elif action == "geo":
             edge.geo(args.op, getattr(args, "countries", ()), not getattr(args, "no_sync", False))

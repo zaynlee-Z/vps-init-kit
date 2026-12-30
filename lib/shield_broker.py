@@ -378,29 +378,62 @@ class Broker:
         self.socket_identity = None
 
     def _whitelist_scopes(self, source):
-        return {scope for row in whitelist(self.edge.whitelist_text()) if row["source"] == source
-                for scope in whitelist_capabilities(row)}
+        rows = whitelist(self.edge.whitelist_text())
+        result = set()
+        try:
+            target = network(source, strict=False)
+        except (TypeError, ValueError):
+            target = None
+        try:
+            ddns = read_json(self.edge.state / "ddns.json", {})
+        except (OSError, ValueError, TypeError):
+            ddns = {}
+        for row in rows:
+            matches = row["source"] == source
+            if not matches and target is not None and row.get("target") == "ssh":
+                try:
+                    matches = target.subnet_of(network(row["source"], strict=False))
+                except (TypeError, ValueError):
+                    cache_row = ddns.get(row["source"], {}) if isinstance(ddns, dict) else {}
+                    answers = cache_row.get("answers", ()) if isinstance(cache_row, dict) else ()
+                    for answer in answers:
+                        try:
+                            if target.subnet_of(network(str(answer), strict=False)):
+                                matches = True
+                                break
+                        except (TypeError, ValueError):
+                            continue
+            if matches:
+                result.update(whitelist_capabilities(row))
+        return result
 
     def _requires_fresh_2fa(self, method, params, target):
         if method != "unban.whitelist" and not method.startswith("whitelist."):
             return False
-        # Calls from the original Web-only API intentionally retain their
-        # cached step-up semantics and never implicitly touch SSH rules.
+        if not getattr(getattr(self.edge, "plan", None), "web", True):
+            return True
+        sources = set()
+        for candidate in (target, params.get("ip"), params.get("source"), params.get("old_source")):
+            if isinstance(candidate, str) and candidate:
+                try:
+                    sources.add(whitelist_source(candidate))
+                except (ValueError, TypeError):
+                    pass
         if "scopes" not in params:
-            return False
+            if params.get("target") == "ssh":
+                return True
+            try:
+                return any("firewall" in self._whitelist_scopes(source) for source in sources)
+            except (OSError, ValueError, TypeError, KeyError):
+                return False
         requested = set(params.get("scopes", ()))
         if "firewall" in requested:
             return True
-        sources = {target}
-        if method == "unban.whitelist":
-            try:
-                sources = {whitelist_source(str(params.get("ip", target)))}
-            except ValueError:
-                pass
-        if method == "whitelist.edit":
-            sources.add(whitelist_source(params["source"]))
         if method != "whitelist.del":
-            return any("firewall" in self._whitelist_scopes(source) for source in sources)
+            # Explicit Web-only add/edit operations do not touch an existing
+            # SSH rescue grant. Fresh 2FA is required only when the request
+            # itself selects the firewall capability.
+            return False
         try:
             source = whitelist_source(params["source"])
             rows = [row for row in whitelist(self.edge.whitelist_text()) if row["source"] == source]
@@ -543,12 +576,75 @@ class Broker:
             fields(params)
             return edge.source_whitelist_networks()
         if method == "edge.bans":
-            fields(params, (), ("ip",))
-            target = network(string(params["ip"], 64), strict=False) if "ip" in params else None
-            return [row for row in edge.bans() if target is None or address(row["ip"]) in target][:300]
+            fields(params, (), ("ip", "pool", "q", "limit"))
+            ip_filter = string(params["ip"], 64) if "ip" in params else None
+            pool = string(params["pool"], 16) if "pool" in params else None
+            query = string(params["q"], 256).lower() if "q" in params else None
+            limit = integer(params.get("limit", 300), 1, 1000)
+
+            def parsed_filter(value):
+                if value is None:
+                    return None
+                try:
+                    return network(value, strict=False)
+                except (TypeError, ValueError):
+                    return None
+
+            ip_target = parsed_filter(ip_filter)
+            query_target = parsed_filter(query) if query is not None else None
+            try:
+                rows = edge.bans(include_all_kernel=True)
+            except TypeError:
+                rows = edge.bans()
+            filtered = []
+            for row in rows:
+                row_ip = str(row.get("ip", ""))
+                row_kind = str(row.get("kind", ""))
+                try:
+                    row_address = address(row_ip)
+                except (TypeError, ValueError):
+                    row_address = None
+                if pool is not None and row_kind != pool:
+                    continue
+                if ip_target is not None:
+                    if row_address is None or row_address not in ip_target:
+                        continue
+                elif (ip_filter is not None and ip_filter.lower() not in row_ip.lower()
+                      and ip_filter.lower() not in row_kind.lower()):
+                    continue
+                if query is not None:
+                    if query_target is not None:
+                        if row_address is None or row_address not in query_target:
+                            continue
+                    elif query not in row_ip.lower() and query not in row_kind.lower():
+                        continue
+                filtered.append(row)
+
+            def expiry_value(row):
+                expiry = row.get("expiry")
+                return expiry if isinstance(expiry, (int, float)) else 0
+
+            filtered.sort(key=lambda row: (
+                row.get("expiry") != -1, -expiry_value(row), str(row.get("ip", "")),
+            ))
+            return filtered[:limit]
         if method == "edge.whitelist":
-            fields(params)
+            fields(params, (), ("q",))
+            query = string(params["q"], 256).lower() if "q" in params else None
             grouped = {}
+            state_path = edge.state / host_fw_whitelist.STATE_NAME
+            try:
+                synced_sources = {
+                    source for source, _port in host_fw_whitelist._state_rules(
+                        host_fw_whitelist._load_state(state_path)
+                    )
+                }
+            except (OSError, ValueError, TypeError):
+                synced_sources = set()
+            try:
+                ddns = read_json(edge.state / "ddns.json", {})
+            except (OSError, ValueError, TypeError):
+                ddns = {}
             for row in whitelist(edge.whitelist_text()):
                 item = grouped.setdefault(row["source"], {"source": row["source"], "scopes": set(),
                     "scope": row.get("scope", "geo"), "target": row.get("target", "public-web"),
@@ -556,13 +652,20 @@ class Broker:
                 target = row.get("target", "public-web")
                 if target == "ssh":
                     item["scopes"].add("firewall")
-                    state_path = edge.state / host_fw_whitelist.STATE_NAME
                     try:
-                        item["firewall_synced"] = any(
-                            source == row["source"] for source, _port in host_fw_whitelist._state_rules(
-                                host_fw_whitelist._load_state(state_path)
-                            )
-                        )
+                        candidates = {row["source"]}
+                        try:
+                            candidates.add(str(network(row["source"], strict=False)))
+                        except (TypeError, ValueError):
+                            pass
+                        cache_row = ddns.get(row["source"], {}) if isinstance(ddns, dict) else {}
+                        answers = cache_row.get("answers", ()) if isinstance(cache_row, dict) else ()
+                        for answer in answers:
+                            try:
+                                candidates.add(str(network(str(answer), strict=False)))
+                            except (TypeError, ValueError):
+                                pass
+                        item["firewall_synced"] = bool(candidates & synced_sources)
                     except (OSError, ValueError, TypeError):
                         item["firewall_synced"] = False
                 elif row.get("scope") == "source-exempt":
@@ -577,11 +680,33 @@ class Broker:
                     item["scope"] = row.get("scope")
                     item["target"] = target
                     item["note"] = row.get("note", "")
-            return [{**item, "scopes": sorted(item["scopes"])} for item in grouped.values()][:300]
+            result = [{**item, "scopes": sorted(item["scopes"])} for item in grouped.values()]
+            if query is not None:
+                result = [row for row in result if query in row["source"].lower() or query in row.get("note", "").lower()]
+            return result[:300]
         if method == "edge.blacklist":
-            fields(params)
+            fields(params, (), ("q",))
+            query = string(params["q"], 256).lower() if "q" in params else None
             sources = edge.sources if edge.standalone is True else edge.ops
-            return blacklist((sources / "source-blacklist.conf").read_text())[:300]
+            raw = (sources / "source-blacklist.conf").read_text()
+            rows = blacklist(raw)
+            notes = []
+            for line in raw.splitlines():
+                body, _, comment = line.partition("#")
+                if body.strip():
+                    notes.append("".join(ch for ch in comment.replace("\t", " ") if ch.isprintable()).strip())
+            entries = [(index, row, notes[index] if index < len(notes) else "")
+                       for index, row in enumerate(rows)]
+            if query is not None:
+                entries = [entry for entry in entries if any(
+                    query in str(value).lower() for value in (entry[1].get("source", ""),
+                                                              entry[1].get("mode", ""), entry[2])
+                )]
+            now = time.time()
+            entries.sort(key=lambda entry: (
+                not (entry[1].get("expiry") is None or entry[1]["expiry"] > now), -entry[0],
+            ))
+            return [row for _index, row, _note in entries[:300]]
         if method == "edge.suggestions":
             fields(params, (), ("hours", "min_ips"))
             return edge.bl_suggest(hours=integer(params.get("hours", 24), 1, 48),
@@ -622,7 +747,9 @@ class Broker:
         ip = str(addr)
         with redirect_stdout(io.StringIO()) as output:
             layers = edge.diagnose(ip)
-        if layers[2].get("state") == "exempt":
+        trusted_layer = layers[2] if len(layers) > 2 and isinstance(layers[2], dict) else {}
+        if (trusted_layer.get("state") in ("exempt", "ssh") or
+                trusted_layer.get("ssh_allowed")):
             block_disabled = "allowlisted"
         elif not (edge.state / "enabled").is_file() or (edge.state / "rollback.json").exists():
             block_disabled = "unavailable"
@@ -639,12 +766,16 @@ class Broker:
             host_firewall = host_fw_whitelist.inspect_host_ssh_access(
                 backend, config.get("ssh_tcp", ()), ip, root=edge.root,
                 state_path=edge.state / host_fw_whitelist.STATE_NAME,
+                wan_ifaces=config.get("wan", ()),
             )
             crowdsec = host_fw_whitelist.detect_external_crowdsec()
-            layers.append({"id": "host_firewall", "state": "allowed" if host_firewall.get("allowed", {}).get(config.get("ssh_tcp", [0])[0], False) else "clear",
-                           "host_firewall": host_firewall, "crowdsec": crowdsec})
+            ssh_ports = tuple(config.get("ssh_tcp", ()))
+            ssh_allowed = any(host_firewall.get("allowed", {}).get(port, False) for port in ssh_ports)
+            layers.append({"id": "host_firewall", "state": "allowed" if ssh_allowed else "clear",
+                           "ssh_allowed": ssh_allowed, "host_firewall": host_firewall, "crowdsec": crowdsec})
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-            layers.append({"id": "host_firewall", "state": "unavailable", "host_firewall": {}, "crowdsec": {}})
+            layers.append({"id": "host_firewall", "state": "unavailable", "ssh_allowed": False,
+                           "host_firewall": {}, "crowdsec": {}})
         return {"ip": ip, "layers": layers, "host_firewall": layers[-1].get("host_firewall"),
                 "crowdsec": layers[-1].get("crowdsec"), "block_disabled": block_disabled,
                 "summary": output.getvalue()[:12000]}

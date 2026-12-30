@@ -123,7 +123,9 @@ def query_parameters(route, raw):
     elif route == "diagnose":
         fields(values, ("ip",))
     elif route == "bans":
-        fields(values, (), ("ip",))
+        fields(values, (), ("ip", "pool", "q", "limit"))
+    elif route in ("whitelist", "blacklist"):
+        fields(values, (), ("q",))
     elif route == "suggestions":
         fields(values, (), ("hours", "min_ips"))
     else:

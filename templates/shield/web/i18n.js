@@ -267,6 +267,7 @@ const messages = {
   edit: ['修改', 'Edit'],
   validPermanently: ['永久有效', 'Never expires'],
   allowSelf: ['一键加白当前 IP', 'Allowlist current IP'],
+  allowSelfRescue: ['当前通过救援通道（{ip}）访问 Shield，请输入真实的本地公网出口 IP。', 'Shield is being accessed through a rescue channel ({ip}). Enter your actual local public egress IP.'],
   sourceField: ['IP / CIDR / DDNS', 'IP / CIDR / DDNS'],
   days: ['有效天数', 'Duration in days'],
   note: ['备注（可选）', 'Note (optional)'],
