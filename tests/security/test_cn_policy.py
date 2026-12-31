@@ -29,6 +29,31 @@ class CNPolicyTests(unittest.TestCase):
                                floor=1, cap=10, last_good=[ipaddress.ip_network("1.0.0.0/24")])
 
     def test_sources_and_single_transaction_batch(self):
+        self.assertIn("ipverse/rir-ip", cn_policy.PRIMARY[4])
+        self.assertIn("ipverse/rir-ip", cn_policy.PRIMARY[6])
+        self.assertIn("ipdeny.com", cn_policy.SECONDARY[4])
+        self.assertIn("ipdeny.com", cn_policy.SECONDARY[6])
+        self.assertEqual(
+            cn_policy.overlap_ratio(
+                [ipaddress.ip_network("1.0.0.0/24")],
+                [ipaddress.ip_network("1.0.0.0/24")],
+            ),
+            1.0,
+        )
+        self.assertAlmostEqual(
+            cn_policy.overlap_ratio(
+                [ipaddress.ip_network("1.0.0.0/23")],
+                [ipaddress.ip_network("1.0.0.0/24"), ipaddress.ip_network("2.0.0.0/24")],
+            ),
+            0.5,
+        )
+        self.assertEqual(
+            cn_policy.overlap_ratio(
+                [ipaddress.ip_network("2400::/32")],
+                [ipaddress.ip_network("2401::/32")],
+            ),
+            0.0,
+        )
         v4 = [ipaddress.ip_network("1.0.0.0/24")]
         v6 = [ipaddress.ip_network("2400::/32")]
         batch = cn_policy.build_cn_batch(v4, v6, chunk_size=1)

@@ -19,12 +19,12 @@ V4_CAP = 20000
 V6_CAP = 10000
 MAX_SHRINK = 0.20
 PRIMARY = {
-    4: "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/master/china.txt",
-    6: "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/master/china6.txt",
+    4: "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/cn/ipv4-aggregated.txt",
+    6: "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/cn/ipv6-aggregated.txt",
 }
 SECONDARY = {
-    4: "https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv4/cn.cidr",
-    6: "https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv6/cn.cidr",
+    4: "https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone",
+    6: "https://www.ipdeny.com/ipv6/ipaddresses/aggregated/cn-aggregated.zone",
 }
 _SPECIAL = tuple(ipaddress.ip_network(value) for value in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -72,17 +72,28 @@ def coverage(nets):
 
 
 def overlap_ratio(first, second):
-    """Return normalized address coverage overlap."""
+    """Return normalized address coverage overlap in O(N + M) time."""
     a, b = list(first), list(second)
     common = 0
-    for left in a:
-        for right in b:
-            if left.version != right.version or not left.overlaps(right):
-                continue
-            common += sum(n.num_addresses for n in ipaddress.summarize_address_range(
-                max(left.network_address, right.network_address),
-                min(left.broadcast_address, right.broadcast_address),
-            ))
+    for version in (4, 6):
+        left = sorted(
+            (int(n.network_address), int(n.broadcast_address))
+            for n in ipaddress.collapse_addresses(n for n in a if n.version == version)
+        )
+        right = sorted(
+            (int(n.network_address), int(n.broadcast_address))
+            for n in ipaddress.collapse_addresses(n for n in b if n.version == version)
+        )
+        i = j = 0
+        while i < len(left) and j < len(right):
+            lo = max(left[i][0], right[j][0])
+            hi = min(left[i][1], right[j][1])
+            if lo <= hi:
+                common += hi - lo + 1
+            if left[i][1] < right[j][1]:
+                i += 1
+            else:
+                j += 1
     return common / max(coverage(a), coverage(b), 1)
 
 
@@ -115,7 +126,8 @@ def build_cn_batch(v4_nets, v6_nets, chunk_size=512):
 
 
 def _read_url(url, timeout=45):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    request = urllib.request.Request(url, headers={"User-Agent": "vps-init-kit"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         if getattr(response, "status", 200) != 200:
             raise ValueError("CN source HTTP error")
         return response.read(16 * 1024 * 1024 + 1)

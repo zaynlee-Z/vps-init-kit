@@ -182,7 +182,8 @@ _configure_swap() {
 ensure_swap_capacity() {
     local target_mb="${1:-}" current_mb free_mb new_file old_file
     [[ "$target_mb" =~ ^(512|1024|2048|4096)$ ]] || { log_err "Swap 仅支持 512/1024/2048/4096 MB。"; return 1; }
-    current_mb="$(awk '/^SwapTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+    # Round up to tolerate the 4 KiB swap signature header (e.g. 1024M reports 1048572 kB).
+    current_mb="$(awk '/^SwapTotal:/ {printf "%d", ($2 + 1023)/1024}' /proc/meminfo 2>/dev/null || echo 0)"
     (( current_mb >= target_mb )) && return 0
     free_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
     [[ "$free_mb" =~ ^[0-9]+$ ]] || { log_err "无法确认根文件系统剩余空间。"; return 1; }

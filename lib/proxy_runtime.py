@@ -528,7 +528,7 @@ def _native_ports(values):
             for item in value:
                 walk(item, key, table)
         elif isinstance(value, int) and 1 <= value <= 65535:
-            if key in _REALITY_PORT_KEYS:
+            if key in _REALITY_PORT_KEYS or (table == "inbounds" and key == "port"):
                 reality.add(value)
             elif table != "inbounds" and key in _PANEL_PORT_KEYS:
                 panel.add(value)
@@ -537,7 +537,7 @@ def _native_ports(values):
                 parsed = json.loads(value)
                 walk(parsed, key, table)
             if value.isdigit() and 1 <= int(value) <= 65535:
-                if key in _REALITY_PORT_KEYS:
+                if key in _REALITY_PORT_KEYS or (table == "inbounds" and key == "port"):
                     reality.add(int(value))
                 elif table != "inbounds" and key in _PANEL_PORT_KEYS:
                     panel.add(int(value))

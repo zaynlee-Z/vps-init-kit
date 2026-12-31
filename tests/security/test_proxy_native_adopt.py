@@ -319,6 +319,45 @@ if ensure_swap_capacity 1024; then exit 1; fi
                 with self.assertRaisesRegex(ValueError, "non-proxy"):
                     proxy_runtime.adopt_native(root)
 
+            # S-UI inbounds table storing REALITY port directly in column `port`.
+            root2 = root / "inbounds_port_col"
+            db2 = root2 / "usr/local/s-ui/db/s-ui.db"
+            db2.parent.mkdir(parents=True)
+            conn2 = sqlite3.connect(db2)
+            conn2.execute("create table settings (key text, value text)")
+            conn2.execute("create table inbounds (tag text, type text, port integer)")
+            conn2.execute("insert into settings values ('webPort', '35672')")
+            conn2.execute("insert into inbounds values ('reality-us', 'vless', 44321)")
+            conn2.commit()
+            conn2.close()
+            (root2 / "etc/vpskit").mkdir(parents=True)
+            with patch.object(proxy_runtime, "_native_service_discovery", return_value=({}, [])):
+                res2 = proxy_runtime.adopt_native(root2, firewall_mode="cloud-sg", with_guard=True)
+            self.assertEqual(res2["sui_panel_port"], 35672)
+            self.assertEqual(res2["reality_port"], 44321)
+
+    def test_ensure_swap_capacity_tolerates_swap_header_rounding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            meminfo = root / "meminfo"
+            # 1024 MiB swapfile reports 1048572 kB after subtracting the 4 KiB header.
+            meminfo.write_text("SwapTotal: 1048572 kB\n")
+            existing = root / "swapfile-vpskit"
+            existing.write_text("active")
+            base_sh = (ROOT / "modules/02-base.sh").read_text()
+            base_sh = (base_sh
+                       .replace("/proc/meminfo", str(meminfo))
+                       .replace('new_file="/swapfile-vpskit"', f'new_file="{existing}"'))
+            test_sh = root / "base.sh"
+            test_sh.write_text(base_sh)
+            script = f'''
+set -euo pipefail
+log_ok() {{ :; }}; log_err() {{ printf 'ERR %s\\n' "$*"; }}
+source "{test_sh}"
+ensure_swap_capacity 1024
+'''
+            subprocess.run(["bash", "-c", script], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
