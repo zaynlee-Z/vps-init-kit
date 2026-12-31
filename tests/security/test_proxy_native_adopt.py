@@ -134,7 +134,7 @@ class NativeProxyTests(unittest.TestCase):
         self.assertIn('_proxy_upgrade_native()', proxy_sh)
         self.assertIn('_proxy_restore_native()', proxy_sh)
         self.assertIn('systemctl disable --now s-ui.service', proxy_sh)
-        self.assertIn('pkg_install fail2ban', proxy_sh)
+        self.assertIn('pkg_install fail2ban python3-systemd', proxy_sh)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             state = root / "etc/vpskit/proxy"
@@ -191,6 +191,9 @@ _proxy_enable_guard --manifest-written
             self.assertNotIn("legacy_f2b", calls)
             self.assertIn("edge_cli --edge-init", calls)
             self.assertIn("edge_cli --edge-audit", calls)
+            f2b_log = root / "var/log/fail2ban.log"
+            self.assertTrue(f2b_log.is_file())
+            self.assertEqual(f2b_log.stat().st_mode & 0o777, 0o640)
 
     def test_ensure_swap_capacity_updates_fstab_atomically_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -267,6 +270,9 @@ if ensure_swap_capacity 1024; then exit 1; fi
                 edge._sync_fail2ban_overlay(upgrade=True, overlay=overlay)
             self.assertIn(("systemctl", "daemon-reload"), calls)
             self.assertIn(("systemctl", "enable", "--now", "fail2ban"), calls)
+            f2b_log = root / "var/log/fail2ban.log"
+            self.assertTrue(f2b_log.is_file())
+            self.assertEqual(f2b_log.stat().st_mode & 0o777, 0o640)
 
             # Active fail2ban: reload failure is real -> restore previous file and re-raise.
             target.write_text("[DEFAULT]\n")

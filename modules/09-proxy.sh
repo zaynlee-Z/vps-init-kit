@@ -191,7 +191,13 @@ _proxy_enable_guard() {
         if [[ "$fw_mode" == cloud-sg ]]; then
             # Cloud-SG mode manages Fail2ban exclusively through Host-Guard's
             # nftables action; never install unmanaged ufw/nftables-multiport jails.
-            command -v fail2ban-client >/dev/null || pkg_install fail2ban || return 1
+            if ! command -v fail2ban-client >/dev/null || ! "${VPSKIT_PYTHON:-python3}" -c 'import systemd.journal' >/dev/null 2>&1; then
+                pkg_install fail2ban python3-systemd || return 1
+            fi
+            if [[ ! -e "${root%/}/var/log/fail2ban.log" && ! -L "${root%/}/var/log/fail2ban.log" ]]; then
+                install -d -m 0755 -- "${root%/}/var/log" || return 1
+                install -m 0640 /dev/null "${root%/}/var/log/fail2ban.log" || return 1
+            fi
         elif [[ ! -f "${root%/}/var/lib/vpskit/guard/state/enabled" ]] || ! systemctl is-active --quiet fail2ban 2>/dev/null; then
             if [[ -z "${CURRENT_SSH_PORTS[*]:-}" ]]; then detect_ssh_state || return 1; fi
             firewall_setup_fail2ban "${CURRENT_SSH_PORTS[0]:-${CURRENT_SSH_PORT:-22}}" || return 1

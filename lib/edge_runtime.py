@@ -3946,6 +3946,15 @@ http {
                 p.parent.mkdir(parents=True, exist_ok=True)
                 atomic(p, raw, 0o644)
             self._restore_contexts(overlay)
+            if "vpskit-recidive" in self.plan.jails and not self.offline:
+                f2b_log = self.etc.parent / "var/log/fail2ban.log"
+                if not f2b_log.exists() and not f2b_log.is_symlink():
+                    f2b_log.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                    fd = os.open(f2b_log, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+                    try:
+                        os.fchmod(fd, 0o640)
+                    finally:
+                        os.close(fd)
             run("fail2ban-client", "-t")
             if upgrade:
                 reloading = True
