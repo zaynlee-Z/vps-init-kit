@@ -309,6 +309,75 @@ class CNPolicyTests(unittest.TestCase):
             self.assertNotIn("flush set inet vpskit_edge cn_allow_v4", delta)
             self.assertNotIn("flush set inet vpskit_edge cn_allow_v6", delta)
 
+    def test_publish_guard_self_heals_cn_sets_and_audit_rejects_empty_kernel_sets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host_manifest.write_manifest(root, host_manifest.expand_profile("proxy", proxy_runtime="native", with_guard=True))
+            edge = edge_runtime.Edge(root)
+            edge.paths.prepare()
+            edge.offline = False
+            cfg = {"schema_version": 1, "wan": ["eth0"], "ssh_tcp": [22], "protected": [],
+                   "panel_tcp": [2095], "features": {name: name == "cn_allow" for name in guard_engine.FEATURES}}
+            edge_policy.atomic(edge.topology, cfg)
+            edge.plan = guard_engine.GuardPlan.resolve(root)
+            edge_policy.atomic(edge.paths.nft, edge_policy.firewall(cfg, plan=edge.plan))
+            edge_policy.atomic(edge.state / "enabled", "1\n")
+            edge_policy.atomic(edge.state / "migration.json", {"phase": "active"})
+            edge_policy.atomic(edge.state / "backup-manifest.json", {"schema_version": 2})
+            v4 = [ipaddress.ip_network("58.240.0.0/12")]
+            v6 = [ipaddress.ip_network("2400::/32")]
+            cn_policy.persist(edge.state, v4, v6, {})
+            for p, raw in {**edge.plan.units(edge.etc), **edge.overlay()}.items():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                edge_policy.atomic(p, raw, 0o644)
+
+            rules = edge_policy.firewall(cfg, plan=edge.plan)
+            all_sets = set(__import__("re").findall(r"(?m)^    set (\w+)", rules))
+            # publish_guard() must reload CN sets even when empty cn_allow_v4/v6 already exist.
+            applied = []
+
+            def fake_elements(name):
+                if name == "cn_allow_v4":
+                    return ["58.240.0.0/12"]
+                if name == "cn_allow_v6":
+                    return ["2400::/32"]
+                return []
+
+            with patch.object(edge_runtime, "table_exists", return_value=True), \
+                    patch.object(guard_engine, "probe_nft_features", return_value=dict.fromkeys(guard_engine.REQUIRED_NFT_FEATURES, True)), \
+                    patch.object(edge, "kernel_sets", return_value=all_sets), \
+                    patch.object(edge, "ssh_rescue", return_value=""), \
+                    patch.object(edge, "_nft", side_effect=lambda b, check=False: applied.append((check, b))), \
+                    patch.object(edge, "_preflight_upgrade"), \
+                    patch.object(guard_engine, "save_originals"), \
+                    patch.object(edge, "_restore_contexts"), \
+                    patch.object(edge, "install_jails"), \
+                    patch.object(edge, "guard_policy"), \
+                    patch.object(edge_runtime, "run", return_value=""), \
+                    patch.object(edge_runtime, "elements", side_effect=fake_elements):
+                edge.publish_guard()
+            self.assertTrue(applied)
+            live_batch = applied[-1][1]
+            self.assertIn("58.240.0.0/12", live_batch)
+            self.assertIn("2400::/32", live_batch)
+
+            # audit_guard() must fail when kernel cn_allow_v4 is empty.
+            with patch.object(edge_runtime, "table_exists", return_value=True), \
+                    patch.object(edge, "kernel_sets", return_value=all_sets), \
+                    patch.object(edge_runtime, "read_static"), \
+                    patch.object(edge_runtime, "run", return_value="vpskit-edge"), \
+                    patch.object(edge_runtime, "elements", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "CN IPv4"):
+                    edge.audit_guard()
+
+            # audit_guard() passes when kernel CN elements match last-good.
+            with patch.object(edge_runtime, "table_exists", return_value=True), \
+                    patch.object(edge, "kernel_sets", return_value=all_sets), \
+                    patch.object(edge_runtime, "read_static"), \
+                    patch.object(edge_runtime, "run", return_value="vpskit-edge"), \
+                    patch.object(edge_runtime, "elements", side_effect=fake_elements):
+                edge.audit_guard()
+
 
 if __name__ == "__main__":
     unittest.main()

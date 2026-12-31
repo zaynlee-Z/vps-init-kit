@@ -897,12 +897,14 @@ class Edge:
             require(not missing, "nft 不支持 " + ", ".join(missing) + "，请先升级 nftables 和内核")
         existing_sets = self.kernel_sets() if existing else set()
         delta = guard.online_delta(rules, existing_sets) if existing else rules
+        cn_pair = None
         if existing and self.plan.cn_allow and cfg["features"].get("cn_allow", False):
-            if "cn_allow_v4" not in existing_sets or "cn_allow_v6" not in existing_sets:
-                import cn_policy
-                v4, v6 = cn_policy.load_last_good(self.state)
-                require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
-                delta += cn_policy.build_cn_batch(v4, v6)
+            import cn_policy
+            v4, v6 = cn_policy.load_last_good(self.state)
+            require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
+            # Always reload verified CN sets on upgrade so empty or drifted live sets self-heal.
+            cn_pair = (v4, v6)
+            delta += cn_policy.build_cn_batch(v4, v6)
         overlay = publisher._fail2ban_overlay(update_cache=False, candidate=candidate)
         units = publisher.plan.units(self.etc)
         fb = {p: raw for p, raw in overlay.items() if p.is_relative_to(self.etc / "fail2ban")}
@@ -923,6 +925,9 @@ class Edge:
         try:
             if existing:
                 self._nft(delta + self.ssh_rescue(cfg))
+                if cn_pair is not None:
+                    require(ranges(elements("cn_allow_v4")) == cn_pair[0], "CN IPv4 readback mismatch")
+                    require(ranges(elements("cn_allow_v6")) == cn_pair[1], "CN IPv6 readback mismatch")
             if candidate is not None:
                 previous = self.topology.read_bytes()
                 atomic(self.topology, candidate)
@@ -1127,6 +1132,14 @@ class Edge:
                 read_static("wl_global", global_nets)
             if "panel_allow_v4" in self.kernel_sets() or "panel_allow_v6" in self.kernel_sets():
                 read_static("panel_allow", panel_allow)
+        if self.plan.cn_allow and cfg["features"].get("cn_allow", False):
+            import cn_policy
+            v4, v6 = cn_policy.load_last_good(self.state)
+            require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
+            require(ranges(elements("cn_allow_v4")) == v4,
+                    "CN IPv4 内核集合缺失或与本地缓存不一致，请执行 vpskit --cn-allow sync")
+            require(ranges(elements("cn_allow_v6")) == v6,
+                    "CN IPv6 内核集合缺失或与本地缓存不一致，请执行 vpskit --cn-allow sync")
         if not self.plan.web:
             saved = read_json(self.state / "drop-status.json", {}).get("active", {})
             if saved and self.features()["drop"]:
