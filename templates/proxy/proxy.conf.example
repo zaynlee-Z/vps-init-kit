@@ -12,6 +12,7 @@ PROXY_SSH_PUBKEY_GITHUB=""
 # host-ufw（默认）：启用本机双栈 UFW + DOCKER-USER，并执行 04-security SSH 加固与白名单收紧。
 # cloud-sg：访问控制由云厂商安全组托管，跳过本机 UFW / DOCKER-USER 与 04-security SSH 改动，一键直通部署。
 PROXY_FIREWALL_MODE="host-ufw"
+PROXY_RUNTIME="docker"
 
 # 用逗号分隔 IPv4/IPv6 地址或 CIDR。SSH 与面板保留 Tailscale 救援入口。
 # 留空不添加公网放行规则，仅 REALITY 可显式填 any 允许全网。
@@ -34,6 +35,7 @@ PROXY_DOCKER_MIRROR="auto"
 
 # 固定 S-UI 版本。面板路径以 / 开头和结尾。
 PROXY_SUI_IMAGE="docker.io/alireza7/s-ui:v1.6.11"
+PROXY_SUI_SHA256=""
 PROXY_SUI_PANEL_PATH="/app/"
 PROXY_SUI_ADMIN_USER="proxyadmin"
 PROXY_SUI_CLIENT_NAME="proxy-reality"

@@ -218,6 +218,7 @@ def manual_block_drop_rules(v):
 def firewall(c, *, include_proxy=None, include_manual_block=True, include_extended_bans=True, plan=None):
     web = plan is None or plan.web
     ssh_rescue = plan is not None and plan.layout == "standalone"
+    proxy_mode = bool(plan and (plan.proxy_host or plan.cn_allow))
     if plan and include_proxy is None:
         include_proxy = plan.sui
     if include_proxy is None:
@@ -228,6 +229,8 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
         nft_set("ssh_ports", "inet_service", port_list(c["ssh_tcp"])),
         *([nft_set("admin_tcp", "inet_service", port_list(c["admin_tcp"]))] if web else []),
     ]
+    if proxy_mode:
+        sets.append(nft_set("panel_tcp", "inet_service", port_list(c.get("panel_tcp", []))))
     exemptions, bans = [], []
     for proto in ("tcp", "udp") if web else ():
         ports = {p for row in c["web"] for p in row[proto]}
@@ -243,6 +246,30 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
             prefixes.append("source_exempt_ssh")
             exemptions.append(f"        ct state new fib daddr type local tcp dport @ssh_ports "
                               f"{addr} saddr @source_exempt_ssh_v{v} return")
+        if proxy_mode:
+            for name in ("wl_global", "panel_allow", "f2b_proxy_perm"):
+                if name == "panel_allow":
+                    key = f"panel_allow_v{v}"
+                    if key in c:
+                        values = c[key]
+                    else:
+                        values = []
+                        for value in c.get("sui_admin_allowlist", []):
+                            try:
+                                network = ip.ip_network(value, strict=False)
+                            except (TypeError, ValueError):
+                                continue
+                            if network.version == v:
+                                values.append(str(network))
+                elif name == "source_exempt_ssh":
+                    values = c.get(f"source_exempt_ssh_v{v}", [])
+                else:
+                    values = c.get(f"{name}_v{v}", [])
+                sets.append(nft_set(f"{name}_v{v}", typ, values, flags="flags interval; auto-merge; "))
+            if plan.cn_allow:
+                sets.append(nft_set(f"cn_allow_v{v}", typ, c.get(f"cn_allow_v{v}", []), flags="flags interval; auto-merge; "))
+            for name in ("f2b_proxy", "f2b_recidive", "f2b_ssh", "f2b_portscan"):
+                sets.append(nft_set(f"{name}_v{v}", typ, flags="flags timeout; "))
         if include_manual_block:
             prefixes.append("manual_block")
         for prefix in prefixes:
@@ -250,7 +277,9 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
         if include_manual_block:
             bans.extend("        " + rule for rule in manual_block_drop_rules(v))
         jails = ["guard", "scan", "proxy", "portscan", "recidive", "ssh"]
-        for jail in jails if web else plan.ban_kinds:
+        if proxy_mode:
+            jails = []
+        for jail in jails if (web or proxy_mode) else plan.ban_kinds:
             if jail == "proxy" and not include_proxy:
                 continue
             if jail in ("portscan", "recidive") and not include_extended_bans:
@@ -271,6 +300,19 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                 bans.append(
                     f"        fib daddr type local {proto} dport @{ports} {addr} saddr @{name} counter drop"
                 )
+        if proxy_mode:
+            bans.extend((
+                f"        {addr} saddr @f2b_proxy_perm_v{v} counter drop",
+                f"        {addr} saddr @f2b_recidive_v{v} counter drop",
+                f"        fib daddr type local tcp dport != @ssh_ports {addr} saddr @f2b_proxy_v{v} counter drop",
+                f"        fib daddr type local meta l4proto udp {addr} saddr @f2b_proxy_v{v} counter drop",
+                f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_ssh_v{v} counter drop",
+                f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_portscan_v{v} counter drop",
+            ))
+            if plan.cn_allow:
+                bans.extend((
+                    f"        ct state != {{ established, related }} fib daddr type local {addr} saddr != @cn_allow_v{v} counter drop",
+                ))
         for proto in ("tcp", "udp") if web else ():
             endpoints = sorted(
                 {
@@ -288,13 +330,36 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
     template = (TPL / "nft/vpskit-edge.nft").read_text()
     if not web:
         template = "".join(line for line in template.splitlines(True) if "@admin_tcp" not in line)
-    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__BANS__")),
+    proxy_prelude = "        icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return"
+    if proxy_mode:
+        prelude_rules = [
+            "        icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, packet-too-big } return",
+        ]
+        if plan.cn_allow:
+            prelude_rules.extend((
+                "        udp sport 67 udp dport 68 return",
+                "        ip6 saddr fe80::/10 udp sport 547 udp dport 546 return",
+            ))
+        prelude_rules.extend(
+            "        " + rule for rule in (
+                "fib daddr type local tcp dport @panel_tcp ip saddr @panel_allow_v4 return",
+                "fib daddr type local tcp dport @panel_tcp ip6 saddr @panel_allow_v6 return",
+                "fib daddr type local tcp dport @panel_tcp counter drop",
+                "ip saddr @wl_global_v4 return",
+                "ip6 saddr @wl_global_v6 return",
+                "fib daddr type local tcp dport @ssh_ports ip saddr @source_exempt_ssh_v4 return",
+                "fib daddr type local tcp dport @ssh_ports ip6 saddr @source_exempt_ssh_v6 return",
+            )
+        )
+        proxy_prelude = "\n".join(prelude_rules)
+    require(all(template.count(marker) == 1 for marker in ("__SETS__", "__EXEMPT__", "__BANS__", "__PROXY_PRELUDE__")),
             "incomplete nftables template")
     return (
         template
         .replace("__SETS__", "\n".join(sets))
         .replace("__EXEMPT__", "\n".join(exemptions))
         .replace("__BANS__", "\n".join(bans))
+        .replace("__PROXY_PRELUDE__", proxy_prelude)
     )
 
 
@@ -334,11 +399,12 @@ def whitelist(raw):
                 f"bad field on line {n}",
             )
             opts[key] = value
-        scope = opts.get("scope", "geo")
+        target = opts.get("target", "public-web")
+        scope = opts.get("scope", "host-global" if target == "host-global" else "geo")
+        scopes = {"public-web": ("geo", "source-exempt"), "ssh": ("ssh", "source-exempt"),
+                  "host-global": ("host-global", "source-exempt")}
         require(
-            scope in ("geo", "source-exempt", "ssh") and (
-                opts.get("target", "public-web") == "public-web" and scope != "ssh"
-                or opts.get("target") == "ssh" and scope != "geo"),
+            scope in scopes.get(target, ()),
             f"scope/target line {n}",
         )
         expiry = None
@@ -401,6 +467,42 @@ def blacklist(raw):
         )
         result.append(dict(source=str(net), expiry=expiry))
     return result
+
+
+def carve_blacklist_text(raw, unban_nets, now):
+    """Remove active blocks for the requested networks while retaining manual siblings."""
+    allowed = [ip.ip_network(net) for net in unban_nets]
+    rows = dict(zip((n for n, _ in lines(raw)), blacklist(raw)))
+    kept, removed, carved = [], set(), {}
+    for n, line in enumerate(raw.splitlines(keepends=True), 1):
+        record = rows.get(n)
+        if record is None or (record["expiry"] is not None and record["expiry"] <= now):
+            kept.append(line)
+            continue
+        net = ip.ip_network(record["source"])
+        overlaps = [other for other in allowed if other.version == net.version and other.overlaps(net)]
+        if not overlaps:
+            kept.append(line)
+            continue
+        _, _, comment = line.partition("#")
+        if net.num_addresses == 1 or comment.lstrip().startswith("auto-"):
+            removed.add(str(net))
+            continue
+        siblings = [net]
+        for other in overlaps:
+            siblings = [part for sibling in siblings for part in (
+                () if sibling.subnet_of(other) else sibling.address_exclude(other)
+                if other.subnet_of(sibling) else (sibling,)
+            )]
+        if siblings:
+            leading, suffix = re.fullmatch(r"(\s*)[^\s#]+(.*)", line.rstrip("\n")).groups()
+            siblings = sorted(siblings)
+            ending = "\n" if line.endswith("\n") else ""
+            kept.append("\n".join(f"{leading}{sibling}{suffix}" for sibling in siblings) + ending)
+            carved[str(net)] = [str(sibling) for sibling in siblings]
+        else:
+            removed.add(str(net))
+    return "".join(kept), removed, carved
 
 
 def active_blacklist(records, now, protected_nets=(), whitelist_nets=()):
@@ -513,7 +615,7 @@ def resolve(name):
                 text=True,
                 timeout=10,
             )
-        except subprocess.TimeoutExpired:
+        except (FileNotFoundError, subprocess.TimeoutExpired):
             return "temporary", []
         if "status: NXDOMAIN," in out.stdout:
             return "absent", []
@@ -554,6 +656,10 @@ def memberships(records, cache, now, gateway=None, lookup=resolve, *, split=None
                 gateway is None or ip.ip_address(gateway) not in net, "白名单包含 Docker 桥网关；暂停接入并核验 IPv6 对端"
             )
             is_ssh = r.get("target", "public-web") == "ssh"
+            if r.get("target") == "host-global":
+                if all_sources:
+                    geo.add(str(net))
+                continue
             if not is_ssh or all_sources:
                 geo.add(str(net))
             if r["scope"] == "source-exempt":
@@ -561,6 +667,14 @@ def memberships(records, cache, now, gateway=None, lookup=resolve, *, split=None
     if split:
         return sorted(geo), sorted(exempt), sorted(ssh), fresh
     return sorted(geo), sorted(exempt), fresh
+
+
+def host_global_memberships(records, cache, now, lookup=resolve):
+    nets, _, fresh = memberships(
+        (r for r in records if r.get("target") == "host-global"),
+        cache, now, lookup=lookup, split=False, all_sources=True,
+    )
+    return nets, fresh
 
 
 def validate_feed(raw, v, protected, previous=None, floor=None):

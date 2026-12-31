@@ -2,7 +2,7 @@
 # ==============================================================================
 # bootstrap.sh - 远程一键拉取安装引导脚本
 # 在新 VPS 上一条命令即可拉起：
-#   bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/main/bootstrap.sh)
+#   sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/main/bootstrap.sh)'
 # ==============================================================================
 # 该函数也由 vpskit --self-update 调用。
 bootstrap_check_checkout() {
@@ -134,7 +134,7 @@ bootstrap_main() {
     exec "$target/vpskit.sh" "$@"
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -Eeuo pipefail
     bootstrap_main "$@"
 fi

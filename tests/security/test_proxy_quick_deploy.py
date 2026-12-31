@@ -202,13 +202,13 @@ class ConfigTests(ProxySandbox):
         for key in (*SECRET_FIELDS, "komari_token"):
             self.assertNotIn(key, plan)
 
-    def test_swap_accepts_only_supported_1g_or_2g_values(self):
-        for value in (1024, 2048, "1024", "2048"):
+    def test_swap_accepts_supported_sizes(self):
+        for value in (512, 1024, 2048, 4096, "512", "1024", "2048", "4096"):
             with self.subTest(value=value):
                 self.assertEqual(proxy.parse_config(overrides={"swap_mb": value})["swap_mb"], int(value))
-        for value in (0, 512, 1536, 4096):
+        for value in (0, 768, 1536, -1):
             with self.subTest(value=value), self.assertRaisesRegex(
-                    ValueError, r"swap_mb only supports 1024 \(1G\) or 2048 \(2G\)"):
+                    ValueError, r"swap_mb only supports 512, 1024, 2048 or 4096"):
                 proxy.parse_config(overrides={"swap_mb": value})
 
     def test_shared_config_rejects_secrets_and_shell_syntax_without_execution(self):
@@ -261,8 +261,8 @@ prompt_input() {
     printf -v "$3" '%s' "$answer"
 }
 _proxy_init_config "$T/etc/vpskit/proxy/invalid.conf"
-''', ok=False)
-        self.assertFalse((self.root / "etc/vpskit/proxy/invalid.conf").exists())
+''')
+        self.assertIn('PROXY_SWAP_MB="512"', (self.root / "etc/vpskit/proxy/invalid.conf").read_text())
 
     def test_proxy_helpers_report_memory_and_preview_guard_mode(self):
         result = self.shell(r'''
@@ -1700,7 +1700,9 @@ class VerificationAndBackupTests(ProxySandbox):
     def test_restore_regenerates_compose_and_env_even_with_matching_archive_hashes(self):
         compose = proxy.COMPOSE / "compose.yaml"
         env = proxy.COMPOSE / ".env"
-        trusted = (proxy.TEMPLATES / "s-ui/compose.yaml").read_bytes()
+        trusted = (proxy.TEMPLATES / "s-ui/compose.yaml").read_text().replace(
+            "${SUI_IMAGE:-docker.io/alireza7/s-ui:v1.6.11}",
+            "${SUI_IMAGE:-docker.io/alireza7/s-ui:v1.6.11@sha256:471d10ced4600a158cac86c057ef108410137219939b59838303744008e6db74}").encode()
         expected_env = (self.root / env).read_bytes()
         archive = self.rewrite_archive(self.archive(), "tampered-compose", {
             compose: b"services: {}\n", env: b"SUI_IMAGE=untrusted:latest\n",
@@ -2942,20 +2944,7 @@ _inject_ufw_docker_ipv6_rules() { record guard6; }
 _proxy_configure_guard_ufw cloud-sg 20001 20002
 ''')
         calls = self.calls()
-        for port in (22, 2222):
-            self.assertIn(f"ufw allow {port}/tcp comment VPSKit Proxy Guard SSH", calls)
-        for port, tag in ((20001, "S-UI Panel"), (20002, "REALITY")):
-            self.assertIn(f"ufw allow {port}/tcp comment VPSKit Proxy Guard {tag}", calls)
-            self.assertIn(f"ufw route allow proto tcp from any to any port {port} comment VPSKit Proxy Guard {tag}", calls)
-        for call in ("ufw default deny incoming", "ufw default allow outgoing", "guard4", "guard6", "ufw logging low", "ufw reload"):
-            self.assertIn(call, calls)
-        deletes = [i for i, call in enumerate(calls) if call.startswith("ufw --force delete")]
-        self.assertEqual(len(deletes), 2)
-        self.assertLess(calls.index("ufw --force enable"), min(deletes))
-        self.assertGreater(calls.index("ufw reload"), max(deletes))
-        rows = json.loads((self.root / "ufw-state.json").read_text())
-        self.assertEqual(len([row for row in rows if "Guard SSH" in row]), 2)
-        self.assertFalse(any("Guard S-UI" in row or "Guard REALITY" in row for row in rows))
+        self.assertEqual(calls, [])
 
     def test_host_ufw_requires_active_and_only_enables_logging(self):
         self.ufw_fixture()

@@ -143,6 +143,10 @@ _configure_swap() {
     if (( target_swap_mb <= 0 )); then
         return 0
     fi
+    case "$target_swap_mb" in
+        512|1024|2048|4096) ;;
+        *) log_err "Swap 仅支持 512/1024/2048/4096 MB。"; return 1 ;;
+    esac
 
     local swap_file="${SWAP_FILE:-/swapfile}"
     if [[ -f "$swap_file" ]]; then
@@ -170,6 +174,63 @@ _configure_swap() {
         printf '%s none swap sw 0 0\n' "$swap_file" >> /etc/fstab || return 1
     fi
     log_ok "Swap (${target_swap_mb} MB) 创建并启用成功。"
+}
+
+# Grow Swap without ever taking the last active area offline.  The helper is
+# intentionally standalone so proxy deployment can call it when base was
+# skipped or an older installation already has a smaller swapfile.
+ensure_swap_capacity() {
+    local target_mb="${1:-}" current_mb free_mb new_file old_file
+    [[ "$target_mb" =~ ^(512|1024|2048|4096)$ ]] || { log_err "Swap 仅支持 512/1024/2048/4096 MB。"; return 1; }
+    current_mb="$(awk '/^SwapTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+    (( current_mb >= target_mb )) && return 0
+    free_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+    [[ "$free_mb" =~ ^[0-9]+$ ]] || { log_err "无法确认根文件系统剩余空间。"; return 1; }
+    (( free_mb - target_mb >= 3072 )) || { log_err "根文件系统在扩容 Swap 后必须保留至少 3 GiB 空间。"; return 1; }
+    new_file="/swapfile-vpskit"
+    old_file="${SWAP_FILE:-/swapfile}"
+    [[ ! -e "$new_file" && ! -L "$new_file" ]] || { log_err "目标 Swap 文件已存在：$new_file"; return 1; }
+    fallocate -l "${target_mb}M" "$new_file" 2>/dev/null ||
+        dd if=/dev/zero of="$new_file" bs=1M count="$target_mb" status=none || return 1
+    chmod 0600 "$new_file" || { rm -f -- "$new_file"; return 1; }
+    mkswap "$new_file" >/dev/null || { rm -f -- "$new_file"; return 1; }
+    # Activate the complete replacement before touching the old active area.
+    swapon "$new_file" || { rm -f -- "$new_file"; return 1; }
+    backup_register_target "/etc/fstab" || { swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    local fstab_path="/etc/fstab" fstab_dir fstab_tmp fstab_bak
+    fstab_dir="$(dirname "$fstab_path")"
+    fstab_tmp="$(mktemp "${fstab_dir}/.fstab.vpskit.XXXXXX")" || { swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    fstab_bak="$(mktemp "${fstab_dir}/.fstab.bak.XXXXXX")" || { rm -f -- "$fstab_tmp"; swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    cp -a -- "$fstab_path" "$fstab_bak" || { rm -f -- "$fstab_tmp" "$fstab_bak"; swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    if [[ "$old_file" != "$new_file" && -f "$old_file" ]]; then
+        grep -vE "^${old_file}[[:space:]]+" "$fstab_path" > "$fstab_tmp" || true
+    else
+        cat -- "$fstab_path" > "$fstab_tmp" || { rm -f -- "$fstab_tmp" "$fstab_bak"; swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    fi
+    if ! grep -qE "^${new_file}[[:space:]]+" "$fstab_tmp"; then
+        printf '%s none swap sw 0 0\n' "$new_file" >> "$fstab_tmp" || {
+            rm -f -- "$fstab_tmp" "$fstab_bak"
+            swapoff "$new_file" 2>/dev/null || true
+            rm -f -- "$new_file"
+            return 1
+        }
+    fi
+    chmod 0644 "$fstab_tmp" || { rm -f -- "$fstab_tmp" "$fstab_bak"; swapoff "$new_file" 2>/dev/null || true; rm -f -- "$new_file"; return 1; }
+    mv -f -- "$fstab_tmp" "$fstab_path" || {
+        rm -f -- "$fstab_tmp" "$fstab_bak"
+        swapoff "$new_file" 2>/dev/null || true
+        rm -f -- "$new_file"
+        return 1
+    }
+    if [[ "$old_file" != "$new_file" && -f "$old_file" ]]; then
+        if ! swapoff "$old_file"; then
+            mv -f -- "$fstab_bak" "$fstab_path" || true
+            return 1
+        fi
+        rm -f -- "$old_file"
+    fi
+    rm -f -- "$fstab_bak"
+    log_ok "Swap 已扩容至至少 ${target_mb} MB。"
 }
 
 _configure_sysctl_bbr() {

@@ -98,6 +98,11 @@ CLI_SUI_ALLOWLIST=""
 CLI_REALITY_ALLOWLIST=""
 CLI_REALITY_SNI=""
 CLI_SUI_IMAGE=""
+CLI_SUI_SHA256=""
+CLI_PROXY_RUNTIME=""
+CLI_PROXY_REALITY_PORT=""
+CLI_PROXY_PANEL_PORT=""
+CLI_PROXY_WITH_GUARD="false"
 CLI_NODE_REMARK=""
 CLI_PROXY_SHOW_SECRETS="false"
 CLI_PROXY_PURGE_DATA="false"
@@ -155,12 +160,14 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --profile plan <PROFILE>                   预览 full / no-panel / guard-only / bootstrap-only / proxy / custom
   --profile apply full|no-panel [--stacks CSV]   首次开荒并初始化选中栈，full 降级 no-panel 需交互 YES
   --profile apply guard-only                 新机或 bootstrap-only 增量接入 Host-Guard，保留业务端口需确认
-  --profile plan proxy | --profile apply proxy
+  --profile plan proxy | --profile apply proxy [--runtime docker|native]
                                               预览或部署临时代理 S-UI VLESS + REALITY + Vision
-                                              --swap-mb 仅接受 1024（1G）或 2048（2G）；交互式部署支持低配 Swap 选择和 Fail2ban/Host-Guard 内存建议
-  --proxy <init-config|status|verify|report|sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall>
+                                              --runtime native 使用本机 S-UI，默认 docker；--swap-mb 接受 512/1024/2048/4096
+                                              native 自定义版本必须提供 --sui-sha256 <64-hex>
+  --proxy <init-config|status|verify|report|sync-firewall|enable-guard|adopt|set-reality-port|backup|restore|upgrade|uninstall>
                                               生成配置、查看状态、核验或维护临时代理
                                               init-config 和 backup 可选输出路径，restore 接收备份路径
+                                              adopt 只读发现已有 Native S-UI，可用 --reality-port / --panel-port / --with-guard
                                               set-reality-port <PORT> 修改已部署的 REALITY 端口
                                               新部署默认 18475/tcp，可通过工具箱 [p] -> [14] 或 --proxy set-reality-port <PORT> 修改
   --guard-layout standalone|srv              指定防护布局，独立 Guard 演进后自动保留
@@ -170,7 +177,7 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --upgrade                                  只升级已声明的防护、管理绑定与片段，不升级系统和 Docker
   --backup-host [output.tar.gz]              备份主机声明与独立 Guard 策略（0600）
   --restore-host <archive>                   校验并恢复策略，之后用 --edge-init 重探测
-  --wl add IP --exempt [--target ssh|public-web]  独立 Guard 默认为 SSH，Web 默认为 public-web
+  --wl add IP --exempt [--target ssh|public-web|host-global]  独立 Guard 默认为 SSH，代理主机默认为 host-global
   --profile apply bootstrap-only             仅系统开荒，确认后执行并写入 /etc/vpskit/host.json
                                               新机非交互需 -y --skip-ssh-confirm 并保留现有 SSH 端口
   --with-docker                              计划或应用时追加 Docker 与转发防护
@@ -184,7 +191,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
   --stacks disable STACK_ID...               交互输入 YES 后停用受管容器并保留数据，可用 enable 恢复管理
   --all                                     一键顺序执行完整开荒全流程 (01->02->03->04+05->06->99)
   --edge-render [--root DIR] [--config JSON]  渲染边缘组件，按目标目录的 host.json 决定是否安装 Shield
-  --edge-restore | --sync-drop | --sync-whitelist
+  --edge-restore | --sync-drop | --sync-whitelist | --sync-cn
+  --cn-allow <on|off|status|sync> [--v4-file PATH] [--v6-file PATH] [--force-console]
   --edge-sync-ssh [PORT ...]                同步 Guard SSH 端口至内核与启动规则，默认探测活跃监听
   --edge-migrate [--commit] | --edge-rollback [--finish | --force]
                                               收尾前按清单使用 --edge-unban IP 解封永久票据
@@ -195,8 +203,8 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
       --stack 关联已受管的 /srv 栈（例如 04-komari）或 vpskit-shield
                                               登记 NPMplus 域名日志分类与封禁策略
   --wl <list|add|edit|del> ...                管理手工白名单并自动校验同步生效
-  --wl add SOURCE [--target ssh|public-web] [--days N|--expires UTC|--permanent] [--exempt] [--note TEXT]
-  --wl edit OLD_SOURCE [--source NEW_SOURCE] [--old-target ssh|public-web] [--target ssh|public-web]
+  --wl add SOURCE [--target ssh|public-web|host-global] [--days N|--expires UTC|--permanent] [--exempt] [--note TEXT]
+  --wl edit OLD_SOURCE [--source NEW_SOURCE] [--old-target ssh|public-web|host-global] [--target ssh|public-web|host-global]
                                               可选与 add 相同的有效期、豁免和备注。默认保留原目标和行位置
   --wl del SOURCE [--target ssh|public-web]   指定目标时只删该条目，省略时移除该来源的全部条目
   --bl <list|add|del|sync|suggest|auto|clear-auto> ...
@@ -215,8 +223,10 @@ vps-init-kit v${VPSKIT_VERSION} — Debian / Ubuntu / EL 模块化 VPS 开荒与
                                               解封的 IP 及其所属自动聚合网段 24 小时内免于自动拉黑
   --edge-unban IP --whitelist [--days 7] [--note TEXT] [--exempt]
                                               发布并核验白名单后解封；--exempt 同时豁免公网 Web 的 DROP 情报
-  --edge-ticket ban KIND IP SECONDS [START] [--jail NAME]
-  --edge-ticket unban KIND IP [--jail NAME]    Fail2ban 内部动作，按 jail 更新票据
+  --edge-ticket ban KIND IP SECONDS [START] [--source fail2ban|shield|reality] [--jail NAME]
+  --edge-ticket unban KIND IP [--source fail2ban|shield|reality] [--jail NAME]
+                                              KIND 支持 proxy_perm，REALITY 票据仅管理 proxy/proxy_perm
+  --reality-guard <run|status|strikes|reset>  管理 s-ui REALITY 三层握手守护状态
   --edge-upgrade                              预检并升级边缘规则、NPMplus、可选 Shield 和同步定时器，失败后可重跑
                                               同步受管管理端口绑定。维护窗口重建容器后应用
   --shield <start|stop|status|audit>          管理 Shield 本地 Unix socket 控制台与权限审计
@@ -372,11 +382,11 @@ parse_args() {
                             PROXY_ACTION_ARG="$1"
                             shift
                         fi ;;
-                    status|verify|report|sync-firewall|enable-guard|upgrade|uninstall) ;;
+                    status|verify|report|sync-firewall|enable-guard|upgrade|uninstall|adopt) ;;
                     *) die "未知 --proxy 子命令: $PROXY_ACTION（请使用 --help 查看支持的选项）" ;;
                 esac
                 ;;
-            --proxy-config|--proxy-secrets|--firewall-mode|--ssh-allowlist|--sui-allowlist|--reality-allowlist|--reality-sni|--sui-image|--node-remark)
+            --proxy-config|--proxy-secrets|--firewall-mode|--ssh-allowlist|--sui-allowlist|--reality-allowlist|--reality-sni|--sui-image|--sui-sha256|--runtime|--node-remark)
                 [[ -n "${2:-}" && "$2" != -* ]] || die "$1 缺少参数"
                 case "$1" in
                     --proxy-config) CLI_PROXY_CONFIG="$2" ;;
@@ -387,10 +397,19 @@ parse_args() {
                     --reality-allowlist) CLI_REALITY_ALLOWLIST="$2" ;;
                     --reality-sni) CLI_REALITY_SNI="$2" ;;
                     --sui-image) CLI_SUI_IMAGE="$2" ;;
+                    --sui-sha256) CLI_SUI_SHA256="$2" ;;
+                    --runtime) CLI_PROXY_RUNTIME="$2" ;;
                     --node-remark) CLI_NODE_REMARK="$2" ;;
                 esac
                 shift 2 ;;
             --show-secrets) CLI_PROXY_SHOW_SECRETS="true"; shift ;;
+            --reality-port)
+                CLI_PROXY_REALITY_PORT="${2:-}"; [[ "$CLI_PROXY_REALITY_PORT" =~ ^[0-9]+$ ]] || die "--reality-port 需要端口"; shift 2 ;;
+            --panel-port)
+                CLI_PROXY_PANEL_PORT="${2:-}"; [[ "$CLI_PROXY_PANEL_PORT" =~ ^[0-9]+$ ]] || die "--panel-port 需要端口"; shift 2 ;;
+            --with-guard)
+                if [[ "$ACTION_MODE" == proxy ]]; then CLI_PROXY_WITH_GUARD="true"; else PROFILE_OPTIONS+=(--with-guard); fi
+                shift ;;
             --purge-data) CLI_PROXY_PURGE_DATA="true"; shift ;;
             --skip-sni-check) CLI_PROXY_SKIP_SNI_CHECK="true"; shift ;;
             --guard-layout)
@@ -398,7 +417,6 @@ parse_args() {
                 PROFILE_OPTIONS+=("$1" "$2"); shift 2 ;;
             --with-docker|--with-komari-agent|--with-bootstrap)
                 PROFILE_OPTIONS+=("$1"); shift ;;
-            --with-guard) PROFILE_OPTIONS+=(--with-guard); shift ;;
             --stacks)
                 [[ -n "${2:-}" && "$2" != -* && -z "$CLI_SRV_STACKS$STACK_ACTION" ]] || die "--stacks 需要唯一的操作或栈 ID 列表"
                 case "$2" in
@@ -711,16 +729,26 @@ parse_args() {
     if [[ -n "$PROXY_ACTION" && "$action_count" != 1 ]]; then
         die "--proxy 不可混用其他动作"
     fi
-    if [[ -n "$CLI_PROXY_FIREWALL_MODE" || "$CLI_PROXY_SHOW_SECRETS" == true || "$CLI_PROXY_PURGE_DATA" == true || "$CLI_PROXY_SKIP_SNI_CHECK" == true ]]; then
+    if [[ -n "$CLI_PROXY_FIREWALL_MODE$CLI_PROXY_RUNTIME$CLI_SUI_SHA256" || "$CLI_PROXY_SHOW_SECRETS" == true || "$CLI_PROXY_PURGE_DATA" == true || "$CLI_PROXY_SKIP_SNI_CHECK" == true ]]; then
         case "$ACTION_MODE:$PROFILE_ACTION:$PROFILE_NAME" in
             proxy:*|profile:plan:proxy|profile:apply:proxy) ;;
-            *) die "--firewall-mode / --show-secrets / --purge-data / --skip-sni-check 仅用于 --proxy 或 --profile plan/apply proxy" ;;
+            *) die "--firewall-mode / --runtime / --sui-sha256 / --show-secrets / --purge-data / --skip-sni-check 仅用于 --proxy 或 --profile plan/apply proxy" ;;
         esac
+    fi
+    case "$CLI_PROXY_RUNTIME" in
+        ""|docker|native) ;;
+        *) die "--runtime 仅接受 docker 或 native" ;;
+    esac
+    if [[ -n "$CLI_PROXY_RUNTIME" && ( "$PROFILE_ACTION" == plan || "$PROFILE_ACTION" == apply ) ]]; then
+        PROFILE_OPTIONS+=(--runtime "$CLI_PROXY_RUNTIME")
     fi
     case "$CLI_PROXY_FIREWALL_MODE" in
         ""|host-ufw|cloud-sg) ;;
         *) die "--firewall-mode 仅接受 host-ufw 或 cloud-sg" ;;
     esac
+    if [[ -n "$CLI_PROXY_REALITY_PORT$CLI_PROXY_PANEL_PORT" ]]; then
+        [[ "$ACTION_MODE:$PROXY_ACTION" == proxy:adopt ]] || die "--reality-port / --panel-port 仅用于 --proxy adopt"
+    fi
     if [[ -n "$STACK_ACTION" && "$action_count" != 1 ]]; then die "--stacks 不可混用其他动作"; fi
     if [[ -n "$CLI_SRV_STACKS" ]]; then
         if [[ "$PROFILE_ACTION" == plan || "$PROFILE_ACTION" == apply ]]; then
@@ -1148,7 +1176,7 @@ main() {
     os_detect_platform
     [[ "$OS_ID:$OS_MAJOR_VERSION" != centos:7 ]] || die "$(os_tier_reason)"
     # Offline Edge previews must use the same root for the shell gate and Python.
-    if [[ "${1:-}" == --edge-* || "${1:-}" =~ ^--(wl|bl|site|geo|upgrade|sync-drop|sync-whitelist|backup-host|restore-host)$ ]]; then
+    if [[ "${1:-}" == --edge-* || "${1:-}" =~ ^--(wl|bl|site|geo|upgrade|sync-drop|sync-whitelist|sync-cn|cn-allow|backup-host|restore-host)$ ]]; then
         local -a args=("$@")
         local i preview_root=""
         for ((i=1; i<${#args[@]}; i++)); do
@@ -1174,7 +1202,7 @@ main() {
         return
     fi
     case "${1:-}" in
-        --upgrade|--backup-host|--restore-host|--shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--wl|--bl|--geo|--site)
+        --upgrade|--backup-host|--restore-host|--shield|--panel|--edge-*|--diagnose|--anomalies|--sync-*|--cn-allow|--wl|--bl|--geo|--site)
             local arg
             for arg in "${@:2}"; do
                 case "$arg" in
@@ -1217,7 +1245,7 @@ main() {
             edge_init_from_srv_wizard "$@"
             return
             ;;
-        --upgrade|--backup-host|--restore-host|--edge-init|--edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-sync-ssh|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--wl|--bl|--geo|--site)
+        --upgrade|--backup-host|--restore-host|--edge-init|--edge-probe|--edge-check-ports|--edge-check-logs|--edge-render|--edge-restore|--edge-sync-ssh|--edge-migrate|--edge-upgrade|--edge-rollback|--edge-ticket|--reality-guard|--edge-audit|--edge-bans|--edge-unban|--edge-diagnose|--edge-anomalies|--sync-whitelist|--sync-drop|--sync-cn|--cn-allow|--wl|--bl|--geo|--site)
             trap - ERR
             edge_cli "$@"
             return

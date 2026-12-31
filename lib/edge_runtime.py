@@ -50,6 +50,7 @@ from edge_policy import (
     atomic,
     blacklist,
     build_edge_config,
+    carve_blacklist_text,
     config,
     countries,
     firewall,
@@ -58,6 +59,7 @@ from edge_policy import (
     lines,
     manual_block_drop_rules,
     memberships,
+    host_global_memberships,
     nft_set,
     parse_bans,
     parse_ip_addr_json,
@@ -67,9 +69,9 @@ from edge_policy import (
     proxy_drop_rules,
     read_json,
     recidive_drop_rules,
+    resolve,
     render_sui_routes,
     require,
-    resolve,
     sha,
     srv_ports,
     suggest_blacklist_subnets,
@@ -287,6 +289,14 @@ def static_batch(prefix, nets):
     )
 
 
+def _valid_ip_network(value):
+    try:
+        ip.ip_network(value, strict=False)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def elements(name):
     items = json.loads(run("nft", "-j", "list", "set", "inet", "vpskit_edge", name))["nftables"]
     return next(item["set"].get("elem", []) for item in items if "set" in item)
@@ -340,6 +350,7 @@ def lock(path, emergency=False):
             fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if emergency else 0))
         except BlockingIOError:
             print("WARN 应急回滚正在中止同步任务，发布锁仍被持有")
+            raise
         yield
 
 
@@ -618,8 +629,37 @@ class Edge:
                 cfg = guard.GuardConfig(read_json(supplied))
             elif discover or not previous:
                 cfg = guard.GuardConfig.discover(run, wan, previous, offline=self.offline)
+                proxy_state = self.root / "etc/vpskit/proxy/instance.json"
+                if proxy_state.is_file():
+                    try:
+                        proxy = json.loads(proxy_state.read_text())
+                        if proxy.get("config", {}).get("firewall_mode") == "cloud-sg":
+                            cfg["features"]["portscan"] = False
+                            cfg["features"]["auto_blacklist"] = False
+                    except (OSError, ValueError, TypeError):
+                        pass
             else:
                 cfg = previous
+            proxy_state = self.root / "etc/vpskit/proxy/instance.json"
+            if proxy_state.is_file():
+                try:
+                    proxy = json.loads(proxy_state.read_text())
+                    proxy_cfg = proxy.get("config", {})
+                    panel_port = proxy.get("sui_panel_port") or proxy_cfg.get("sui_panel_port")
+                    if isinstance(panel_port, int) or isinstance(panel_port, str) and panel_port.isdigit():
+                        panel_port = int(panel_port)
+                        if 1 <= panel_port <= 65535:
+                            cfg = guard.GuardConfig(dict(cfg, panel_tcp=[panel_port]))
+                    allow_v4, allow_v6 = [], []
+                    for value in proxy_cfg.get("sui_admin_allowlist", []):
+                        try:
+                            network = ip.ip_network(value, strict=False)
+                        except (TypeError, ValueError):
+                            continue
+                        (allow_v4 if network.version == 4 else allow_v6).append(str(network))
+                    cfg = guard.GuardConfig(dict(cfg, panel_allow_v4=allow_v4, panel_allow_v6=allow_v6))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
             active = (self.state / "enabled").exists()
             if active:
                 require(previous and (publish or previous == cfg), "运行中请通过 --edge-init 更新拓扑")
@@ -663,19 +703,78 @@ class Edge:
             ssh = sorted(set(ssh) | {str(ip.ip_network(p)) for p in ssh_peers(run, c["ssh_tcp"])})
         return extra + static_batch("source_exempt_ssh", ssh)
 
-    def guard_policy(self):
+    def _cache_whitelist(self, previous, fresh):
+        for name, entry in fresh.items():
+            old = previous.get(name, {})
+            answers = set(entry.get("answers", ()))
+            pending = (answers - set(old.get("answers", ()))) if old else set()
+            if pending:
+                entry["unban_pending"] = sorted(pending)
+        atomic(self.state / "ddns.json", fresh)
+
+    def _unban_whitelist_refresh(self, nets=()):
+        path = self.state / "ddns.json"
+        fresh = read_json(path, {})
+        pending = {ip.ip_network(answer) for entry in fresh.values() for answer in entry.get("unban_pending", ())}
+        self._unban_matching(pending | set(nets), strict=True, publish_locked=True)
+        if pending:
+            for entry in fresh.values():
+                entry.pop("unban_pending", None)
+            atomic(path, fresh)
+
+    def _effective_persistent_rescue_nets(self, now):
+        result = []
+        records = whitelist(self.whitelist_text())
+        for record in records:
+            target = record.get("target", "public-web")
+            if record.get("expiry") is not None:
+                continue
+            if not (target == "host-global" or target == "ssh" and record.get("scope") == "source-exempt"):
+                continue
+            try:
+                network = ip.ip_network(record["source"], strict=False)
+            except (TypeError, ValueError):
+                continue
+            result.append(str(network))
+        return sorted(set(result), key=lambda value: (ip.ip_network(value).version, ip.ip_network(value).network_address))
+
+    def guard_policy(self, *, unban_refresh=True):
         c = self.conf()
         cache = self.state / "ddns.json"
-        sources, _, _, fresh = memberships(whitelist(self.whitelist_text()), read_json(cache, {}),
-                                            time.time(), all_sources=True)
-        atomic(cache, fresh)
+        now = time.time()
+        previous = read_json(cache, {})
+        sources, _, _, fresh = memberships(whitelist(self.whitelist_text()), previous,
+                                            now, lookup=resolve, all_sources=True)
+        self._cache_whitelist(previous, fresh)
         if self.offline:
+            if unban_refresh:
+                self._unban_whitelist_refresh()
             return
         batch = self.ssh_rescue(c)
+        if self.plan.proxy_host or self.plan.cn_allow:
+            records = whitelist(self.whitelist_text())
+            global_nets, _ = host_global_memberships(records, fresh, now, lookup=lambda _: ("temporary", []))
+            panel_allow = list(c.get("panel_allow_v4", [])) + list(c.get("panel_allow_v6", []))
+            if not panel_allow:
+                panel_allow = [
+                    str(ip.ip_network(value, strict=False))
+                    for value in c.get("sui_admin_allowlist", [])
+                    if _valid_ip_network(value)
+                ]
+            batch += static_batch("wl_global", global_nets)
+            batch += static_batch("panel_allow", panel_allow)
         self._nft(batch, check=True)
         self._nft(batch)
+        if self.plan.proxy_host or self.plan.cn_allow:
+            existing = self.kernel_sets()
+            if "wl_global_v4" in existing or "wl_global_v6" in existing:
+                read_static("wl_global", global_nets)
+            if "panel_allow_v4" in existing or "panel_allow_v6" in existing:
+                read_static("panel_allow", panel_allow)
         self._sync_fail2ban_whitelist(sources)
         self.sync_blacklist()
+        if unban_refresh:
+            self._unban_whitelist_refresh()
 
     def kernel_sets(self):
         objects = json.loads(run("nft", "-j", "-t", "list", "table", "inet", "vpskit_edge"))["nftables"]
@@ -838,6 +937,8 @@ class Edge:
                 self._restore_contexts([p for p in (*units, *overlay) if p not in fb])
                 run("systemctl", "daemon-reload")
                 run("systemctl", "enable", guard.SERVICE)
+                if self.plan.proxy_host:
+                    run("systemctl", "enable", "--now", "vpskit-reality-guard.service")
                 publisher.install_jails(overlay=fb)
                 if firewalld:
                     guard.check_logging(self.plan, run, enable=True)
@@ -891,6 +992,8 @@ class Edge:
                 # loaded would also stop Fail2ban before it can accept the reload.
                 if (self.etc / "systemd/system" / guard.SERVICE).exists():
                     run("systemctl", "disable", guard.SERVICE)
+                if self.plan.proxy_host and (self.etc / "systemd/system/vpskit-reality-guard.service").exists():
+                    run("systemctl", "disable", "--now", "vpskit-reality-guard.service")
             guard.restore_originals(originals)
             if not self.offline:
                 self._restore_contexts([p for p, entry, _ in originals if entry["exists"]])
@@ -910,6 +1013,8 @@ class Edge:
             if force:
                 if run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
                     run("systemctl", "stop", guard.SERVICE)
+                if self.plan.proxy_host:
+                    run("systemctl", "disable", "--now", "vpskit-reality-guard.service")
                 self._destroy_table()
             elif table_exists():
                 require((self.state / "enabled").exists() or (self.state / "restoring").exists(),
@@ -922,6 +1027,8 @@ class Edge:
                         else "存在活动封禁，请先核验并解封")
                 if firewalld and run("systemctl", "list-units", "--plain", "--no-legend", guard.SERVICE).strip():
                     run("systemctl", "stop", guard.SERVICE)
+                if self.plan.proxy_host:
+                    run("systemctl", "disable", "--now", "vpskit-reality-guard.service")
                 self._nft("delete table " + TABLE)
         self._clear_guard_state(clear_tickets=force or firewalld, emergency=force)
         manifest.unlink()
@@ -933,7 +1040,7 @@ class Edge:
             for name in ("enabled", "restoring", "migration.json", "upgrade.json"):
                 (self.state / name).unlink(missing_ok=True)
             if clear_tickets:
-                for name in ("handoff.json", "tickets.json"):
+                for name in ("handoff.json", "tickets.json", "reality-strikes.json", "reality.cursor"):
                     (self.state / name).unlink(missing_ok=True)
             if self.plan.web:
                 for name in ("policy.json", "publish.json"):
@@ -954,9 +1061,11 @@ class Edge:
                 stop("disable", "--now", timer)
                 stop("stop", timer.removesuffix(".timer") + ".service")
             stop("disable", "--now", guard.SERVICE)
+            if self.plan.proxy_host:
+                stop("disable", "--now", "vpskit-reality-guard.service")
             self._destroy_table()
         if self.standalone:
-            self._clear_guard_state(clear_tickets=True, emergency=True)
+            self._clear_guard_state(clear_tickets=True, emergency=False)
             manifest = self.state / "backup-manifest.json"
             if manifest.is_file() or manifest.is_symlink():
                 manifest.replace(self.state / "last-rollback-manifest.json")
@@ -977,6 +1086,16 @@ class Edge:
         require(not self.plan.web or not self._web_policy_pending(),
                 "Web 待接入，请启动 npmplus、核验日志并准备 Country.mmdb 后执行 --edge-migrate --commit")
         rules = firewall(self.conf(), plan=self.plan)
+        cfg = self.conf()
+        proxy_state = self.root / "etc/vpskit/proxy/instance.json"
+        if self.plan.proxy_host and proxy_state.is_file():
+            proxy = None
+            try:
+                proxy = json.loads(proxy_state.read_text())
+            except (OSError, ValueError, TypeError):
+                proxy = None
+            if isinstance(proxy, dict) and (proxy.get("sui_panel_port") or proxy.get("config", {}).get("sui_panel_port")):
+                require(cfg.get("panel_tcp"), "proxy panel_tcp missing from Guard configuration")
         guard.private(self.paths.nft)
         guard.private(self.state / "backup-manifest.json")
         require(self.paths.nft.read_text() == rules, "Guard nft snapshot drift")
@@ -992,6 +1111,15 @@ class Edge:
             guard.check_logging(self.plan, run)
             run("journalctl", "-k", "-n", "1", "--no-pager")
         require(set(re.findall(r"(?m)^    set (\w+)", rules)) <= self.kernel_sets(), "missing Guard nft sets")
+        if self.plan.proxy_host:
+            records = whitelist(self.whitelist_text())
+            fresh = read_json(self.state / "ddns.json", {})
+            global_nets, _ = host_global_memberships(records, fresh, time.time(), lookup=lambda _: ("temporary", []))
+            panel_allow = list(cfg.get("panel_allow_v4", [])) + list(cfg.get("panel_allow_v6", []))
+            if "wl_global_v4" in self.kernel_sets() or "wl_global_v6" in self.kernel_sets():
+                read_static("wl_global", global_nets)
+            if "panel_allow_v4" in self.kernel_sets() or "panel_allow_v6" in self.kernel_sets():
+                read_static("panel_allow", panel_allow)
         if not self.plan.web:
             saved = read_json(self.state / "drop-status.json", {}).get("active", {})
             if saved and self.features()["drop"]:
@@ -1349,11 +1477,13 @@ class Edge:
         if install_units:
             unit_dst = self.etc / "systemd/system"
             unit_dst.mkdir(parents=True, exist_ok=True)
+            cn_units = ("vpskit-cn-sync.service", "vpskit-cn-sync.timer") if self.plan.proxy_host else ()
             for name in (
                 "vpskit-edge-nft.service",
                 "vpskit-npmplus-logrotate.service",
                 "vpskit-npmplus-logrotate.timer",
                 *SYNC_UNITS,
+                *cn_units,
             ):
                 atomic(unit_dst / name, (TPL / "systemd" / name).read_bytes(), 0o644)
             if self.root == Path("/"):
@@ -1362,6 +1492,7 @@ class Edge:
         return cfg
 
     def restore(self):
+        import cn_policy
         # A power loss between declaring Web capabilities and publishing the
         # combined table must not strand the previous host-only boot snapshot.
         if self.standalone and self.plan.web and "admin_tcp" not in self.paths.nft.read_text():
@@ -1394,6 +1525,19 @@ class Edge:
         boot_batch = rules + self.ssh_rescue(c, boot=True) + static_batch("drop", blocks)
         if "manual_block_v4" in rules:
             boot_batch += static_batch("manual_block", manual_blocks)
+        if self.plan.proxy_host or self.plan.cn_allow:
+            # Host-global sets are populated in this same transaction.  Do not
+            # resolve DNS here, and never add gateway/resolver addresses.
+            records = whitelist(self.whitelist_text()) if (self.sources / "source-whitelist.conf").exists() else []
+            global_nets, _ = host_global_memberships(records, {}, time.time(), lookup=lambda _: ("temporary", []))
+            boot_batch += static_batch("wl_global", global_nets)
+            panel_allow = list(c.get("sui_admin_allowlist", []))
+            panel_allow += c.get("panel_allow_v4", []) + c.get("panel_allow_v6", [])
+            boot_batch += static_batch("panel_allow", panel_allow)
+            if self.plan.cn_allow and c["features"].get("cn_allow", False):
+                v4, v6 = cn_policy.load_last_good(self.state)
+                require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
+                boot_batch += static_batch("cn_allow", [str(n) for n in (*v4, *v6)])
         self._nft(boot_batch, check=True)
         atomic(self.state / "restoring", "1\n")
         self._nft(boot_batch)
@@ -1443,6 +1587,146 @@ class Edge:
         except Exception as e:
             atomic(path, dict(active=old, attempt=str(e), time=int(time.time())))
             raise
+
+    def _cn_caller_preflight(self, v4, v6, *, force_console=False, now=None):
+        now = time.time() if now is None else now
+        caller = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT", "")).split()
+        if not caller:
+            require(force_console or not os.environ.get("SSH_CONNECTION"),
+                    "启用 CN allow-only 需要持久白名单")
+            return
+        address = ip.ip_address(caller[0].removeprefix("::ffff:"))
+        persistent = [ip.ip_network(net) for net in self._effective_persistent_rescue_nets(now)]
+        allowed = any(address in net for net in persistent) or any(address in net for net in v4 + v6)
+        if not self.offline and table_exists():
+            existing = self.kernel_sets()
+            live = []
+            for prefix in ("wl_global", "source_exempt_ssh"):
+                for family in FAMILIES:
+                    if f"{prefix}_v{family}" in existing:
+                        live.extend(ranges(elements(f"{prefix}_v{family}")))
+            allowed = allowed and (any(address in net for net in live) or any(address in net for net in v4 + v6))
+        require(allowed, "当前 SSH 来源不在 CN allow 集合或持久白名单，请先添加永久 host-global/ssh 白名单")
+
+    def sync_cn(self, *, v4_file=None, v6_file=None, force_console=False,
+                publish_locked=False, apply_live=None):
+        """Fetch, verify and persist both CN families under the publication lock."""
+        import cn_policy
+        context = contextlib.nullcontext() if publish_locked else lock(self.state / "publish.lock")
+        with context:
+            if not self.offline:
+                require((self.state / "enabled").is_file() and not (self.state / "rollback.json").exists(),
+                        "edge inactive or rolling back")
+            previous = cn_policy.load_last_good(self.state)
+            v4, v6, sources = cn_policy.fetch_pair(
+                v4_file=v4_file, v6_file=v6_file,
+                last_good={4: previous[0], 6: previous[1]},
+            )
+            require(v4 and v6, "verified CN IPv4 and IPv6 sets are required")
+            self._cn_caller_preflight(v4, v6, force_console=force_console)
+            should_apply_live = ((not self.offline and self.plan.cn_allow and
+                                  self.features().get("cn_allow", False))
+                                 if apply_live is None else apply_live)
+            if should_apply_live:
+                batch = cn_policy.build_cn_batch(v4, v6)
+                self._nft(batch, check=True)
+                self._nft(batch)
+                try:
+                    require(ranges(elements("cn_allow_v4")) == v4, "CN IPv4 readback mismatch")
+                    require(ranges(elements("cn_allow_v6")) == v6, "CN IPv6 readback mismatch")
+                except Exception:
+                    if previous[0] and previous[1]:
+                        self._nft(cn_policy.build_cn_batch(previous[0], previous[1]))
+                    raise
+            cn_policy.persist(self.state, v4, v6, sources)
+            status_path = self.state / "cn/cn-status.json"
+            status_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            status = read_json(status_path, {})
+            status["enabled"] = bool(status.get("enabled", self.plan.cn_allow and self.features().get("cn_allow", False)))
+            atomic(status_path, status)
+            return {"v4_count": len(v4), "v6_count": len(v6), "sources": sources}
+
+    def set_cn_allow(self, enabled: bool, *, v4_file=None, v6_file=None,
+                     force_console=False, publish_locked=False):
+        import cn_policy
+        context = contextlib.nullcontext() if publish_locked else lock(self.state / "publish.lock")
+        with context:
+            if not self.offline:
+                require((self.state / "enabled").is_file() and not (self.state / "rollback.json").exists(),
+                        "edge inactive or rolling back")
+            guard_path = self.sources / "guard.json"
+            old_guard = guard_path.read_bytes() if guard_path.exists() else None
+            old_nft = self.paths.nft.read_bytes() if self.paths.nft.exists() else None
+            old_plan = self.plan
+            cfg = self.conf()
+            old_enabled = bool(cfg["features"].get("cn_allow", False))
+            try:
+                if enabled:
+                    if not self.offline:
+                        self.guard_policy(unban_refresh=False)
+                    previous = cn_policy.load_last_good(self.state)
+                    if v4_file or v6_file or not all(previous):
+                        self.sync_cn(v4_file=v4_file, v6_file=v6_file, force_console=force_console,
+                                     publish_locked=True, apply_live=False)
+                    v4, v6 = cn_policy.load_last_good(self.state)
+                    require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
+                    self._cn_caller_preflight(v4, v6, force_console=force_console)
+                updated = dict(cfg)
+                updated["features"] = dict(cfg["features"], cn_allow=bool(enabled))
+                updated = guard.GuardConfig(updated)
+                atomic(guard_path, updated)
+                self.plan = guard.GuardPlan.resolve(self.root)
+                rules = firewall(updated, plan=self.plan)
+                atomic(self.paths.nft, rules)
+                if not self.offline and table_exists():
+                    active_bans = self.bans()
+                    now = int(time.time())
+                    records = whitelist(self.whitelist_text())
+                    fresh = read_json(self.state / "ddns.json", {})
+                    global_nets, _ = host_global_memberships(records, fresh, time.time(),
+                                                              lookup=lambda _: ("temporary", []))
+                    panel_allow = list(updated.get("panel_allow_v4", [])) + list(updated.get("panel_allow_v6", []))
+                    saved_drop = read_json(self.state / "drop-status.json", {}).get("active", {})
+                    drop_blocks = [] if (self.standalone and not updated["features"].get("drop", True)) else [
+                        n for fam in saved_drop.values() for n in fam.get("networks", ())
+                    ]
+                    manual_blocks = self._active_manual_blocks(updated, strict=False)
+                    batch = (f"delete table {TABLE}\n{rules}\n" + self.ssh_rescue(updated)
+                             + static_batch("drop", drop_blocks)
+                             + static_batch("wl_global", global_nets)
+                             + static_batch("panel_allow", panel_allow))
+                    if "manual_block_v4" in rules:
+                        batch += static_batch("manual_block", manual_blocks)
+                    if enabled:
+                        batch += static_batch("cn_allow", [str(n) for n in (*v4, *v6)])
+                    for record in active_bans:
+                        if record["expiry"] != -1 and record["expiry"] <= now:
+                            continue
+                        family = ip.ip_address(record["ip"]).version
+                        timeout = "" if record["expiry"] == -1 else f" timeout {max(1, int(record['expiry'] - now))}s"
+                        batch += f"add element {TABLE} f2b_{record['kind']}_v{family} {{ {record['ip']}{timeout} }}\n"
+                    self._nft(batch, check=True)
+                    self._nft(batch)
+                    if enabled:
+                        require(ranges(elements("cn_allow_v4")) == v4, "CN IPv4 readback mismatch")
+                        require(ranges(elements("cn_allow_v6")) == v6, "CN IPv6 readback mismatch")
+                    read_static("wl_global", global_nets)
+                    read_static("panel_allow", panel_allow)
+                status_path = self.state / "cn/cn-status.json"
+                status_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                status = read_json(status_path, {})
+                status["enabled"] = bool(enabled)
+                atomic(status_path, status)
+            except Exception:
+                if old_guard is None:
+                    guard_path.unlink(missing_ok=True)
+                else:
+                    atomic(guard_path, old_guard)
+                if old_nft is not None:
+                    atomic(self.paths.nft, old_nft)
+                self.plan = old_plan
+                raise
+            return {"enabled": bool(enabled), "previous": old_enabled}
 
     def version(self, c, codes, geo, db):
         identity = dict(
@@ -1698,14 +1982,14 @@ http {
         self.candidate(version, probes)
         print("candidate", version, " ".join(name for name, *_ in probes))
 
-    def policy(self):
+    def policy(self, *, unban_refresh=True):
         if not self.plan.web:
-            return self.guard_policy()
+            return self.guard_policy(unban_refresh=unban_refresh)
         state = self.web_state / "policy.json"
         if self.standalone and self._web_policy_pending():
             host_edge = Edge(self.root, plan=self.plan.host_only(self.root))
             host_edge.offline = self.offline
-            return host_edge.guard_policy()
+            return host_edge.guard_policy(unban_refresh=unban_refresh)
         prev = read_json(state, {})
         c = self.conf()
         now = time.time()
@@ -1723,18 +2007,19 @@ http {
                 raise
             codes, invalid = prev["countries"], str(e)
         cachepath = self.state / "ddns.json"
+        previous_cache = read_json(cachepath, {})
         try:
-            geo, exempt, cache = memberships(records, read_json(cachepath, {}), now, c["bridge_gateway"])
+            geo, exempt, cache = memberships(records, previous_cache, now, c["bridge_gateway"])
         except ValueError as e:
             if not prev:
                 raise
             records, codes, invalid = prev["records"], prev["countries"], str(e)
-            geo, exempt, cache = memberships(records, read_json(cachepath, {}), now, c["bridge_gateway"])
+            geo, exempt, cache = memberships(records, previous_cache, now, c["bridge_gateway"])
         if invalid:
             geo = intersect(prev["geo"], geo)
             exempt = intersect(prev["exempt"], exempt)
             codes = prev["countries"]
-        atomic(cachepath, cache)
+        self._cache_whitelist(previous_cache, cache)
         if not invalid:
             self._sync_blacklist_best_effort(c)
         old_geo = prev.get("geo", [])
@@ -1807,7 +2092,8 @@ http {
             self._sync_fail2ban_whitelist(retained if prev else [])
             raise
         switch_link(self.databases / "current.mmdb", sha(db) + ".mmdb")
-        if self.standalone or any(r.get("target") == "ssh" for r in records):
+        if self.standalone or any(r.get("target") in ("ssh", "host-global")
+                                 for r in [*records, *prev.get("records", [])]):
             self._sync_fail2ban_whitelist(self._active_whitelist_nets(c))
         else:
             self._sync_fail2ban_whitelist(geo)
@@ -1824,6 +2110,8 @@ http {
                 child.unlink()
         if invalid:
             raise ValueError("applied expiry reconciliation to last valid inputs: " + invalid)
+        if unban_refresh:
+            self._unban_whitelist_refresh()
 
     def _write_ops(self, name, content):
         path = self._policy_path(name)
@@ -1847,7 +2135,7 @@ http {
             replace_file(parent, "source-whitelist.conf", BytesIO(content.encode()), 0o600, (-1, -1))
 
     def wl(self, op, source=None, exempt=False, days=None, expires=None, note="", sync=True,
-           old_source=None, target_scope=None, old_target=None):
+           old_source=None, target_scope=None, old_target=None, permanent=False, *, publish_locked=False):
         try:
             raw = self.whitelist_text()
         except FileNotFoundError:
@@ -1875,7 +2163,7 @@ http {
         for (number, _), record in zip(lines(raw), records):
             by_key[record["source"], record.get("target", "public-web")].append(number - 1)
         if not self.plan.web:
-            require(target_scope in (None, "ssh") or op == "del",
+            require(target_scope in (None, "ssh", "host-global") or op == "del",
                     "当前主机未启用 Web-Edge / GeoIP，未修改任何文件")
         if op == "edit":
             keys = [key for key in by_key if key[0] == previous and (old_target is None or key[1] == old_target)]
@@ -1893,8 +2181,8 @@ http {
             require(new_key == old_key or new_key not in by_key,
                     f"{target}: already in whitelist")
         elif op == "add":
-            if not self.plan.web:
-                target_scope = "ssh"
+            if target_scope is None and not self.plan.web:
+                target_scope = "host-global" if host_manifest.resolve_host(self.root).get("profile") == "proxy" else "ssh"
             matches = by_key.get((target, target_scope or "public-web"), [])
         else:
             matches = sorted(index for (src, scope), indices in by_key.items()
@@ -1905,11 +2193,19 @@ http {
             parts = [target]
             if exempt:
                 parts.append("scope=source-exempt")
-            if target_scope == "ssh" and not exempt:
-                parts.append("scope=ssh")
+            if target_scope in ("ssh", "host-global") and not exempt:
+                parts.append("scope=" + target_scope)
             if target_scope:
                 parts.append("target=" + target_scope)
             require(days is None or expires is None, "choose days or expires")
+            require(not permanent or (days is None and expires is None), "choose permanent or an expiry")
+            if not permanent and days is None and expires is None:
+                if op == "add":
+                    days = 7
+                elif old_record["expiry"] is not None:
+                    expires = datetime.fromtimestamp(old_record["expiry"], tz=timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
             if days is not None:
                 require(days > 0, "days must be > 0")
                 exp_str = datetime.fromtimestamp(time.time() + days * 86400, tz=timezone.utc).strftime(
@@ -1935,32 +2231,48 @@ http {
             if op == "add":
                 entries.append(entry)
             content = "\n".join(entries).rstrip() + "\n"
-        self._write_whitelist(content)
-        if self.offline:
-            sync = False
         migration = read_json(self.state / "migration.json", {})
-        if sync and migration.get("phase") == "active":
-            require(not (self.state / "rollback.json").exists(), "edge rolling back")
-            self.policy()
-            if op in ("add", "edit") and "/" in target:
+        live = (not self.offline and not (self.state / "rollback.json").exists()
+                and ((self.state / "enabled").exists() or migration.get("phase") == "active"))
+        self._write_whitelist(content)
+        if sync and live:
+            try:
+                self.policy(unban_refresh=op != "add")
+            except (OSError, ValueError, RuntimeError):
+                self._write_whitelist(raw)
+                raise
+        if sync and op in ("add", "edit"):
+            if live and migration.get("phase") == "active" and "/" in target:
                 net = ip.ip_network(target)
-                geo = self._active_whitelist_nets(self.conf())
-                if net.num_addresses == 1 and target in geo:
-                    # Limit unbans to managed edge jails, after ignoreip was applied.
-                    addr = str(net.network_address)
-                    jails = (self.plan.host_only(self.root).jails if self.standalone and migration.get("web_pending")
-                             else self.jails())
-                    for jail in jails:
-                        try:
-                            require(
-                                "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
-                                f"{jail}: not an edge jail",
-                            )
-                            run("fail2ban-client", "set", jail, "unbanip", addr)
-                        except (OSError, ValueError, RuntimeError) as e:
-                            print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
-        else:
-            self._sync_if_enabled(sync)
+                if net.num_addresses == 1:
+                    active_geo = self._active_whitelist_nets(self.conf())
+                    if target in active_geo:
+                        addr = str(net.network_address)
+                        jails = (self.plan.host_only(self.root).jails if self.standalone and migration.get("web_pending")
+                                 else self.jails())
+                        for jail in jails:
+                            try:
+                                require(
+                                    "vpskit-edge" in run("fail2ban-client", "get", jail, "actions").split(),
+                                    f"{jail}: not an edge jail",
+                                )
+                                run("fail2ban-client", "set", jail, "unbanip", addr)
+                            except (OSError, ValueError, RuntimeError) as e:
+                                print(f"WARN {jail}: ignoreip synced; existing ban may remain for {addr} ({e})")
+            if op == "add":
+                cache = read_json(self.state / "ddns.json", {})
+                now = time.time()
+                lookup = (lambda _: ("temporary", [])) if live else resolve
+                selected = whitelist(entry)
+                nets, _, fresh = memberships(selected, cache, now, lookup=lookup, split=False, all_sources=True)
+                if live:
+                    self._unban_whitelist_refresh(map(ip.ip_network, nets))
+                elif nets:
+                    self._unban_matching(nets, strict=True, publish_locked=publish_locked)
+                    if fresh:
+                        atomic(self.state / "ddns.json", {**cache, **fresh})
+        elif not sync and op == "add":
+            print("已跳过内核与 Fail2ban 实时解封（--no-sync）。")
         print({"add": "whitelist added:", "edit": "whitelist updated:", "del": "whitelist removed:"}[op],
               f"{target} ({len(matches)} 条)" if op == "del" else entry)
 
@@ -2047,6 +2359,89 @@ http {
             if strict:
                 raise ValueError("cannot verify source whitelist for automatic blacklist") from None
             return []
+
+    def _unban_matching(self, unban_nets, *, strict=False, publish_locked=False):
+        nets = [ip.ip_network(net) for net in unban_nets]
+        if not nets:
+            return
+        def matches(addr):
+            value = ip.ip_address(addr)
+            return any(value.version == net.version and value in net for net in nets)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ctx = contextlib.nullcontext() if publish_locked else lock(self.state / "publish.lock")
+        with ctx:
+            # The caller has already published the whitelist when this is used from wl().
+            is_active = self.offline or read_json(self.state / "migration.json", {}).get("phase") == "active"
+            candidates = {row["ip"] for row in self.bans() if matches(row["ip"])} if is_active else set()
+            for name, default in (("tickets.json", {}), ("handoff.json", []), ("rollback.json", {})):
+                file_path = self.state / name
+                if not file_path.exists():
+                    continue
+                value = read_json(file_path, default)
+                if name == "tickets.json" and isinstance(value, dict):
+                    candidates.update(key.split("/", 1)[1] for key in value if "/" in key and matches(key.split("/", 1)[1]))
+                else:
+                    rows = value.get("bans", []) if name == "rollback.json" and isinstance(value, dict) else value
+                    if isinstance(rows, list):
+                        candidates.update(row["ip"] for row in rows if isinstance(row, dict) and "ip" in row and matches(row["ip"]))
+            for addr in sorted(candidates):
+                if not self.offline:
+                    try:
+                        run("fail2ban-client", "unban", addr)
+                    except (RuntimeError, OSError) as error:
+                        if strict:
+                            raise
+                        print(f"WARN fail2ban unban {addr} failed: {error}")
+            path = self.sources / "source-blacklist.conf"
+            if path.exists():
+                current_raw = path.read_text()
+                new_raw, _, _ = carve_blacklist_text(current_raw, nets, time.time())
+                if new_raw != current_raw:
+                    self._write_ops("source-blacklist.conf", new_raw)
+                    self._update_auto_unbanned(sources=nets)
+                    if (self.state / "enabled").exists() and not self.offline:
+                        self.sync_blacklist()
+            with lock(self.state / "tickets.lock"):
+                tickets_path = self.state / "tickets.json"
+                if tickets_path.exists():
+                    live = read_json(tickets_path, {})
+                    if isinstance(live, dict):
+                        updated = {k: v for k, v in live.items() if not ("/" in k and matches(k.split("/", 1)[1]))}
+                        if updated != live:
+                            atomic(tickets_path, updated)
+                handoff_path = self.state / "handoff.json"
+                if handoff_path.exists():
+                    rows = read_json(handoff_path, [])
+                    if isinstance(rows, list):
+                        updated_rows = [r for r in rows if not matches(r.get("ip", "::"))]
+                        if updated_rows != rows:
+                            atomic(handoff_path, updated_rows)
+                rollback_path = self.state / "rollback.json"
+                if rollback_path.exists():
+                    transfer = read_json(rollback_path, {})
+                    if isinstance(transfer, dict):
+                        old_bans = transfer.get("bans", [])
+                        new_bans = [r for r in old_bans if not matches(r.get("ip", "::"))]
+                        if new_bans != old_bans:
+                            transfer["bans"] = new_bans
+                            atomic(rollback_path, transfer)
+                strikes = self.state / "reality-strikes.json"
+                if strikes.exists():
+                    value = read_json(strikes, {})
+                    if isinstance(value, dict):
+                        updated_strikes = {k: v for k, v in value.items() if not matches(k)}
+                        if updated_strikes != value:
+                            atomic(strikes, updated_strikes)
+                if is_active:
+                    removals = [
+                        (f"f2b_{row['kind']}_v{ip.ip_address(row['ip']).version}", row["ip"])
+                        for row in self.bans() if matches(row["ip"])
+                    ]
+                    if removals:
+                        self._replace_elements(removals)
+                        if strict:
+                            remaining = [row["ip"] for row in self.bans() if matches(row["ip"])]
+                            require(not remaining, f"unban verification failed: remaining bans {remaining}")
 
     def source_whitelist_networks(self):
         """Read current source entries and cached DDNS answers without a DNS lookup."""
@@ -2500,15 +2895,39 @@ http {
             if match:
                 record(match[1], "ssh_intrusion" if intrusion else "ssh")
 
-        for line in (journal("CONTAINER_NAME=s-ui") or ()) if "02-s-ui" in self.stacks() else ():
-            if "REALITY: processed invalid connection" in line:
-                match = SUI_PEER_LOG.search(line)
-                if match:
-                    record(match[1], "reality")
-            elif re.search(r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+", line):
-                match = SUI_PEER_LOG.search(line)
-                if match:
-                    mark_safe(match[1])
+        if self.plan.proxy_host:
+            instance = self.root / "etc/vpskit/proxy/instance.json"
+            native = False
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                native = json.loads(instance.read_text()).get("runtime") == "native"
+            sui_args = ("-u", "s-ui.service") if native else ("CONTAINER_NAME=s-ui",)
+            sui_pending = {}
+            for line in (journal(*sui_args) or ()):
+                clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", line)
+                accepted = re.search(r"INFO\s+-\s+inbound/vless\[(?P<tag>[^\]]+)\]\s+inbound connection from\s+", clean, re.I)
+                if accepted:
+                    match = SUI_PEER_LOG.search(clean)
+                    if match:
+                        sui_pending[accepted["tag"]] = (match[1], time.time())
+                    continue
+                valid = re.search(r"INFO\s+-\s+inbound/vless\[(?P<tag>[^\]]+)\]\s+\[[^\]]+\]\s+inbound connection to\s+", clean, re.I)
+                if valid and valid["tag"] in sui_pending and time.time() - sui_pending[valid["tag"]][1] <= 5:
+                    mark_safe(sui_pending.pop(valid["tag"])[0])
+                    continue
+                if "REALITY: processed invalid connection" in clean:
+                    # The three-tier REALITY guard owns these probes on proxy hosts.
+                    continue
+        elif "02-s-ui" in self.stacks():
+            for line in (journal("CONTAINER_NAME=s-ui") or ()):
+                clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", line)
+                if "REALITY: processed invalid connection" in clean:
+                    match = SUI_PEER_LOG.search(clean)
+                    if match:
+                        record(match[1], "reality")
+                elif re.search(r"\bINFO\s+-\s+inbound/\S+\[[^\]]+\]\s+inbound(?:\s+packet)?\s+connection\s+from\s+", clean):
+                    match = SUI_PEER_LOG.search(clean)
+                    if match:
+                        mark_safe(match[1])
 
         access_window_complete = True
         access_cutoff = now - safety_hours * 3600
@@ -2964,9 +3383,16 @@ http {
             print(f"已清空 {removed} 条自动拉黑条目（保留手工黑名单）。")
         return removed
 
-    def ticket(self, op, kind, addr, seconds=0, start=None, *, source="fail2ban", jail=None):
-        require((kind in self.jails().values() or (kind == "proxy" and op == "unban")) and op in ("ban", "unban"), "invalid action")
-        require(source in ("fail2ban", "shield"), "invalid ticket source")
+    def ticket(self, op, kind, addr, seconds=0, start=None, *, source="fail2ban", jail=None,
+               tickets_locked=False):
+        require(op in ("ban", "unban"), "invalid action")
+        require(kind in self.plan.ban_kinds or (op == "unban" and kind in ("proxy", "proxy_perm")),
+                "invalid action")
+        require(source in ("fail2ban", "shield", "reality"), "invalid ticket source")
+        if source == "reality":
+            require(kind in ("proxy", "proxy_perm"), "REALITY tickets only manage proxy bans")
+            require(op == "unban" or (seconds > 0 if kind == "proxy" else seconds == -1),
+                    "invalid REALITY ticket duration")
         require(jail is None or (source == "fail2ban" and guard.JAILS.get(jail) == kind),
                 "invalid jail for ticket kind")
         if self.standalone:
@@ -2980,22 +3406,29 @@ http {
                 return
             require(jail is None or jail in self.plan.jails, "unmanaged jail")
             protected = self._ticket_protected(self.conf())
-            if in_networks(peer_address(addr), protected):
-                return
         claim = source if jail is None else f"f2b:{jail}"
         addr = str(ip.ip_address(addr))
-        with lock(self.state / "tickets.lock"):
+        context = contextlib.nullcontext() if tickets_locked else lock(self.state / "tickets.lock")
+        with context:
             # Rollback preserves a frozen inventory while Fail2ban restores the old actions.
             if (self.state / "rollback.json").exists() or (
                     self.standalone and not self.offline and not (self.state / "enabled").exists()):
                 return
             now = int(time.time())
+            if op == "ban" and self.standalone:
+                protected = self._ticket_protected(self.conf())
+                if in_networks(peer_address(addr), protected):
+                    return
             live = read_json(self.state / "tickets.json", {})
             key = f"{kind}/{addr}"
             slots = {slot: end for slot, end in self._ticket_slots(live, key).items()
                      if end == -1 or end > now}
             if op == "ban":
                 require(seconds == -1 or seconds > 0, "invalid ticket duration")
+                if kind == "proxy":
+                    permanent = self._ticket_slots(live, f"proxy_perm/{addr}")
+                    if any(value == -1 or value > now for value in permanent.values()):
+                        return
                 deadline = -1 if seconds == -1 else (start if start is not None else now) + seconds
                 if source == "shield":
                     prior = slots.get(claim, 0)
@@ -3033,7 +3466,7 @@ http {
         return nets
 
     def write_ticket(self, kind, addr, live, now, *, protected=None):
-        if kind == "proxy" and "02-s-ui" not in self.stacks():
+        if kind in ("proxy", "proxy_perm") and not self.plan.sui:
             return
         key = f"{kind}/{addr}"
         deadlines = [0, *self._ticket_slots(live, key).values()]
@@ -3060,7 +3493,7 @@ http {
             live = read_json(self.state / "tickets.json", {})
             keys = {(r["kind"], r["ip"]) for r in [*previous, *records, *transfer]}
             keys.update(tuple(key.split("/", 1)) for key in live)
-            kinds = self.jails().values()
+            kinds = self.plan.ban_kinds
             keys = {(kind, addr) for kind, addr in keys if kind in kinds}
             if not keys:
                 return
@@ -3081,7 +3514,7 @@ http {
             return result
         # Mixed layouts can still be running the host-only table during Web attachment.
         existing = self.kernel_sets() if self.standalone and self.plan.web else None
-        for kind in dict.fromkeys(self.jails().values()):
+        for kind in self.plan.ban_kinds:
             for v in FAMILIES:
                 name = f"f2b_{kind}_v{v}"
                 if existing is not None and name not in existing:
@@ -3182,6 +3615,15 @@ http {
                 for kind in self.plan.ban_kinds:
                     live.pop(f"{kind}/{addr}", None)
             atomic(self.state / "tickets.json", live)
+            strikes_path = self.state / "reality-strikes.json"
+            if strikes_path.exists():
+                strikes = read_json(strikes_path, {})
+                if isinstance(strikes, dict):
+                    if addr is None:
+                        strikes = {}
+                    else:
+                        strikes.pop(addr, None)
+                    atomic(strikes_path, strikes, 0o600)
             if transfer is not None:
                 released = [r for r in transfer["bans"] if addr is None or r["ip"] == addr]
                 if released:
@@ -3507,14 +3949,29 @@ http {
             run("fail2ban-client", "-t")
             if upgrade:
                 reloading = True
-                run("fail2ban-client", "reload")
                 try:
-                    _verify_jails(5)
-                except ValueError:
-                    # Fail2ban 1.0.2 can leave a jail without actions after a reload.
-                    restarted = True
-                    run("systemctl", "restart", "fail2ban")
-                    _verify_jails(25)
+                    run("fail2ban-client", "reload")
+                except RuntimeError:
+                    try:
+                        run("systemctl", "is-active", "fail2ban")
+                    except RuntimeError:
+                        # cloud-sg skips legacy fail2ban setup, so fail2ban may be
+                        # installed but inactive on first Guard initialization.
+                        reloading = False
+                        restarted = True
+                        run("systemctl", "daemon-reload")
+                        run("systemctl", "enable", "--now", "fail2ban")
+                        _verify_jails(25)
+                    else:
+                        raise
+                else:
+                    try:
+                        _verify_jails(5)
+                    except ValueError:
+                        # Fail2ban 1.0.2 can leave a jail without actions after a reload.
+                        restarted = True
+                        run("systemctl", "restart", "fail2ban")
+                        _verify_jails(25)
             else:
                 run("systemctl", "daemon-reload")
                 run("systemctl", "restart", "fail2ban")
@@ -3856,6 +4313,10 @@ http {
             step(lambda: run("systemctl", "disable", "--now", f"vpskit-{name}-sync.timer"))
             if force:
                 step(lambda: run("systemctl", "stop", f"vpskit-{name}-sync.service"))
+        if (self.etc / "systemd/system/vpskit-cn-sync.timer").exists():
+            step(lambda: run("systemctl", "disable", "--now", "vpskit-cn-sync.timer"))
+            if force:
+                step(lambda: run("systemctl", "stop", "vpskit-cn-sync.service"))
         if (self.etc / "systemd/system/vpskit-blacklist-auto.timer").exists():
             step(lambda: run("systemctl", "disable", "--now", "vpskit-blacklist-auto.timer"))
             if force:
@@ -4190,9 +4651,28 @@ http {
                                   + re.escape(addr) + r'(?=["\x27\s;)/])', active):
                 raise ValueError(f"02-s-ui 已停用，仍放行旧 SUI_NET_IP {addr}，请清理 NPMplus Proxy Host 的 Advanced 配置")
 
+    def _audit_cn(self):
+        status_path = self.state / "cn/cn-status.json"
+        if not status_path.exists():
+            if self.plan.cn_allow:
+                print("WARN CN allow-only 未找到已验证状态")
+            return
+        status = read_json(status_path, {})
+        print("CN allow-only", status.get("v4_count", 0), "IPv4 CIDRs,", status.get("v6_count", 0),
+              "IPv6 CIDRs", status.get("updated_at", "unknown"))
+        stamp = status.get("updated_at")
+        if stamp:
+            try:
+                updated = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+                if time.time() - updated > 7 * 86400:
+                    print("WARN CN allow-only status is stale (> 7 days)")
+            except (TypeError, ValueError):
+                print("WARN CN allow-only status timestamp is invalid")
+
     def audit(self):
         if self.standalone:
             self.audit_guard()
+            self._audit_cn()
             if not self.plan.web or self.offline:
                 return
         self.audit_sui_trust()

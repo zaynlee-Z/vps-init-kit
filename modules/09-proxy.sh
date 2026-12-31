@@ -6,9 +6,11 @@ _proxy_rt() {
 
 _proxy_normalize_swap_choice() {
     case "${1:-}" in
+        512|512m|512M) printf '512\n' ;;
         1|1g|1G|1024) printf '1024\n' ;;
         2|2g|2G|2048) printf '2048\n' ;;
-        *) log_err "Swap 仅支持 1/1G/1024（1024 MB）或 2/2G/2048（2048 MB）。"; return 1 ;;
+        4|4g|4G|4096) printf '4096\n' ;;
+        *) log_err "Swap 仅支持 512、1024、2048 或 4096 MB。"; return 1 ;;
     esac
 }
 
@@ -53,6 +55,8 @@ ssh-user CLI_SSH_USER
 pubkey CLI_PUBKEY
 pubkey-github CLI_PUBKEY_GITHUB
 sui-image CLI_SUI_IMAGE
+sui-sha256 CLI_SUI_SHA256
+runtime CLI_PROXY_RUNTIME
 swap-mb CLI_SWAP_MB
 node-remark CLI_NODE_REMARK
 OPTIONS
@@ -68,7 +72,10 @@ _proxy_parse_for_sync() {
 _proxy_field() {
     "${VPSKIT_PYTHON:-python3}" -c '
 import json, sys
-value = json.load(sys.stdin)[sys.argv[1]]
+data = json.load(sys.stdin)
+value = data.get(sys.argv[1], "docker" if sys.argv[1] == "runtime" else None)
+if value is None:
+    raise KeyError(sys.argv[1])
 if isinstance(value, list):
     print(",".join(map(str, value)))
 elif isinstance(value, bool):
@@ -76,6 +83,16 @@ elif isinstance(value, bool):
 else:
     print(value)
 ' "$1" < "$2"
+}
+
+_proxy_runtime_type() {
+    local root="${VPSKIT_HOST_ROOT:-/}" path="${1:-}"
+    path="${path:-${root%/}/etc/vpskit/proxy/instance.json}"
+    if [[ ! -f "$path" ]]; then
+        printf '%s\n' docker
+        return 0
+    fi
+    _proxy_field runtime "$path" 2>/dev/null || printf '%s\n' docker
 }
 
 _proxy_firewall_mode() {
@@ -116,6 +133,8 @@ _proxy_prune_guard_ufw_rules() {
 _proxy_configure_guard_ufw() {
     local fw_mode="$1" panel_port="$2" reality_port="$3" ssh_port status
     if [[ "$fw_mode" == cloud-sg ]]; then
+        log_info "cloud-sg Guard 使用独立 nftables 表，保持现有 UFW 不变。"
+        return 0
         if [[ -z "${CURRENT_SSH_PORTS[*]:-}" ]]; then detect_ssh_state || return 1; fi
         _firewall_proxy_ipv6 || return 1
         for ssh_port in "${CURRENT_SSH_PORTS[@]:-${CURRENT_SSH_PORT:-22}}"; do
@@ -146,19 +165,34 @@ _proxy_configure_guard_ufw() {
 _proxy_enable_guard() {
     local root="${VPSKIT_HOST_ROOT:-/}" fw_mode panel_port reality_port
     local state="${root%/}/etc/vpskit/proxy"
+    local previous_plan="${plan:-}" guard_plan=""
     require_root || return 1
     [[ "${OS_TIER:-}" == 1 ]] || { log_err "独立 Host-Guard 代理模式需要 Tier 1 主机。"; return 1; }
     [[ "$(host_profile)" == proxy ]] || { log_err "仅支持在 proxy 主机启用独立 Host-Guard。"; return 1; }
     [[ -f "$state/instance.json" ]] || { log_err "缺少代理实例。"; return 1; }
+    if [[ "$(_proxy_field runtime "$state/instance.json" 2>/dev/null || true)" == docker ]]; then
+        guard_plan="$(mktemp)" || return 1
+        plan="$guard_plan"
+        _proxy_parse > "$guard_plan" || { rm -f -- "$guard_plan"; plan="$previous_plan"; return 1; }
+        _proxy_ensure_journald || { rm -f -- "$guard_plan"; plan="$previous_plan"; return 1; }
+        rm -f -- "$guard_plan"
+        plan="$previous_plan"
+    fi
     fw_mode="$(_proxy_firewall_mode "$state/instance.json")" || return 1
     panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
     reality_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
     if [[ "$root" == / ]]; then
-        command -v ufw >/dev/null || pkg_install ufw || return 1
+        if [[ "$fw_mode" != cloud-sg ]]; then
+            command -v ufw >/dev/null || pkg_install ufw || return 1
+        fi
         command -v nft >/dev/null || pkg_install nftables || return 1
         [[ -x /usr/local/bin/vpskit ]] || install_global_cli || return 1
         _proxy_configure_guard_ufw "$fw_mode" "$panel_port" "$reality_port" || return 1
-        if [[ ! -f "${root%/}/var/lib/vpskit/guard/state/enabled" ]] || ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+        if [[ "$fw_mode" == cloud-sg ]]; then
+            # Cloud-SG mode manages Fail2ban exclusively through Host-Guard's
+            # nftables action; never install unmanaged ufw/nftables-multiport jails.
+            command -v fail2ban-client >/dev/null || pkg_install fail2ban || return 1
+        elif [[ ! -f "${root%/}/var/lib/vpskit/guard/state/enabled" ]] || ! systemctl is-active --quiet fail2ban 2>/dev/null; then
             if [[ -z "${CURRENT_SSH_PORTS[*]:-}" ]]; then detect_ssh_state || return 1; fi
             firewall_setup_fail2ban "${CURRENT_SSH_PORTS[0]:-${CURRENT_SSH_PORT:-22}}" || return 1
         fi
@@ -196,12 +230,14 @@ _proxy_preview() {
     "${VPSKIT_PYTHON:-python3}" -c '
 import json, sys
 p = json.load(sys.stdin)
+runtime = p.get("runtime", "docker")
+runtime_step = "本机 S-UI native" if runtime == "native" else "03-docker"
 want_guard = len(sys.argv) > 3 and sys.argv[3].lower() == "true"
 guard_line = "  独立 Host-Guard（含 Fail2ban）：启用" if want_guard else "  独立 Host-Guard（含 Fail2ban）：跳过（最低配模式）"
 excluded = "NPMplus、Shield、CPA、CrowdSec" if want_guard else "NPMplus、Shield、CPA、Fail2ban、CrowdSec"
 if p.get("firewall_mode") == "cloud-sg":
     print("代理部署计划（cloud-sg 云安全组一步到底模式）")
-    print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ 03-docker" % p["swap_mb"])
+    print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ %s" % (p["swap_mb"], runtime_step))
     print("  跳过 04-security（不改动本机 SSH）与 05-firewall（不启用本机 UFW / DOCKER-USER）")
     print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
     print(guard_line)
@@ -212,7 +248,7 @@ if sys.argv[2] == "sync":
     print("代理防火墙同步计划（IPv4/IPv6 UFW 与 DOCKER-USER）")
 else:
     print("代理部署计划")
-    print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ 03-docker" % p["swap_mb"])
+    print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ %s" % (p["swap_mb"], runtime_step))
     print("  04-security（22/tcp，仅密钥）→ 05-firewall（IPv4/IPv6 UFW 与 DOCKER-USER）")
     print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
     print(guard_line)
@@ -246,6 +282,16 @@ _proxy_wait_sui() {
         (( SECONDS < deadline )) || { log_err "S-UI 健康检查超时。"; return 1; }
         sleep 1
     done
+}
+
+_proxy_ensure_journald() {
+    [[ "$(_proxy_field runtime "$plan")" == docker ]] || return 0
+    local type
+    type="$(docker inspect --format '{{.HostConfig.LogConfig.Type}}' s-ui 2>/dev/null || true)"
+    if [[ -n "$type" && "$type" != journald ]]; then
+        _proxy_rt render-compose --root "$root" --plan "$plan" >/dev/null || return 1
+        _proxy_compose up -d --force-recreate || return 1
+    fi
 }
 
 # Serialize shell-level lifecycle operations too (the Python lock only covers
@@ -289,14 +335,17 @@ proxy_verify_and_report() {
 }
 
 _proxy_backup() (
-    local root="${VPSKIT_HOST_ROOT:-/}" archive_json path
+    local root="${VPSKIT_HOST_ROOT:-/}" archive_json path runtime
     local -a args=(backup-archive --root "$root")
     [[ -z "${1:-}" ]] || args+=(--output "$1")
-    # Arm before stop so a signal or a failed archive also restarts the service.
-    trap 'rc=$?; _proxy_compose up -d >&2 || rc=1; exit "$rc"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
-    _proxy_compose stop s-ui >&2 || return 1
+    runtime="$(_proxy_runtime_type)"
+    if [[ "$runtime" != native ]]; then
+        # Arm before stop so a signal or a failed archive also restarts the service.
+        trap 'rc=$?; _proxy_compose up -d >&2 || rc=1; exit "$rc"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM HUP
+        _proxy_compose stop s-ui >&2 || return 1
+    fi
     archive_json="$(_proxy_rt "${args[@]}")" || return 1
     path="$("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print(json.load(sys.stdin)["archive"])' <<< "$archive_json")" || return 1
     [[ "$(stat -c %a -- "$path")" == 600 ]] || return 1
@@ -345,6 +394,24 @@ _proxy_deploy_sui() {
     local server="${PUBLIC_IPV4:-${PUBLIC_IPV6:-}}"
     local -a args=(provision-sui --root "$root" --plan "$plan")
     [[ -z "$server" ]] || args+=(--public-host "$server")
+    if [[ "$(_proxy_field runtime "$plan")" == native ]]; then
+        PYTHONPATH="$VPSKIT_ROOT/lib" "${VPSKIT_PYTHON:-python3}" - "$root" "$(_proxy_field sui_sha256 "$plan")" <<'PY'
+from pathlib import Path
+import sys
+from proxy_backend import NativeBackend
+root = Path(sys.argv[1])
+sha = sys.argv[2] or None
+backend = NativeBackend(root)
+backend.download_and_extract(sha256=sha, target=root / "usr/local/s-ui")
+unit = root / "etc/systemd/system/s-ui.service"
+unit.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+unit.write_text(backend.service_unit("/usr/local/s-ui"))
+unit.chmod(0o644)
+PY
+        if [[ "$root" == / ]]; then systemctl daemon-reload && systemctl enable --now s-ui.service || return 1; fi
+        _proxy_rt "${args[@]}" >/dev/null
+        return
+    fi
     _proxy_rt render-compose --root "$root" --plan "$plan" >/dev/null || return 1
     if [[ ! -e "${root%/}/srv/data/s-ui/db/s-ui.db" ]]; then
         # Pull outside the short runtime probe timeout. Initialization publishes
@@ -447,7 +514,7 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
     if [[ "${NON_INTERACTIVE:-false}" != true && -z "${CLI_SWAP_MB:-}" &&
           -z "${CLI_PROXY_CONFIG:-}" && ! -f "$state/instance.json" ]]; then
         local swap_choice normalized_swap
-        prompt_input "Swap 大小 [1] 1G (1024 MB，最低配默认) / [2] 2G (2048 MB)" "1" swap_choice || return 1
+        prompt_input "Swap 大小 [512] 512M / [1] 1G (1024 MB) / [2] 2G (2048 MB) / [4] 4G (4096 MB)" "1" swap_choice || return 1
         normalized_swap="$(_proxy_normalize_swap_choice "$swap_choice")" || return 1
         CLI_SWAP_MB="$normalized_swap"
         _proxy_parse > "$plan" || return 1
@@ -559,12 +626,15 @@ sys.exit(not _new_ssh_marker(sys.argv[1], sys.argv[2]))
         run_module_clean || return 1
         SWAP_SIZE_MB="$swap_mb" CLI_SWAP_MB="$swap_mb" ENABLE_BBR="$enable_bbr" CLI_TIMEZONE="$tz" run_module_base || return 1
     fi
+    if declare -F ensure_swap_capacity >/dev/null; then
+        ensure_swap_capacity "$(_proxy_field swap_mb "$plan")" || return 1
+    fi
     # Port allocation calls ss, installed by 02-base on minimal images.
     _proxy_mark config_and_instance || return 1
     if [[ "$clean_base_done" != true ]]; then
         _proxy_mark clean_base || return 1
     fi
-    if ! _proxy_done docker; then
+    if [[ "$(_proxy_field runtime "$plan")" == docker ]] && ! _proxy_done docker; then
         local mirror
         mirror="$(_proxy_field docker_mirror "$plan")" || return 1
         CLI_DOCKER_MIRROR="$mirror" run_module_docker || return 1
@@ -630,7 +700,7 @@ _proxy_init_config() (
             *) log_err "防火墙与 SSH 模式仅接受 host-ufw 或 cloud-sg。"; return 1 ;;
         esac
         fields+=(PROXY_FIREWALL_MODE); values+=("$config_mode")
-        prompt_input "Swap 大小 [1] 1G (1024 MB) / [2] 2G (2048 MB)" "1" swap_choice || return 1
+        prompt_input "Swap 大小 [512] 512M / [1] 1G (1024 MB) / [2] 2G (2048 MB) / [4] 4G (4096 MB)" "1" swap_choice || return 1
         normalized_swap="$(_proxy_normalize_swap_choice "$swap_choice")" || return 1
         fields+=(PROXY_SWAP_MB); values+=("$normalized_swap")
         mapfile -t questions <<'FIELDS'
@@ -683,15 +753,21 @@ PY
 )
 
 proxy_status_summary() {
-    local root="${VPSKIT_HOST_ROOT:-/}" panel reality running listener
+    local root="${VPSKIT_HOST_ROOT:-/}" panel reality running listener runtime
     local state="${root%/}/etc/vpskit/proxy"
     [[ -f "$state/instance.json" ]] || { printf 'S-UI  尚未部署\n'; return 0; }
     panel="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
     reality="$(_proxy_field reality_port "$state/instance.json")" || return 1
-    running="$(docker inspect --format '{{.State.Status}}' s-ui 2>/dev/null)" || running="未运行"
+    runtime="$(_proxy_runtime_type "$state/instance.json")"
+    if [[ "$runtime" == native ]]; then
+        running="$(systemctl is-active s-ui.service 2>/dev/null || true)"
+        [[ -n "$running" ]] || running="未运行"
+    else
+        running="$(docker inspect --format '{{.State.Status}}' s-ui 2>/dev/null)" || running="未运行"
+    fi
     listener="$(ss -Hltn "sport = :$reality" 2>/dev/null)" || listener=""
     if [[ -n "$listener" ]]; then listener="监听中"; else listener="未检测到监听"; fi
-    printf 'S-UI  %s  %s/tcp\nREALITY  %s/tcp  %s\n' "$running" "$panel" "$reality" "$listener"
+    printf 'S-UI  %s  %s/tcp (%s)\nREALITY  %s/tcp  %s\n' "$running" "$panel" "$runtime" "$reality" "$listener"
     if [[ -f "$state/delivery.txt" ]]; then printf '交付文件  %s/delivery.txt\n' "$state"; fi
 }
 
@@ -772,15 +848,76 @@ _proxy_sync() {
         --reality-allowlist "$reality" >/dev/null
 }
 
+_proxy_restore_native() (
+    trap - ERR
+    local root="${VPSKIT_HOST_ROOT:-/}" archive="$1" old="" committed=false mutable=false stopped=false
+    local state="${root%/}/etc/vpskit/proxy" host="${root%/}/etc/vpskit/host.json"
+    local sui_dir="${root%/}/usr/local/s-ui" db="${root%/}/usr/local/s-ui/db"
+    local unit="${root%/}/etc/systemd/system/s-ui.service"
+    local work plan restored_mode
+    umask 077
+    install -d -m 0700 -- "${sui_dir}" || return 1
+    old="$(mktemp -d -- "${sui_dir}/.restore.XXXXXXXX")" || return 1
+    work="$old/work"
+    plan="$work/restored-plan"
+    _proxy_restore_native_exit() {
+        local rc=$?
+        trap - EXIT ERR
+        trap '' HUP INT TERM
+        if [[ "$committed" == true ]]; then
+            rm -rf -- "$old" || rc=1
+            exit "$rc"
+        fi
+        rc=1
+        if [[ "$mutable" == true ]]; then
+            log_warn "Native S-UI 恢复未完成，正在回滚数据库、unit、代理配置和 host.json。"
+            systemctl stop s-ui.service >/dev/null 2>&1 || true
+            [[ ! -d "$old/db" ]] || { rm -rf -- "$db"; mv -T -- "$old/db" "$db" || true; }
+            [[ ! -f "$old/s-ui.service" ]] || cp -a -- "$old/s-ui.service" "$unit" || true
+            [[ ! -d "$old/state" ]] || { rm -rf -- "$state"; mv -T -- "$old/state" "$state" || true; }
+            [[ ! -f "$old/host.json" ]] || cp -a -- "$old/host.json" "$host" || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl start s-ui.service >/dev/null 2>&1 || log_err "原 s-ui.service 重启失败，快照: $old"
+        elif [[ "$stopped" == true ]]; then
+            systemctl start s-ui.service >/dev/null 2>&1 || log_err "原 s-ui.service 重启失败。"
+        fi
+        log_warn "恢复未提交，回滚快照保留在 $old"
+        exit "$rc"
+    }
+    trap _proxy_restore_native_exit EXIT
+    trap 'exit 130' INT TERM HUP
+    install -d -m 0700 -- "$work" || return 1
+    [[ ! -d "$state" ]] || cp -a -- "$state" "$old/state" || return 1
+    [[ ! -f "$host" ]] || cp -a -- "$host" "$old/host.json" || return 1
+    [[ ! -f "$unit" ]] || cp -a -- "$unit" "$old/s-ui.service" || return 1
+    if systemctl is-active --quiet s-ui.service 2>/dev/null; then
+        stopped=true
+        systemctl stop s-ui.service || return 1
+    fi
+    mutable=true
+    [[ ! -d "$db" ]] || cp -a -- "$db" "$old/db" || return 1
+    _proxy_rt restore-archive --root "$root" --archive "$archive" || return 1
+    _proxy_rt parse-config --root "$root" --plan "$state/instance.json" > "$plan" || return 1
+    restored_mode="$(_proxy_firewall_mode "$plan")" || return 1
+    if [[ "$restored_mode" == cloud-sg ]]; then _proxy_restore_guard_ufw || return 1; fi
+    systemctl daemon-reload && systemctl start s-ui.service && systemctl is-active --quiet s-ui.service || return 1
+    committed=true
+)
+
 _proxy_restore() (
     trap - ERR
     local root="${VPSKIT_HOST_ROOT:-/}" archive="$1" old="" committed=false mutable=false stopped=false
     local db="${root%/}/srv/data/s-ui/db" state="${root%/}/etc/vpskit/proxy"
     local compose_dir="${root%/}/srv/proxy/s-ui" host="${root%/}/etc/vpskit/host.json"
     local compose="${root%/}/srv/proxy/s-ui/compose.yaml"
-    local work plan path key restored_mode
+    local work plan path key restored_mode meta archive_runtime
     # Reject a bad archive without taking the live service offline.
-    _proxy_rt validate-archive --root "$root" --archive "$archive" >/dev/null || return 1
+    meta="$(_proxy_rt validate-archive --root "$root" --archive "$archive")" || return 1
+    archive_runtime="$("${VPSKIT_PYTHON:-python3}" -c 'import json,sys; print(json.load(sys.stdin).get("runtime","docker"))' <<< "$meta")" || return 1
+    if [[ "$archive_runtime" == native ]]; then
+        _proxy_restore_native "$archive"
+        return $?
+    fi
     umask 077
     for path in "$db" "$compose_dir" "$state" "$host"; do
         [[ ! -L "$path" ]] || { log_err "拒绝恢复到符号链接: $path"; return 1; }
@@ -892,9 +1029,58 @@ _proxy_restore() (
     committed=true
 )
 
+_proxy_upgrade_native() (
+    local archive stage saved committed=false sui_dir sui_bin_dir version sha_arg
+    local state="${root%/}/etc/vpskit/proxy"
+    sui_dir="$(_proxy_field sui_dir "$state/instance.json" 2>/dev/null || printf '/usr/local/s-ui')"
+    sui_dir="${root%/}${sui_dir}"
+    sui_bin_dir="$sui_dir/bin"
+    version="${CLI_SUI_VERSION:-v1.6.11}"
+    archive="$(_proxy_backup)" || return 1
+    printf '升级前备份（0600）  %s\n' "$archive"
+    stage="$work/native-stage"
+    saved="$work/native-saved"
+    install -d -m 0700 -- "$stage" "$saved" || return 1
+    local -a stage_args=(native-stage --root "$root" --dest "$stage" --version "$version")
+    [[ -z "${CLI_SUI_SHA256:-}" ]] || stage_args+=(--sha256 "$CLI_SUI_SHA256")
+    _proxy_rt "${stage_args[@]}" >/dev/null || return 1
+    _proxy_upgrade_native_exit() {
+        local rc=$?
+        trap - EXIT INT TERM HUP
+        if [[ "$committed" != true ]]; then
+            log_warn "Native S-UI 升级未完成，正在恢复原二进制与资源并重启服务。"
+            systemctl stop s-ui.service >/dev/null 2>&1 || true
+            [[ ! -f "$saved/sui" ]] || mv -f -- "$saved/sui" "$sui_dir/sui" || exit 1
+            if [[ -d "$saved/bin" ]]; then
+                rm -rf -- "$sui_bin_dir" || exit 1
+                mv -T -- "$saved/bin" "$sui_bin_dir" || exit 1
+            fi
+            systemctl start s-ui.service >/dev/null 2>&1 || exit 1
+        fi
+        exit "$rc"
+    }
+    trap _proxy_upgrade_native_exit EXIT
+    trap 'exit 130' INT TERM HUP
+    [[ ! -f "$sui_dir/sui" ]] || cp -a -- "$sui_dir/sui" "$saved/sui" || return 1
+    [[ ! -d "$sui_bin_dir" ]] || cp -a -- "$sui_bin_dir" "$saved/bin" || return 1
+    systemctl stop s-ui.service || return 1
+    mv -f -- "$stage/sui" "$sui_dir/sui" || return 1
+    if [[ -d "$stage/bin" ]]; then
+        rm -rf -- "$sui_bin_dir" || return 1
+        mv -T -- "$stage/bin" "$sui_bin_dir" || return 1
+    fi
+    systemctl start s-ui.service && systemctl is-active --quiet s-ui.service || return 1
+    committed=true
+    log_ok "Native S-UI (${version}) 已完成校验升级并恢复运行。"
+)
+
 _proxy_upgrade() (
     local image="${CLI_SUI_IMAGE:-}" archive old_image old_ref rollback_ref committed=false
     local state="${root%/}/etc/vpskit/proxy"
+    if [[ "$(_proxy_runtime_type "$state/instance.json")" == native ]]; then
+        _proxy_upgrade_native
+        return $?
+    fi
     if [[ -z "$image" ]]; then image="$(_proxy_field sui_image "$plan")" || return 1; fi
     # Validate the pinned reference before touching the service or taking it offline.
     _proxy_rt parse-config --plan "$state/instance.json" --root "$root" --sui-image "$image" > "$work/upgrade-plan" || return 1
@@ -941,6 +1127,10 @@ PY
 
 _proxy_set_reality_port() (
     local new_port="$1" old_port fw_mode panel_port archive committed=false
+    if [[ "$(_proxy_runtime_type "$state/instance.json")" == native ]]; then
+        log_err "Native/Adopted S-UI 直接由 S-UI 面板/SQLite 管理入站端口，请在 S-UI 面板中修改后再执行防火墙同步。"
+        return 1
+    fi
     [[ "$new_port" =~ ^[0-9]+$ ]] && (( new_port >= 10000 && new_port <= 60000 )) || {
         log_err "REALITY 端口须为 10000–60000 的整数。"
         return 1
@@ -1014,11 +1204,26 @@ proxy_command() (
             return ;;
         verify) proxy_verify_and_report; return ;;
         report) _proxy_report; return ;;
-        sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall) ;;
+        sync-firewall|enable-guard|set-reality-port|backup|restore|upgrade|uninstall|adopt) ;;
         *) log_err "未知代理操作：$action"; return 1 ;;
     esac
     require_root || return 1
     _proxy_lock || return 1
+    if [[ "$action" == adopt ]]; then
+        local adopt_args=(adopt-native --root "$root" --firewall-mode "${CLI_PROXY_FIREWALL_MODE:-host-ufw}")
+        [[ -z "$CLI_PROXY_REALITY_PORT" ]] || adopt_args+=(--reality-port "$CLI_PROXY_REALITY_PORT")
+        [[ -z "$CLI_PROXY_PANEL_PORT" ]] || adopt_args+=(--panel-port "$CLI_PROXY_PANEL_PORT")
+        [[ "$CLI_PROXY_WITH_GUARD" != true ]] || adopt_args+=(--with-guard)
+        _proxy_rt "${adopt_args[@]}"
+        if [[ -n "${CLI_SWAP_MB:-}" ]] && declare -F ensure_swap_capacity >/dev/null; then
+            ensure_swap_capacity "$CLI_SWAP_MB" || return 1
+        fi
+        if [[ "$CLI_PROXY_WITH_GUARD" == true && "$root" == / ]]; then
+            vpskit_load_capabilities || return 1
+            _proxy_enable_guard --manifest-written || return 1
+        fi
+        return
+    fi
     if [[ "$action" != restore && ! -f "$state/instance.json" ]]; then log_err "缺少代理实例。"; return 1; fi
     if [[ "$action" == enable-guard ]]; then
         [[ "$(host_profile)" == proxy ]] || { log_err "仅支持在 proxy 主机启用独立 Host-Guard。"; return 1; }
@@ -1076,7 +1281,11 @@ proxy_command() (
             fi
             archive="$(_proxy_backup)" || return 1
             printf '卸载前备份（0600）  %s\n' "$archive"
-            _proxy_compose down || return 1
+            if [[ "$(_proxy_runtime_type "$state/instance.json")" == native ]]; then
+                systemctl disable --now s-ui.service || return 1
+            else
+                _proxy_compose down || return 1
+            fi
             if [[ "$fw_mode" != cloud-sg ]]; then firewall_remove_proxy_rules true || return 1; fi
             if [[ "$fw_mode" == cloud-sg ]] && command -v ufw >/dev/null; then
                 _proxy_prune_guard_ufw_rules || return 1
@@ -1085,7 +1294,20 @@ proxy_command() (
             fi
             rm -f -- "$state/ssh-policy.sha256" || return 1
             if [[ "${CLI_PROXY_PURGE_DATA:-false}" == true || "$arg" == --purge-data ]]; then
-                rm -rf -- "${root%/}/srv/data/s-ui" "$state" "${root%/}/srv/proxy/s-ui" || return 1
+                if [[ "$(_proxy_runtime_type "$state/instance.json")" == native ]]; then
+                    local adopted sui_dir
+                    adopted="$(_proxy_field adopted "$state/instance.json" 2>/dev/null || printf 'false')"
+                    sui_dir="$(_proxy_field sui_dir "$state/instance.json" 2>/dev/null || printf '/usr/local/s-ui')"
+                    rm -rf -- "$state" || return 1
+                    if [[ "$adopted" == true ]]; then
+                        log_info "该实例为接管模式（adopted），已保留原有安装目录 ${sui_dir}。"
+                    else
+                        rm -rf -- "${root%/}${sui_dir}" "${root%/}/etc/systemd/system/s-ui.service" || return 1
+                        systemctl daemon-reload >/dev/null 2>&1 || true
+                    fi
+                else
+                    rm -rf -- "${root%/}/srv/data/s-ui" "$state" "${root%/}/srv/proxy/s-ui" || return 1
+                fi
             fi
             log_ok "S-UI 已卸载。"
             if cap_enabled host_guard; then
@@ -1101,7 +1323,10 @@ proxy_manage_menu() {
         printf '%s\n' '  [1] 初始化配置    [2] 预览计划    [3] 部署 / 继续部署' \
             '  [4] 运行状态      [5] 验证部署    [6] 交付报告' \
             '  [7] 同步防火墙    [8] 备份        [9] 恢复备份' \
-            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理'
+            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理' \
+            '  [15] 采用已有 Native S-UI（只读发现）' \
+            '  [16] REALITY Guard 状态/ strikes / 重置' \
+            '  [17] CN 双栈准入管理 (status/sync/on/off)'
         if cap_enabled host_guard; then
             echo '  [13] 独立安全防护 (管理 Host-Guard)'
         else
@@ -1140,6 +1365,24 @@ proxy_manage_menu() {
                 if [[ -n "$arg" ]] && prompt_confirm_yes "将 REALITY 端口修改为 ${arg}/tcp（自动备份并同步防火墙）"; then
                     proxy_command set-reality-port "$arg"
                 fi ;;
+            15) local adopt_reality adopt_panel
+                prompt_input "已有 REALITY 端口（留空自动发现，多个端口时必须填写）" "" adopt_reality
+                prompt_input "已有 S-UI 面板端口（留空自动发现）" "" adopt_panel
+                CLI_PROXY_REALITY_PORT="$adopt_reality" CLI_PROXY_PANEL_PORT="$adopt_panel" proxy_command adopt ;;
+            16) prompt_input "输入 status、strikes 或 reset（留空取消）" "status" arg
+                case "$arg" in
+                    status|strikes) edge_cli --reality-guard "$arg" ;;
+                    reset) prompt_confirm_yes "清除全部 REALITY strikes 状态" && edge_cli --reality-guard reset ;;
+                    *) log_warn "无效 REALITY Guard 操作。" ;;
+                esac ;;
+            17) prompt_input "输入 status、sync、on 或 off（留空取消）" "status" arg
+                case "$arg" in
+                    status|sync) edge_cli --cn-allow "$arg" ;;
+                    on|off)
+                        printf '%s\n' '启用前请先将海外固定管理员 IP 加入 host-global 白名单，否则可能锁死远程管理。'
+                        prompt_confirm_yes "确认切换 CN 双栈准入为 $arg" && edge_cli --cn-allow "$arg" ;;
+                    *) log_warn "无效 CN 准入操作。" ;;
+                esac ;;
             *) log_warn "无效选项。" ;;
         esac || log_warn "操作已取消或未完成。"
     done

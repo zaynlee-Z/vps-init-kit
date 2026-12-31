@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1380,7 +1381,10 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
                                                   {"source": PEER, "note": "before"}, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             rows = (await self.request("GET", "/api/whitelist", headers=headers))[2]["data"]
-            self.assertEqual([(row["expiry"], row["note"]) for row in rows], [(None, "before")])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["note"], "before")
+            self.assertIsNotNone(rows[0]["expiry"])
+            self.assertTrue(6.9 * 86400 <= rows[0]["expiry"] - time.time() <= 7.1 * 86400)
             path = "/api/operations/whitelist.edit"
             edit = {"old_source": PEER, "source": "HOME.example.net", "exempt": True, "note": "after", "days": 365}
             self.assertEqual((await self.request("POST", path, edit | {"days": 366}, headers))[0], 400)
@@ -1396,7 +1400,7 @@ class UnixServiceTests(Workspace, unittest.IsolatedAsyncioTestCase):
             }, headers)
             self.assertEqual((status, reply["data"]["result"]), (200, "applied"))
             self.assertEqual(edge_policy.whitelist(edge.whitelist_text()), [
-                {"source": "home.example.net", "scope": "geo", "expiry": None, "note": "", "target": "public-web"},
+                {"source": "home.example.net", "scope": "geo", "expiry": rows[0]["expiry"], "note": "", "target": "public-web"},
             ])
         self.assertEqual(publish.call_count, 3)
         self.assertEqual([row["action"] for row in self.ledger.audit_list() if row["result"] == "applied"],

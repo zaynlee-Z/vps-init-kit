@@ -1,0 +1,14 @@
+[Unit]
+Description=VPSKit REALITY handshake guard
+After=network-online.target vpskit-edge-nft.service
+Requires=vpskit-edge-nft.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vpskit --reality-guard run
+Restart=on-failure
+RestartSec=5s
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

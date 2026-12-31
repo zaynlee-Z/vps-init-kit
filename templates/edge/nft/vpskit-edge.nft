@@ -9,7 +9,7 @@ __EXEMPT__
         type filter hook prerouting priority mangle; policy accept;
         iifname != @wan_ifaces return
         ct direction reply return
-        icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } return
+__PROXY_PRELUDE__
         fib daddr type local tcp dport @admin_tcp counter drop
 __BANS__
         ct state != { established, related } jump intel_drop_check

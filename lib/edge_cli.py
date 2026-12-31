@@ -2,12 +2,13 @@
 
 import argparse
 import contextlib
+import json
 import os
 from pathlib import Path
 import sys
 import time
 
-from edge_policy import PUBLIC_ROLES, STACK_SERVICES, require, srv_domain
+from edge_policy import PUBLIC_ROLES, STACK_SERVICES, read_json, require, srv_domain
 from edge_runtime import Edge, listening_ssh_ports, lock, run
 import guard_engine
 import host_manifest
@@ -55,16 +56,26 @@ def main(argv):
         parser.add_argument("--commit", action="store_true")
     elif action == "edge-sync-ssh":
         parser.add_argument("ports", nargs="*", type=int, help="SSH listener ports (default: discover active sshd listeners)")
+    elif action in ("sync-cn", "cn-allow"):
+        if action == "cn-allow":
+            parser.add_argument("state", choices=("on", "off", "status", "sync"))
+        parser.add_argument("--v4-file", type=Path)
+        parser.add_argument("--v6-file", type=Path)
+        parser.add_argument("--force-console", action="store_true")
     elif action == "edge-rollback":
         parser.add_argument("--force", action="store_true")
         parser.add_argument("--finish", action="store_true")
     elif action == "edge-ticket":
         parser.add_argument("op", choices=["ban", "unban"])
-        parser.add_argument("kind", choices=["ssh", "guard", "scan", "proxy", "portscan", "recidive"])
+        parser.add_argument("kind", choices=["ssh", "guard", "scan", "proxy", "proxy_perm", "portscan", "recidive"])
         parser.add_argument("address")
         parser.add_argument("seconds", type=int, nargs="?", default=0)
         parser.add_argument("start", type=float, nargs="?")
         parser.add_argument("--jail", "--claim", help="Fail2ban jail owning this ticket")
+        parser.add_argument("--source", choices=("fail2ban", "shield", "reality"), default="fail2ban")
+    elif action == "reality-guard":
+        parser.add_argument("operation", choices=("run", "status", "strikes", "reset"))
+        parser.add_argument("address", nargs="?")
     elif action == "edge-unban":
         parser.add_argument("address", nargs="?", default="self")
         parser.add_argument("--whitelist", action="store_true", help="publish a trusted exception before unbanning")
@@ -93,21 +104,21 @@ def main(argv):
             if operation == "edit":
                 command.add_argument("old_source")
                 command.add_argument("--source", help="replacement IP, CIDR or DDNS name")
-                command.add_argument("--old-target", choices=("ssh", "public-web"),
+                command.add_argument("--old-target", choices=("ssh", "public-web", "host-global"),
                                      help="select the original entry when a source has both targets")
             else:
                 command.add_argument("source")
                 command.add_argument("--no-sync", action="store_true")
             command.add_argument("--exempt", action="store_true", help="目标新连接豁免 DROP")
-            command.add_argument("--target", choices=("ssh", "public-web"))
+            command.add_argument("--target", choices=("ssh", "public-web", "host-global"))
             duration = command.add_mutually_exclusive_group()
             duration.add_argument("--days", type=int, help="entry lifetime in days")
             duration.add_argument("--expires", help="explicit UTC expiry")
-            duration.add_argument("--permanent", action="store_true", help="no expiry (default)")
+            duration.add_argument("--permanent", action="store_true", help="explicitly disable expiry (add defaults to 7 days)")
             command.add_argument("--note", default="", help="optional entry note")
         del_p = sub.add_parser("del")
         del_p.add_argument("source")
-        del_p.add_argument("--target", choices=("ssh", "public-web"),
+        del_p.add_argument("--target", choices=("ssh", "public-web", "host-global"),
                            help="remove only this target (default: remove both targets for the source)")
         del_p.add_argument("--no-sync", action="store_true")
     elif action == "bl":
@@ -154,6 +165,23 @@ def main(argv):
     edge.offline = edge.standalone and preview
     require(not preview or edge.standalone or action in ("edge-init", "edge-init-from-srv", "edge-render"),
             "非独立布局的 --root 仅支持渲染和初始化")
+    if action == "reality-guard":
+        from edge_reality import RealityGuard
+        reality = RealityGuard(edge)
+        if args.operation == "run":
+            require(edge.plan.proxy_host, "REALITY Guard 仅适用于 proxy 主机")
+            return reality.run()
+        if args.operation == "status":
+            runtime = "docker"
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                runtime = json.loads((edge.root / "etc/vpskit/proxy/instance.json").read_text()).get("runtime", runtime)
+            print(json.dumps({"runtime": runtime, "strikes": len(reality.strikes())}, ensure_ascii=False))
+            return
+        if args.operation == "strikes":
+            print(json.dumps(reality.strikes(), ensure_ascii=False, sort_keys=True))
+            return
+        reality.reset(args.address)
+        return
     if not edge.plan.web:
         host = host_manifest.resolve_host(root)
         if host["mode"] == "orphaned-guard":
@@ -178,6 +206,21 @@ def main(argv):
         edge.sync_ssh_ports(args.ports or listening_ssh_ports())
         print("Guard SSH 端口已同步。")
         return
+    if action in ("sync-cn", "cn-allow"):
+        if action == "cn-allow" and args.state == "status":
+            cfg = read_json(edge.sources / "guard.json", {})
+            status = read_json(edge.state / "cn/cn-status.json", {})
+            print({"enabled": bool(cfg.get("features", {}).get("cn_allow", False)), **status})
+            return
+        with lock(edge.state / "publish.lock"):
+            if action == "cn-allow" and args.state in ("on", "off"):
+                result = edge.set_cn_allow(args.state == "on", v4_file=args.v4_file, v6_file=args.v6_file,
+                                           force_console=args.force_console, publish_locked=True)
+            else:
+                result = edge.sync_cn(v4_file=args.v4_file, v6_file=args.v6_file,
+                                      force_console=args.force_console, publish_locked=True)
+        print(result)
+        return
     if action == "edge-render":
         domain = args.domain or srv_domain(root) or "example.com"
         edge.render(args.config, domain)
@@ -192,8 +235,6 @@ def main(argv):
         print(edge.base)
         return
     if action in ("edge-init", "edge-init-from-srv"):
-        import json
-
         web_override = []
         for item in args.web:
             require("=" in item, "--web expects IFACE=IP")
@@ -235,6 +276,7 @@ def main(argv):
             args.address,
             args.seconds,
             int(args.start) if args.start is not None else None,
+            source=args.source,
             **scope,
         )
         return
@@ -364,11 +406,14 @@ def main(argv):
                     "edit", args.old_source if args.source is None else args.source, exempt=args.exempt, days=args.days,
                     expires=args.expires, note=args.note, old_source=args.old_source, target_scope=args.target,
                     old_target=args.old_target,
+                    permanent=args.permanent,
+                    publish_locked=True,
                 ))
             else:
                 edge.wl(args.op, getattr(args, "source", None), exempt=getattr(args, "exempt", False),
                         target_scope=getattr(args, "target", None), days=getattr(args, "days", None), expires=getattr(args, "expires", None),
-                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False))
+                        note=getattr(args, "note", ""), sync=not getattr(args, "no_sync", False),
+                        permanent=getattr(args, "permanent", False), publish_locked=True)
         elif action == "bl":
             if args.op == "suggest":
                 edge.bl_suggest(hours=args.hours, min_ips=args.min_ips, as_json=args.json)

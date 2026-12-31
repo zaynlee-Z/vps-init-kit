@@ -19,10 +19,9 @@ services:
     networks:
       - net_proxy
     logging:
-      driver: json-file
+      driver: journald
       options:
-        max-size: "10m"
-        max-file: "3"
+        tag: vpskit-s-ui
 
 networks:
   net_proxy:

@@ -117,6 +117,33 @@ run_module_status() {
     local edge_status
     if _status_cap host_guard; then edge_status="$(edge_status_summary_line)"; else edge_status="$disabled"; fi
 
+    local proxy_runtime_status=""
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy && -f "${VPSKIT_HOST_ROOT:-/}/etc/vpskit/proxy/instance.json" ]]; then
+        proxy_runtime_status="$(python3 - "${VPSKIT_HOST_ROOT:-/}/etc/vpskit/proxy/instance.json" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    print(f"runtime={data.get('runtime', 'unknown')} adopted={str(bool(data.get('adopted', False))).lower()}")
+except Exception:
+    print("runtime=unknown adopted=unknown")
+PY
+)"
+        local cn_status_file="${VPSKIT_HOST_ROOT:-/}/srv/ops/edge-runtime/state/cn/cn-status.json"
+        if [[ -f "$cn_status_file" ]]; then
+            proxy_runtime_status+=" CN allow-only=$(python3 - "$cn_status_file" <<'PY'
+import json, sys
+try:
+    d=json.load(open(sys.argv[1])); print(f"v4={d.get('v4_count',0)}/v6={d.get('v6_count',0)}")
+except Exception:
+    print("unavailable")
+PY
+)"
+        else
+            proxy_runtime_status+=" CN allow-only=未配置"
+        fi
+        proxy_runtime_status+=" REALITY-guard=$(systemctl is-active vpskit-reality-guard.service 2>/dev/null || true)"
+    fi
+
     local komari_status="${C_YELLOW}未安装${C_RESET}"
     if ! _status_cap komari_agent; then
         komari_status="$disabled"
@@ -161,6 +188,9 @@ run_module_status() {
     printf '  %-18s : %b\n' "${FIREWALL_BACKEND:-ufw} 防火墙" "$ufw_status"
     printf '  %-18s : %b\n' "Fail2ban 防护" "$f2b_status"
     printf '  %-18s : %b\n' "边缘安全 (08-edge)" "$edge_status"
+    if [[ -n "$proxy_runtime_status" ]]; then
+        printf '  %-18s : %s\n' "代理运行时" "$proxy_runtime_status"
+    fi
     if [[ "${VPSKIT_HOST_MODE:-}" == managed ]] && _status_cap srv; then
         printf '  %-18s : %s\n' "受管业务栈" "${VPSKIT_HOST_STACKS:-无}"
     fi

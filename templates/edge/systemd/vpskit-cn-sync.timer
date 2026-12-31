@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh VPSKit China dual-stack allowlist daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

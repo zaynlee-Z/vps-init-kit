@@ -432,10 +432,25 @@ def discover_sources(
     skipped: list[str] = []
     from host_manifest import resolve_host
     host = resolve_host(root)
+    instance = root / "etc/vpskit/proxy/instance.json"
+    native_sui = False
+    try:
+        import json
+        native_sui = json.loads(instance.read_text()).get("runtime") == "native"
+    except (OSError, ValueError, TypeError):
+        pass
+    if not native_sui and which_fn("systemctl") and which_fn("journalctl"):
+        try:
+            native_sui = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "s-ui.service"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            native_sui = False
     host_only = (host["mode"] == "orphaned-guard" or host.get("profile") == "guard-only"
-                 or not host.get("capabilities", {}).get("docker", True))
+                 or (not host.get("capabilities", {}).get("docker", True) and not native_sui))
     if host_only:
-        selected = [s for s in selected if s in ("ssh", "fw", "f2b")]
+        selected = [s for s in selected if s in (("ssh", "fw", "f2b", "sui") if native_sui else ("ssh", "fw", "f2b"))]
         running_containers = set()
     containers = _running_docker_containers() if running_containers is None else running_containers
     has_journalctl = bool(which_fn("journalctl"))
@@ -464,7 +479,9 @@ def discover_sources(
             else:
                 skipped.append("npm(无日志且容器未运行)")
         elif name == "sui":
-            if has_docker and "s-ui" in containers:
+            if native_sui and has_journalctl:
+                active.append(SourceSpec("sui", ("journalctl", "-f", "-n", "0", "-o", "cat", "-u", "s-ui.service"), "journald s-ui.service"))
+            elif has_docker and "s-ui" in containers:
                 active.append(SourceSpec("sui", ("docker", "logs", "--tail", "0", "-f", "s-ui"), "docker logs s-ui"))
             elif has_journalctl:
                 active.append(SourceSpec("sui", ("journalctl", "-f", "-n", "0", "-o", "cat", "CONTAINER_NAME=s-ui"), "journald CONTAINER_NAME=s-ui"))

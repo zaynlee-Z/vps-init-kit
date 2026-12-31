@@ -12,7 +12,7 @@
 自动检查 RAM，提示选择 1G/2G Swap，按内存提示是否启用 Fail2ban/Host-Guard，最后一次完成部署。
 
 ```bash
-sudo VPSKIT_BRANCH=feat/proxy-quick-deploy bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/feat/proxy-quick-deploy/bootstrap.sh) --profile apply proxy
+sudo VPSKIT_BRANCH=feat/proxy-quick-deploy bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/feat/proxy-quick-deploy/bootstrap.sh) "$@"' _ --profile apply proxy
 ```
 
 ### 一键 cloud-sg 无人值守部署
@@ -20,7 +20,7 @@ sudo VPSKIT_BRANCH=feat/proxy-quick-deploy bash <(curl -fsSL https://raw.githubu
 适合由云安全组负责访问控制的 512M/1C1G 主机。该模式跳过本机 SSH/UFW 修改，默认使用 1G Swap。
 
 ```bash
-sudo VPSKIT_BRANCH=feat/proxy-quick-deploy bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/feat/proxy-quick-deploy/bootstrap.sh) --profile apply proxy --firewall-mode cloud-sg -y
+sudo VPSKIT_BRANCH=feat/proxy-quick-deploy bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/zaynlee-Z/vps-init-kit/feat/proxy-quick-deploy/bootstrap.sh) "$@"' _ --profile apply proxy --firewall-mode cloud-sg -y
 ```
 
 ### Git 单分支克隆并安装 CLI
@@ -45,7 +45,13 @@ sudo vpskit --self-update --branch feat/proxy-quick-deploy
 | 1C1G 及以上 | `host-ufw` 或 `cloud-sg` + 1G/2G Swap | 舒适运行完整 S-UI，并可按需启用 Komari 与 Host-Guard。 |
 | 2C2G 及以上 | 任一模式 + 2G Swap | 适合多节点并行维护、启用监控和 Host-Guard 的余量配置。 |
 
-代理服务常驻约 **260–430 MB resident RAM**，实际值取决于 Docker、sing-box、Komari 与系统服务。Swap 只能设置 **1G（1024 MB）或 2G（2048 MB）**。交互部署在物理内存低于 768 MB 时建议关闭 Fail2ban/Host-Guard，1C1G 及以上可启用，Host-Guard 的内存建议为 **768 MB**。
+代理服务常驻约 **260–430 MB resident RAM**，实际值取决于 Docker、sing-box、Komari 与系统服务。Swap 支持 **512/1024/2048/4096 MB**，并要求至少 **3 GiB** 可用磁盘空间。
+
+本分支同时支持 Docker 与裸机 Native 部署：`sudo vpskit --profile apply proxy --runtime native`。已有 S-UI 可用非破坏性接入：`sudo vpskit --proxy adopt [--reality-port PORT] [--panel-port PORT] [--firewall-mode cloud-sg|host-ufw] [--swap-mb N] [--with-guard]`。
+
+Host-Guard 之外，代理主机提供主机级 CN IPv4+IPv6 allow-only：`sudo vpskit --cn-allow on|off|status|sync`（或 `--sync-cn`）。启用前请先完成海外固定管理员 IP 的 host-global 白名单预检。Native REALITY Guard 提供三层升级（10 分钟 → 1 小时 → 永久），2 秒突发合并；已认证会话可重置并享有 24 小时永久封禁豁免：`sudo vpskit --reality-guard status|strikes|reset`。
+
+白名单默认 TTL 为 7 天：`sudo vpskit --wl add <IP>`；永久条目须显式 `--permanent`，或在 TUI 输入 `YES`。完整解封会立即生效并支持手工 CIDR carve，条目过期后不会再次自动封禁。
 
 ## 部署模式与 REALITY 端口
 

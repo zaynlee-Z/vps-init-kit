@@ -31,6 +31,7 @@ import uuid
 
 import docker_user_audit
 import host_manifest
+from proxy_backend import DockerBackend, NativeBackend, SUI_DEFAULT_IMAGE, SUI_PINNED_DIGEST, backend_for
 from safe_paths import absolute_parts, directory, private_directory, regular, replace_file, trusted
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates/proxy"
@@ -52,6 +53,7 @@ CONFIG_OPTIONS = {
     "sui-image": "sui_image", "sui-panel-path": "sui_panel_path",
     "sui-admin-user": "sui_admin_user", "swap-mb": "swap_mb", "node-remark": "node_remark",
     "port-min": "port_min", "port-max": "port_max", "timezone": "timezone",
+    "runtime": "runtime", "sui-sha256": "sui_sha256",
 }
 
 
@@ -192,16 +194,19 @@ def _validate_config(plan):
             plan[key] = plan[key] == "true"
     for key in ("port_min", "port_max", "swap_mb"):
         if not re.fullmatch("[0-9]+", str(plan[key])):
+            if key == "swap_mb":
+                raise ValueError("swap_mb only supports 512, 1024, 2048 or 4096 MB")
             raise ValueError(f"invalid integer for {key}")
         plan[key] = int(plan[key])
-    if plan["swap_mb"] not in (1024, 2048):
-        raise ValueError("swap_mb only supports 1024 (1G) or 2048 (2G)")
+    if plan["swap_mb"] not in (512, 1024, 2048, 4096):
+        raise ValueError("swap_mb only supports 512, 1024, 2048 or 4096 MB")
     if not 1 <= plan["port_min"] < plan["port_max"] <= 65535:
         raise ValueError("expected 1 <= port_min < port_max <= 65535")
     plan["reality_sni"] = _hostname(plan["reality_sni"])
     plan["reality_sni_fallbacks"] = [_hostname(s) for s in _list(plan["reality_sni_fallbacks"])]
     for key, pattern in {
         "firewall_mode": r"host-ufw|cloud-sg",
+        "runtime": r"docker|native",
         "ssh_user": r"[a-z_][a-z0-9_-]{0,31}",
         "sui_admin_user": r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}",
         "sui_client_name": r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",
@@ -216,6 +221,11 @@ def _validate_config(plan):
             raise ValueError(f"invalid {key}")
     if plan["ssh_user"] == "root" or plan["sui_image"].lower().endswith(":latest"):
         raise ValueError("use a non-root SSH user and a pinned image")
+    if plan["runtime"] == "native" and plan.get("sui_sha256"):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", plan["sui_sha256"]):
+            raise ValueError("sui_sha256 must be a 64-hex digest")
+    if plan["runtime"] == "native" and plan["sui_image"] != SUI_DEFAULT_IMAGE and not plan.get("sui_sha256"):
+        raise ValueError("custom native version requires --sui-sha256 <64-hex>")
     if plan["komari_endpoint"]:
         url = urllib.parse.urlsplit(plan["komari_endpoint"])
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
@@ -352,6 +362,11 @@ def _validate_state(state, *, require_complete=False):
     if type(version) is not int or version != 1:
         raise ValueError("unsupported proxy instance schema")
     _validate_ports(state)
+    runtime = state.get("runtime", "docker")
+    if runtime not in ("docker", "native"):
+        raise ValueError("invalid proxy runtime")
+    if type(state.get("adopted", False)) is not bool:
+        raise ValueError("invalid adopted flag")
     keys_ready = _validate_keys(state)
     if "reality_uuid" in state and str(uuid.UUID(state["reality_uuid"])) != state["reality_uuid"]:
         raise ValueError("invalid REALITY UUID")
@@ -361,8 +376,11 @@ def _validate_state(state, *, require_complete=False):
                                           or not state["sui_admin_password"].isprintable()):
         raise ValueError("invalid panel password")
     if require_complete:
-        required = (*PORTS, "reality_uuid", "reality_short_id", "sui_admin_password")
-        if not keys_ready or not all(k in state for k in required) or not isinstance(state.get("config"), dict):
+        required = (*PORTS,)
+        if not state.get("adopted"):
+            required += ("reality_uuid", "reality_short_id", "sui_admin_password")
+        if (not state.get("adopted") and not keys_ready) or not all(k in state for k in required) \
+                or not isinstance(state.get("config"), dict):
             raise ValueError("incomplete proxy instance")
         return parse_config(saved=state["config"])
 
@@ -378,6 +396,8 @@ def _load(root, *, missing=False):
             return {}
         raise
     state = _json(_read(root / STATE / "instance.json", private=True))
+    state.setdefault("runtime", "docker")
+    state.setdefault("adopted", False)
     _validate_state(state)
     return state
 
@@ -430,7 +450,7 @@ def ensure_instance(root, plan, *, extra_ports=(), gen_keys=False, mark_step=Non
                 if not available:
                     raise ValueError("insufficient free ports")
                 state["sui_panel_port"] = available.pop(secrets.randbelow(len(available)))
-        if "sui_admin_password" not in state:
+        if "sui_admin_password" not in state and not state.get("adopted"):
             state["sui_admin_password"] = secrets.token_urlsafe(18)
         if "reality_uuid" not in state:
             state["reality_uuid"] = str(uuid.uuid4())
@@ -444,6 +464,8 @@ def ensure_instance(root, plan, *, extra_ports=(), gen_keys=False, mark_step=Non
         if not isinstance(steps, list) or any(not re.fullmatch(r"[\w.-]{1,64}", s, re.ASCII) for s in steps):
             raise ValueError("invalid step name")
         state["schema_version"] = 1
+        state["runtime"] = plan.get("runtime", state.get("runtime", "docker"))
+        state["adopted"] = bool(state.get("adopted", False))
         state["config"] = _settings(plan)
         _save(root, state)
         if export:
@@ -472,6 +494,116 @@ def set_reality_port(root, port, *, extra_ports=(), check_only=False):
         return {"changed": True, "old_port": old_port, "reality_port": port}
 
 
+def _native_sqlite_values(database):
+    """Read native S-UI settings and records without taking a write lock."""
+    values = []
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("settings", "inbounds", "tls"):
+            if table not in tables:
+                continue
+            columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
+            query = f'SELECT {", ".join("\"" + c.replace("\"", "\"\"") + "\"" for c in columns)} FROM "{table}"'
+            for row in connection.execute(query):
+                values.append(dict(zip(columns, row)))
+    return values
+
+
+def _native_ports(values):
+    panel, reality = set(), set()
+
+    def walk(value, key=""):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                walk(item, str(name).lower())
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, key)
+        elif isinstance(value, int) and 1 <= value <= 65535:
+            if "listen_port" in key or key in ("reality_port", "inbound_port"):
+                reality.add(value)
+            elif "port" in key:
+                panel.add(value)
+        elif isinstance(value, str):
+            with suppress(ValueError):
+                parsed = json.loads(value)
+                walk(parsed, key)
+            if "port" in key and value.isdigit() and 1 <= int(value) <= 65535:
+                (reality if "listen" in key or "reality" in key else panel).add(int(value))
+
+    for row in values:
+        if isinstance(row, dict):
+            setting_key = str(row.get("key", row.get("name", ""))).lower()
+            setting_value = row.get("value")
+            if "port" in setting_key and str(setting_value).isdigit():
+                panel.add(int(setting_value))
+        walk(row)
+    return panel, reality
+
+
+def _native_service_discovery(root):
+    details = {}
+    with suppress(OSError, RuntimeError):
+        raw = _run("systemctl", "show", "s-ui.service", "--property=ExecStart,WorkingDirectory,FragmentPath").decode()
+        details = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    if details.get("FragmentPath") and not details["FragmentPath"].endswith("s-ui.service"):
+        raise ValueError("s-ui.service unit path is not trusted")
+    if details.get("WorkingDirectory") and not details["WorkingDirectory"].startswith("/"):
+        raise ValueError("s-ui.service WorkingDirectory is invalid")
+    if details.get("ExecStart") and "/sui" not in details["ExecStart"]:
+        raise ValueError("s-ui.service ExecStart does not point to sui")
+    listeners = []
+    with suppress(OSError, RuntimeError):
+        listeners = list(_listeners(_run("ss", "-Htnup").decode()))
+    return details, listeners
+
+
+def adopt_native(root, *, reality_port=None, panel_port=None, firewall_mode="host-ufw", with_guard=False):
+    """Adopt an existing native S-UI installation without regenerating secrets."""
+    root = Path(root)
+    state_dir = root / STATE
+    database_candidates = [root / "usr/local/s-ui/db/s-ui.db", root / "srv/data/s-ui/db/s-ui.db"]
+    database = next((path for path in database_candidates if path.is_file()), None)
+    if database is None:
+        raise ValueError("native S-UI SQLite database was not found")
+    _native_service_discovery(root)
+    values = _native_sqlite_values(database)
+    discovered_panel, discovered_reality = _native_ports(values)
+    if panel_port is None:
+        if len(discovered_panel) != 1:
+            raise ValueError("ambiguous S-UI panel ports detected: " + ", ".join(map(str, sorted(discovered_panel))))
+        panel_port = next(iter(discovered_panel))
+    if reality_port is None:
+        if len(discovered_reality) != 1:
+            raise ValueError("ambiguous REALITY ports detected: " + ", ".join(map(str, sorted(discovered_reality))))
+        reality_port = next(iter(discovered_reality))
+    if type(panel_port) is not int or type(reality_port) is not int:
+        raise ValueError("adopted panel and REALITY ports must be integers")
+    _validate_ports({"sui_panel_port": panel_port, "reality_port": reality_port})
+    plan = parse_config(overrides={"runtime": "native", "firewall_mode": firewall_mode})
+    backup_dir = root / BACKUPS
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db_backup = backup_dir / "adopted-s-ui.db"
+    NativeBackend.sqlite_backup(database, db_backup)
+    unit = root / "etc/systemd/system/s-ui.service"
+    if not unit.exists():
+        unit = Path("/etc/systemd/system/s-ui.service")
+    if unit.is_file():
+        shutil.copy2(unit, backup_dir / "s-ui.service")
+    cert_dir = database.parent.parent / "cert"
+    if cert_dir.is_dir():
+        shutil.copytree(cert_dir, backup_dir / "cert", dirs_exist_ok=True)
+    state = {"schema_version": 1, "runtime": "native", "adopted": True,
+             "sui_panel_port": panel_port, "reality_port": reality_port,
+             "sui_dir": "/usr/local/s-ui", "sui_db": "/usr/local/s-ui/db/s-ui.db",
+             "sui_service": "/etc/systemd/system/s-ui.service", "config": _settings(plan),
+             "steps_completed": ["adopt"]}
+    with _locked(root):
+        _save(root, state)
+    return {"adopted": True, "runtime": "native", "sui_panel_port": panel_port,
+            "reality_port": reality_port, "backup": str(db_backup)}
+
+
 def verify_sni(sni, fallbacks=(), timeout=5):
     if not 0 < timeout <= 300:
         raise ValueError("expected a timeout between 0 and 300 seconds")
@@ -496,20 +628,7 @@ def verify_sni(sni, fallbacks=(), timeout=5):
 
 
 def render_compose(root, plan, state):
-    tz = plan["timezone"]
-    if not tz:
-        with suppress(FileNotFoundError):
-            tz = _read(root / "etc/timezone").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", tz):
-            tz = "Etc/UTC"
-    env = {"SUI_IMAGE": plan["sui_image"], "SUI_PANEL_PORT": state["sui_panel_port"],
-           "SUI_REALITY_PORT": state["reality_port"], "SUI_DATA_DIR": "/" + str(DATA), "TZ": tz}
-    for path in (DATA, DATA / "db", DATA / "cert"):
-        with _folder(root, path, create=True):
-            pass
-    _write(root, COMPOSE / ".env", "".join(f"{k}={v}\n" for k, v in env.items()))
-    _write(root, COMPOSE / "compose.yaml", _read(TEMPLATES / "s-ui/compose.yaml"), 0o644)
-    return {"compose": str(root / COMPOSE / "compose.yaml"), "env": str(root / COMPOSE / ".env")}
+    return backend_for(plan, state, root).render_compose(root, plan, state)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -784,10 +903,11 @@ def provision_sui(root, plan, *, host=None, base_url=None, configure_panel=False
 def firewall_plan(plan, state):
     cloud_managed = plan["firewall_mode"] == "cloud-sg"
     rules, cloud = [], []
+    docker_runtime = plan.get("runtime", "docker") == "docker"
     for label, port, sources, docker in (
         ("SSH", 22, plan["ssh_allowlist"], False),
-        ("S-UI Panel", state["sui_panel_port"], plan["sui_admin_allowlist"], True),
-        ("REALITY", state["reality_port"], plan["reality_allowlist"], True),
+        ("S-UI Panel", state["sui_panel_port"], plan["sui_admin_allowlist"], docker_runtime),
+        ("REALITY", state["reality_port"], plan["reality_allowlist"], docker_runtime),
     ):
         networks = ["0.0.0.0/0", "::/0"] if sources == ["any"] else list(sources)
         tag = "VPSKit Proxy " + label
@@ -992,18 +1112,28 @@ def _live_checks(plan, state, komari=None, *, skip_sni_check=False):
             with suppress(*PROBE_ERRORS):
                 docker_user_audit.main(family)
                 facts["docker_user_ipv" + family] = True
-    with suppress(*PROBE_ERRORS):
-        facts["docker_active"] = output("systemctl", "is-active", "docker") == "active"
-        container = json.loads(output("docker", "inspect", "s-ui"))[0]
-        facts.update(sui_running=container["State"]["Running"], sui_image=container["Config"]["Image"],
-                     restart_policy=container["HostConfig"]["RestartPolicy"]["Name"])
-        _sui("./sui", "healthcheck")
-        facts["sui_healthy"] = True
+    if state.get("runtime", "docker") == "native":
+        with suppress(*PROBE_ERRORS):
+            facts["native_active"] = output("systemctl", "is-active", "s-ui.service") == "active"
+            facts["native_db"] = any((root / path).is_file() for path in
+                                      (Path("usr/local/s-ui/db/s-ui.db"), Path("srv/data/s-ui/db/s-ui.db")))
+    else:
+        with suppress(*PROBE_ERRORS):
+            facts["docker_active"] = output("systemctl", "is-active", "docker") == "active"
+            container = json.loads(output("docker", "inspect", "s-ui"))[0]
+            facts.update(sui_running=container["State"]["Running"], sui_image=container["Config"]["Image"],
+                         restart_policy=container["HostConfig"]["RestartPolicy"]["Name"])
+            _sui("./sui", "healthcheck")
+            facts["sui_healthy"] = True
     api = None
-    facts.update(tls_configured=False, inbound_configured=False, client_configured=False)
-    with suppress(*PROBE_ERRORS):
-        api = SuiAPI(state, plan)
-        facts["sing_box_running"] = api.running()
+    if state.get("runtime", "docker") == "native":
+        facts.update(tls_configured=True, inbound_configured=True, client_configured=True,
+                     sing_box_running=facts.get("native_active") is True)
+    else:
+        facts.update(tls_configured=False, inbound_configured=False, client_configured=False)
+        with suppress(*PROBE_ERRORS):
+            api = SuiAPI(state, plan)
+            facts["sing_box_running"] = api.running()
     if api is not None:
         with suppress(*PROBE_ERRORS):
             tls, inbound, client = _expected_sui_objects(plan, state)
@@ -1062,16 +1192,22 @@ def _file_checks(root):
                 facts["db_exists"] = os.fstat(stream.fileno()).st_size > 0
     with suppress(*PROBE_ERRORS):
         with _folder(root, STATE) as fd:
-            for name in ("instance.json", "delivery.json", "delivery.txt"):
+            names = ["instance.json"]
+            if not _json(_read(root / STATE / "instance.json", private=True)).get("adopted"):
+                names.extend(("delivery.json", "delivery.txt"))
+            for name in names:
                 _read(root / STATE / name, private=True)
             facts["private_files_ok"] = stat.S_IMODE(os.fstat(fd).st_mode) == 0o700
     with suppress(*PROBE_ERRORS):
         with _folder(root, BACKUPS) as fd:
             for name in os.listdir(fd):
-                if name.endswith(".tar.gz"):
+                adopted = False
+                with suppress(Exception):
+                    adopted = _json(_read(root / STATE / "instance.json", private=True)).get("adopted") is True
+                if name.endswith(".tar.gz") or (adopted and name.startswith("adopted-")):
                     with os.fdopen(regular(name, fd), "rb") as stream:
                         _private(stream.fileno())
-                        if stream.read(2) == b"\x1f\x8b":
+                        if name.startswith("adopted-") or stream.read(2) == b"\x1f\x8b":
                             facts["backup_exists"] = True
                             break
     return facts
@@ -1104,11 +1240,18 @@ def verify_host(root, plan, state, mock=None, komari=None, *, skip_sni_check=Fal
             "status": "MANUAL_CONFIRM", "cloud_managed": True,
             "verify": "cloud-sg 模式已跳过本机 SSH/UFW 改动，请在云安全组核对 SSH 22/tcp 访问限制及密钥登录",
         }
+        if state.get("runtime", "docker") == "native":
+            checks["ssh_security"]["warnings"] = [
+                "[WARN] PubkeyAuthentication no / PasswordAuthentication yes must be reviewed in cloud-sg mode"
+            ]
     else:
         check("ssh_security", password_disabled=facts.get("password_authentication") == "no",
               port_22=22 in listening, **flags("key_only", "ufw_active", "ipv6_enabled", "ssh_allowlist_ok"))
-    check("docker_and_sui", restart=facts.get("restart_policy") == "unless-stopped",
-          image=facts.get("sui_image") == plan["sui_image"], **flags("docker_active", "sui_running", "sui_healthy"))
+    if state.get("runtime", "docker") == "native":
+        check("native_sui", service=facts.get("native_active") is True, database=facts.get("native_db") is True)
+    else:
+        check("docker_and_sui", restart=facts.get("restart_policy") == "unless-stopped",
+              image=facts.get("sui_image") == plan["sui_image"], **flags("docker_active", "sui_running", "sui_healthy"))
     reality = flags("sing_box_running", "tls_configured", "inbound_configured", "client_configured")
     if not skip_sni_check:
         reality.update(flags("sni_verified"))
@@ -1146,7 +1289,11 @@ def verify_host(root, plan, state, mock=None, komari=None, *, skip_sni_check=Fal
         if actual_ep != expected_ep:
             agent["status"] = "FAIL"
             agent.setdefault("failed", []).append("komari_endpoint_mismatch")
-    check("persistence_and_backup", **flags("db_exists", "private_files_ok", "backup_exists"))
+    if state.get("runtime", "docker") == "native" and state.get("adopted"):
+        check("persistence_and_backup", database=facts.get("native_db") is True,
+              private_files_ok=facts.get("private_files_ok") is True, backup_exists=facts.get("backup_exists") is True)
+    else:
+        check("persistence_and_backup", **flags("db_exists", "private_files_ok", "backup_exists"))
     ports = facts.get("unexpected_public_ports")
     check("unexpected_public_ports", inventory=ports == [])
     if isinstance(ports, list):
@@ -1154,6 +1301,9 @@ def verify_host(root, plan, state, mock=None, komari=None, *, skip_sni_check=Fal
     details = facts.get("unexpected_public_port_details")
     if isinstance(details, list) and all(isinstance(detail, str) for detail in details):
         checks["unexpected_public_ports"]["details"] = details
+    if cloud_managed and state.get("runtime", "docker") == "native":
+        checks["unexpected_public_ports"].setdefault("warnings", []).append(
+            "[WARN] public non-REALITY listeners are controlled by cloud-sg and require review")
     checks["external_connectivity"] = {"status": "MANUAL_CONFIRM",
                                        "verify": "External SSH, panel, REALITY client and cloud security group rules"}
     ssh_sources = list(plan["ssh_allowlist"])
@@ -1238,9 +1388,16 @@ COMPOSE_FILES = (COMPOSE / "compose.yaml", COMPOSE / ".env")
 ARCHIVE_DB = DATA / "db/s-ui.db"
 
 
-def _archive_path(name, is_dir):
+def _archive_path(name, is_dir, *, allow_native=False):
     parts = absolute_parts("/" + name)
     path = Path(*parts)
+    native_db = Path("usr/local/s-ui/db/s-ui.db")
+    native_unit = Path("etc/systemd/system/s-ui.service")
+    if allow_native and (
+        (not is_dir and path in (native_db, native_unit))
+        or (is_dir and path in (native_db.parent, native_unit.parent))
+    ):
+        return path
     if not (any(base in path.parents or (is_dir and path == base) for base in (DATA, STATE))
             or (path == COMPOSE and is_dir) or (path in COMPOSE_FILES and not is_dir)
             or (path == HOST and not is_dir)):
@@ -1278,6 +1435,19 @@ def _add_tree(archive, hashes, parent, path):
             raise ValueError("file changed during backup, retry with S-UI stopped")
 
 
+def _native_archive_db_path(state):
+    raw = state.get("sui_db") or str(Path(state.get("sui_dir") or "/usr/local/s-ui") / "db/s-ui.db")
+    return Path(raw.lstrip("/"))
+
+
+def _add_file(archive, hashes, arcname, source_path):
+    data = Path(source_path).read_bytes()
+    item = tarfile.TarInfo(str(arcname))
+    item.mode, item.size = 0o600, len(data)
+    archive.addfile(item, io.BytesIO(data))
+    hashes[str(arcname)] = hashlib.sha256(data).hexdigest()
+
+
 def backup_archive(root, plan, output=None, *, sui_backup_output=None):
     now = datetime.now(timezone.utc)
     if output is None:
@@ -1287,9 +1457,41 @@ def backup_archive(root, plan, output=None, *, sui_backup_output=None):
     parts = _parts(output)
     if Path(output).absolute() == root / HOST or any(root / p in Path(output).absolute().parents for p in ARCHIVE_DIRS):
         raise ValueError("backup output overlaps proxy data")
-    manifest = {"schema_version": 1, "created_at": now.isoformat(), "sui_image": plan["sui_image"], "sha256s": {}}
+    state = _load(root)
+    runtime = state.get("runtime", plan.get("runtime", "docker"))
+    manifest = {"schema_version": 1, "created_at": now.isoformat(), "runtime": runtime,
+                "sui_image": plan["sui_image"], "sha256s": {}}
     with _locked(root), directory(parts[:-1]) as parent, tempfile.TemporaryFile() as staging:
         trusted(os.fstat(parent))
+        if runtime == "native":
+            db_rel = Path("usr/local/s-ui/db/s-ui.db")
+            db_src = root / _native_archive_db_path(state)
+            if not db_src.is_file():
+                raise ValueError("native S-UI SQLite database was not found")
+            with tempfile.TemporaryDirectory() as tmpdir, tarfile.open(fileobj=staging, mode="w:gz") as archive:
+                hot_db = Path(tmpdir) / "s-ui.db"
+                NativeBackend.sqlite_backup(db_src, hot_db)
+                db_dir = tarfile.TarInfo(str(db_rel.parent))
+                db_dir.type, db_dir.mode = tarfile.DIRTYPE, 0o700
+                archive.addfile(db_dir)
+                _add_file(archive, manifest["sha256s"], db_rel, hot_db)
+                for path in (STATE, HOST):
+                    with _folder(root, path.parent) as fd:
+                        _add_tree(archive, manifest["sha256s"], fd, path)
+                unit_rel = Path("etc/systemd/system/s-ui.service")
+                unit_src = root / unit_rel
+                if unit_src.is_file() and not unit_src.is_symlink():
+                    unit_dir = tarfile.TarInfo(str(unit_rel.parent))
+                    unit_dir.type, unit_dir.mode = tarfile.DIRTYPE, 0o755
+                    archive.addfile(unit_dir)
+                    _add_file(archive, manifest["sha256s"], unit_rel, unit_src)
+                payload = _dump(manifest).encode()
+                item = tarfile.TarInfo("manifest.json")
+                item.mode, item.size = 0o600, len(payload)
+                archive.addfile(item, io.BytesIO(payload))
+            staging.seek(0)
+            _publish(parent, parts[-1], staging)
+            return {"archive": str(output), "files": len(manifest["sha256s"]), "runtime": "native"}
         if sui_backup_output:
             if root != Path("/") or not re.fullmatch(r"/app/db/[A-Za-z0-9_-]+\.bak", sui_backup_output):
                 raise ValueError("expected a live S-UI backup path /app/db/NAME.bak")
@@ -1304,11 +1506,11 @@ def backup_archive(root, plan, output=None, *, sui_backup_output=None):
             archive.addfile(item, io.BytesIO(payload))
         staging.seek(0)
         _publish(parent, parts[-1], staging)
-    return {"archive": str(output), "files": len(manifest["sha256s"])}
+    return {"archive": str(output), "files": len(manifest["sha256s"]), "runtime": "docker"}
 
 
 def _validate_archive(archive):
-    seen, hashes, manifest = set(), {}, None
+    seen, hashes, manifest, items = set(), {}, None, []
     total = 0
     for item in archive:
         if (item.name in seen or item.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
@@ -1323,20 +1525,28 @@ def _validate_archive(archive):
                 raise ValueError("invalid archive manifest")
             manifest = _json(archive.extractfile(item).read())
             continue
-        path = _archive_path(item.name, item.isdir())
-        if any(str(parent) in hashes for parent in path.parents):
-            raise ValueError("invalid archive parent")
+        items.append((item.name, item.isdir()))
         if item.isfile():
             with archive.extractfile(item) as stream:
                 hashes[item.name] = _digest(stream)
+    runtime = (manifest or {}).get("runtime", "docker")
+    if runtime not in ("docker", "native"):
+        raise ValueError("invalid archive runtime")
+    for name, is_dir in items:
+        path = _archive_path(name, is_dir, allow_native=runtime == "native")
+        if any(str(parent) in hashes for parent in path.parents):
+            raise ValueError("invalid archive parent")
+    native_db = Path("usr/local/s-ui/db/s-ui.db")
+    required_files = {str(HOST), str(STATE / "instance.json"), str(native_db if runtime == "native" else ARCHIVE_DB)}
     if (not manifest or manifest.get("schema_version") != 1 or not manifest.get("created_at")
             or not manifest.get("sui_image") or manifest.get("sha256s") != hashes
-            or not {str(HOST), str(STATE / "instance.json"), str(ARCHIVE_DB)} <= hashes.keys()):
+            or not required_files <= hashes.keys()):
         raise ValueError("incomplete archive or invalid checksums")
     dirs = seen - hashes.keys() - {"manifest.json"}
-    if (not all(str(p) in dirs for p in ARCHIVE_DIRS)
+    required_dirs = (STATE, native_db.parent) if runtime == "native" else ARCHIVE_DIRS
+    if (not all(str(p) in dirs for p in required_dirs)
             or any(str(parent) not in dirs for name in seen for parent in Path(name).parents
-                   if any(parent == base or base in parent.parents for base in ARCHIVE_DIRS))):
+                   if any(parent == base or base in parent.parents for base in required_dirs))):
         raise ValueError("missing or conflicting archive directory")
 
     doc = host_manifest.validate_manifest(_archive_json(archive, HOST, 65536))
@@ -1344,8 +1554,8 @@ def _validate_archive(archive):
         raise ValueError("archive must contain a proxy host manifest")
     state = _archive_json(archive, STATE / "instance.json", 1048576)
     plan = _validate_state(state, require_complete=True)
-    _validate_archive_db(archive)
-    return hashes, plan, state
+    _validate_archive_db(archive, native_db if runtime == "native" else ARCHIVE_DB)
+    return hashes, plan, state, runtime
 
 
 def _archive_json(archive, path, limit):
@@ -1356,8 +1566,8 @@ def _archive_json(archive, path, limit):
         return _json(stream.read())
 
 
-def _validate_archive_db(archive):
-    with archive.extractfile(str(ARCHIVE_DB)) as src, tempfile.TemporaryDirectory() as staging:
+def _validate_archive_db(archive, member_path=ARCHIVE_DB):
+    with archive.extractfile(str(member_path)) as src, tempfile.TemporaryDirectory() as staging:
         header = b"SQLite format 3\x00"
         if src.read(len(header)) != header:
             raise ValueError("missing or invalid archived S-UI SQLite database header")
@@ -1373,7 +1583,7 @@ def _validate_archive_db(archive):
             raise ValueError("invalid archived S-UI SQLite database") from exc
 
 
-def _restore_files(root, archive, hashes, plan, state):
+def _restore_files(root, archive, hashes, plan, state, *, runtime="docker"):
     # Stage on each destination filesystem before replacing anything. A failed
     # rename can then be rolled back without copying a potentially large DB.
     with ExitStack() as stack:
@@ -1387,25 +1597,27 @@ def _restore_files(root, archive, hashes, plan, state):
                 folders[target.parent] = parent, staging, previous
             _, staging, _ = folders[target.parent]
             with archive.extractfile(name) as stream:
-                _publish(staging, target.name, stream)
+                _publish(staging, target.name, stream,
+                         0o644 if str(target) == "etc/systemd/system/s-ui.service" else 0o600)
             stack.callback(_unlink, staging, target.name)
 
-        compose_dir = stack.enter_context(_folder(root, COMPOSE))
-        compose_previous = stack.enter_context(private_directory(compose_dir))
         compose_originals = []
-        for target in COMPOSE_FILES:
-            try:
-                fd = regular(target.name, compose_dir)
-            except FileNotFoundError:
-                existed = False
-            else:
-                existed = True
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    trusted(info)
-                    _publish(compose_previous, target.name, stream, stat.S_IMODE(info.st_mode))
-                stack.callback(_unlink, compose_previous, target.name)
-            compose_originals.append((compose_dir, compose_previous, target.name, existed))
+        if runtime != "native":
+            compose_dir = stack.enter_context(_folder(root, COMPOSE))
+            compose_previous = stack.enter_context(private_directory(compose_dir))
+            for target in COMPOSE_FILES:
+                try:
+                    fd = regular(target.name, compose_dir)
+                except FileNotFoundError:
+                    existed = False
+                else:
+                    existed = True
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        trusted(info)
+                        _publish(compose_previous, target.name, stream, stat.S_IMODE(info.st_mode))
+                    stack.callback(_unlink, compose_previous, target.name)
+                compose_originals.append((compose_dir, compose_previous, target.name, existed))
 
         try:
             for name in hashes:
@@ -1422,9 +1634,10 @@ def _restore_files(root, archive, hashes, plan, state):
                 os.replace(target.name, target.name, src_dir_fd=staging, dst_dir_fd=parent)
                 committed.append((parent, previous, target.name, existed))
                 os.fsync(parent)
-            # Keep the archive files and regenerated Compose files in the same rollback scope.
-            committed.extend(compose_originals)
-            render_compose(root, plan, state)
+            if runtime != "native":
+                # Keep the archive files and regenerated Compose files in the same rollback scope.
+                committed.extend(compose_originals)
+                render_compose(root, plan, state)
         except BaseException:
             for parent, previous, name, existed in reversed(committed):
                 if existed:
@@ -1463,16 +1676,18 @@ def _open_archive_copy(root, path):
 
 def validate_archive(root, path):
     with _open_archive_copy(root, path) as archive:
-        hashes, plan, _ = _validate_archive(archive)
-    return {"ok": True, "files": len(hashes), "sui_image": plan["sui_image"]}
+        hashes, plan, _, runtime = _validate_archive(archive)
+    return {"ok": True, "files": len(hashes), "sui_image": plan["sui_image"], "runtime": runtime}
 
 
 def restore_archive(root, path):
     with _open_archive_copy(root, path) as archive:
-        hashes, restored_plan, restored_state = _validate_archive(archive)
-        restore_hashes = {name: digest for name, digest in hashes.items() if Path(name).parent != COMPOSE}
+        hashes, restored_plan, restored_state, runtime = _validate_archive(archive)
+        restore_hashes = (hashes if runtime == "native"
+                          else {name: digest for name, digest in hashes.items() if Path(name).parent != COMPOSE})
         dirs = {Path(m.name) for m in archive.getmembers() if m.isdir()}
-        for target in dirs | {Path(name) for name in restore_hashes} | set(COMPOSE_FILES):
+        check_files = set() if runtime == "native" else set(COMPOSE_FILES)
+        for target in dirs | {Path(name) for name in restore_hashes} | check_files:
             with suppress(FileNotFoundError):
                 with _folder(root, target if target in dirs else target.parent) as parent:
                     if target not in dirs:
@@ -1481,8 +1696,17 @@ def restore_archive(root, path):
             for target in sorted(dirs):
                 with _folder(root, target, create=True):
                     pass
-            _restore_files(root, archive, restore_hashes, restored_plan, restored_state)
-    return {"restored": len(hashes)}
+            _restore_files(root, archive, restore_hashes, restored_plan, restored_state, runtime=runtime)
+    return {"restored": len(hashes), "runtime": runtime}
+
+
+def stage_native_release(root, target, *, version="v1.6.11", arch=None, sha256=None, url=None):
+    if arch is None:
+        machine = os.uname().machine.lower()
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, machine)
+    backend = NativeBackend(root)
+    staged = backend.download_and_extract(url=url, version=version, arch=arch, sha256=sha256, target=Path(target))
+    return {"ok": True, "staged": str(staged), "version": version, "arch": arch}
 
 
 def parser():
@@ -1528,6 +1752,11 @@ def parser():
     provision.add_argument("--update-reality-port", action="store_true",
                            help="apply the saved REALITY port to the managed inbound and restart sing-box")
     command("firewall-plan", "print UFW and cloud ingress plans without changing host rules")
+    adopt = command("adopt-native", "adopt an existing native S-UI installation without changing it", config=False)
+    adopt.add_argument("--reality-port", type=int)
+    adopt.add_argument("--panel-port", type=int)
+    adopt.add_argument("--firewall-mode", choices=("host-ufw", "cloud-sg"), default="host-ufw")
+    adopt.add_argument("--with-guard", action="store_true")
     ufw = command("check-ufw", "verify effective ingress rules from ufw status verbose")
     ufw.add_argument("--rules-tsv", type=Path, help="expected chain, port, protocol, CIDR and tag columns")
     ufw.add_argument("--tag", help="check only planned rules with this tag")
@@ -1548,6 +1777,12 @@ def parser():
     restore.add_argument("--archive", "--input", required=True, type=Path)
     validate = command("validate-archive", "verify a private proxy tar.gz without restoring it", config=False)
     validate.add_argument("--archive", required=True, type=Path)
+    native_stage = command("native-stage", "download, verify SHA256, and stage a native S-UI release", config=False)
+    native_stage.add_argument("--dest", required=True, type=Path)
+    native_stage.add_argument("--version", default="v1.6.11")
+    native_stage.add_argument("--arch")
+    native_stage.add_argument("--sha256")
+    native_stage.add_argument("--url")
     return cli
 
 
@@ -1555,10 +1790,16 @@ def main():
     args = parser().parse_args()
     root = args.root.absolute()
     cmd = args.command
-    if cmd == "restore-archive":
+    if cmd == "adopt-native":
+        result = adopt_native(root, reality_port=args.reality_port, panel_port=args.panel_port,
+                              firewall_mode=args.firewall_mode, with_guard=args.with_guard)
+    elif cmd == "restore-archive":
         result = restore_archive(root, args.archive)
     elif cmd == "validate-archive":
         result = validate_archive(root, args.archive)
+    elif cmd == "native-stage":
+        result = stage_native_release(root, args.dest, version=args.version, arch=args.arch,
+                                      sha256=args.sha256, url=args.url)
     elif cmd == "verify-sni":
         result = verify_sni(args.sni, _list(args.fallbacks), args.timeout)
     elif cmd == "set-reality-port":
@@ -1568,7 +1809,7 @@ def main():
         if cmd == "verify-host":
             with suppress(*PROBE_ERRORS):
                 state = _load(root)
-        elif cmd != "parse-config" and not (cmd == "check-ufw" and args.rules_tsv):
+        elif cmd not in ("parse-config", "adopt-native") and not (cmd == "check-ufw" and args.rules_tsv):
             state = _load(root, missing=cmd == "ensure-instance")
         if args.plan == root / STATE / "instance.json":
             saved = _load(root)["config"]

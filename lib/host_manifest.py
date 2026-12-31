@@ -12,7 +12,7 @@ from stack_registry import STACK_IDS as STACKS, PANELS, read_stack_manifest, sel
 from safe_paths import absolute_parts, directory, regular, replace_file, trusted
 
 PROFILES = ("full", "no-panel", "guard-only", "bootstrap-only", "proxy", "custom")
-PROXY_REQUIRED = {"bootstrap", "ssh", "firewall", "docker", "docker_firewall"}
+PROXY_REQUIRED = {"bootstrap", "ssh", "firewall"}
 CAPABILITIES = (
     "bootstrap", "ssh", "firewall", "fail2ban", "docker", "docker_firewall",
     "host_guard", "web_edge", "geoip", "shield", "srv", "komari_agent", "komari_server",
@@ -58,7 +58,8 @@ def validate_manifest(data):
             (not caps["host_guard"] and layout == "none")
             or (caps["host_guard"] and caps["fail2ban"] and layout == "standalone")
         )
-        if (not all(caps[k] for k in PROXY_REQUIRED) or any(caps[k] for k in excluded)
+        if (not all(caps[k] for k in PROXY_REQUIRED) or caps["docker"] != caps["docker_firewall"]
+                or any(caps[k] for k in excluded)
                 or stacks or not valid_guard):
             raise ValueError("invalid proxy capabilities, stacks or guard layout")
     for name, parents in DEPENDENCIES.items():
@@ -86,7 +87,8 @@ def validate_manifest(data):
 
 
 def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
-                   with_bootstrap=False, with_guard=False, stacks=None, os_tier="1", guard_layout=None):
+                   with_bootstrap=False, with_guard=False, stacks=None, os_tier="1", guard_layout=None,
+                   proxy_runtime="docker"):
     if profile not in PROFILES:
         raise ValueError("unknown profile")
     if stacks is None:
@@ -99,7 +101,11 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
     if profile == "proxy":
         if stacks:
             raise ValueError("proxy does not support stacks")
+        if proxy_runtime not in ("docker", "native"):
+            raise ValueError("proxy_runtime must be docker or native")
         enabled = PROXY_REQUIRED | {"komari_agent"}
+        if proxy_runtime == "docker":
+            enabled.update(("docker", "docker_firewall"))
     if profile in ("full", "no-panel", "guard-only"):
         enabled.add("host_guard")
     if with_guard:
@@ -114,7 +120,7 @@ def expand_profile(profile, *, with_docker=False, with_komari_agent=False,
         enabled.add("srv")
     if "04-komari" in stacks:
         enabled.add("komari_server")
-    if with_docker or "srv" in enabled:
+    if proxy_runtime != "native" and (with_docker or "srv" in enabled):
         enabled.update(("docker", "docker_firewall"))
     if with_komari_agent:
         enabled.add("komari_agent")
@@ -298,6 +304,8 @@ def main():
             sub.add_argument("--with-komari-agent", action="store_true")
             sub.add_argument("--with-bootstrap", action="store_true")
             sub.add_argument("--with-guard", action="store_true", help="enable Host-Guard and Fail2ban")
+            sub.add_argument("--runtime", choices=("docker", "native"), default="docker",
+                             help="proxy runtime backend")
             sub.add_argument("--stacks")
             sub.add_argument("--guard-layout", choices=("standalone", "srv", "none"))
             if command == "plan":
@@ -324,7 +332,8 @@ def main():
             args.with_komari_agent |= current["capabilities"]["komari_agent"]
         result = expand_profile(args.profile, guard_layout=args.guard_layout, with_docker=args.with_docker,
                                 with_komari_agent=args.with_komari_agent, with_bootstrap=args.with_bootstrap,
-                                with_guard=args.with_guard, stacks=args.stacks, os_tier=args.os_tier)
+                                with_guard=args.with_guard, stacks=args.stacks, os_tier=args.os_tier,
+                                proxy_runtime=args.runtime)
         if args.command == "write":
             write_manifest(args.root, result, bootstrap_snapshot=args.bootstrap_snapshot)
         else:

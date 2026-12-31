@@ -35,7 +35,7 @@ FIREWALLD_JAILS = tuple(name.replace("ufw-", "firewalld-") for name in HOST_JAIL
 UFW_JAILS = {name: kind for name, kind in JAILS.items() if not name.startswith("firewalld-")}
 HOST_KINDS = ("ssh", "portscan", "recidive")
 TIMERS = ("vpskit-whitelist-sync.timer", "vpskit-drop-sync.timer", "vpskit-blacklist-auto.timer")
-FEATURES = ("drop", "blacklist", "whitelist", "portscan", "recidive", "auto_blacklist")
+FEATURES = ("drop", "blacklist", "whitelist", "portscan", "recidive", "auto_blacklist", "cn_allow", "reality_guard")
 REQUIRED_NFT_FEATURES = ("nft -j", "fib daddr type local", "auto-merge", "timeout")
 POLICIES = ("guard.json", "source-whitelist.conf", "source-blacklist.conf")
 SERVICE = "vpskit-edge-nft.service"
@@ -141,6 +141,8 @@ class GuardPlan:
     ban_kinds: tuple
     timers: tuple
     paths: GuardPaths
+    cn_allow: bool = False
+    proxy_host: bool = False
 
     @classmethod
     def resolve(cls, root):
@@ -151,24 +153,56 @@ class GuardPlan:
         layout = host.get("guard_layout", "srv") if web else "standalone"
         geoip = web and caps.get("geoip", True)
         stacks, shield = host_manifest.runtime_selection(root) if web else ([], False)
-        sui = web and (stacks is None or "02-s-ui" in stacks)
+        proxy_host = host.get("profile") == "proxy"
+        sui = True if proxy_host else web and (stacks is None or "02-s-ui" in stacks)
+        cloud_proxy = False
+        proxy_state = root / "etc/vpskit/proxy/instance.json"
+        if host.get("profile") == "proxy" and proxy_state.is_file():
+            try:
+                cloud_proxy = json.loads(proxy_state.read_text()).get("config", {}).get("firewall_mode") == "cloud-sg"
+            except (OSError, ValueError, TypeError):
+                cloud_proxy = False
         backend = "ufw"
         release = root / "etc/os-release"
         if not web and release.is_file() and re.search(
                 r"""(?m)^ID=["']?(?:almalinux|rocky|centos)["']?$""", release.read_text()):
             backend = "firewalld"
+        if cloud_proxy:
+            backend = "nftables"
         host_jails = FIREWALLD_JAILS if backend == "firewalld" else HOST_JAILS
-        names = tuple(n for n in UFW_JAILS if sui or JAILS[n] != "proxy") if web else host_jails
-        kinds = tuple(dict.fromkeys(JAILS[n] for n in names)) if web else HOST_KINDS
+        if cloud_proxy:
+            # Guard owns an nftables table in cloud-sg mode.  UFW remains an
+            # untouched user choice and its fail2ban jails are not installed.
+            names = ("sshd", "sshd-intrusion", "vpskit-recidive")
+        else:
+            names = tuple(n for n in UFW_JAILS if sui or JAILS[n] != "proxy") if web else host_jails
+        kinds = (
+            tuple(dict.fromkeys((*HOST_KINDS, "proxy", "proxy_perm")))
+            if proxy_host else
+            (tuple(dict.fromkeys(JAILS[n] for n in names)) if web else HOST_KINDS)
+        )
         timers = TIMERS + (("vpskit-npmplus-logrotate.timer",) if web else ())
+        if proxy_host:
+            timers += ("vpskit-cn-sync.timer",)
+        paths = GuardPaths.build(root, layout, web, geoip)
+        cn_allow = False
+        if proxy_host:
+            for candidate in (root / "etc/vpskit/guard/guard.json", paths.config / "guard.json"):
+                if candidate.is_file():
+                    try:
+                        cn_allow = bool(json.loads(candidate.read_text()).get("features", {}).get("cn_allow", False))
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        cn_allow = False
+                    break
         return cls(layout, web, geoip, sui, shield, backend, names, kinds, timers,
-                   GuardPaths.build(root, layout, web, geoip))
+                   paths, cn_allow=cn_allow, proxy_host=proxy_host)
 
     def host_only(self, root):
         require(self.layout == "standalone", "only standalone layout can retain the host plan")
         jails = FIREWALLD_JAILS if self.firewall_backend == "firewalld" else HOST_JAILS
         return replace(self, web=False, geoip=False, sui=False, shield=False, jails=jails,
-                       ban_kinds=HOST_KINDS, timers=TIMERS, paths=GuardPaths.build(root, self.layout, False, False))
+                       ban_kinds=HOST_KINDS, timers=TIMERS, paths=GuardPaths.build(root, self.layout, False, False),
+                       cn_allow=False, proxy_host=False)
 
     def units(self, etc):
         python = os.environ.get("VPSKIT_PYTHON")
@@ -181,6 +215,8 @@ class GuardPlan:
                 value = '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
             environment = f"Environment={value}\n".encode()
         units = [SERVICE]
+        if self.proxy_host:
+            units.append("vpskit-reality-guard.service")
         for timer in self.timers:
             units.extend((timer, timer.replace(".timer", ".service")))
         result = {}
@@ -198,8 +234,20 @@ class GuardPlan:
 
 class GuardConfig(dict):
     """Only L3/L4 settings. Never infer Web endpoints from host addresses."""
+    def __getitem__(self, key):
+        if key == "panel_tcp" and key not in self:
+            return []
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key == "panel_tcp" and key not in self:
+            return []
+        return super().get(key, default)
+
     def __init__(self, data):
-        require(isinstance(data, dict) and set(data) == {"schema_version", "wan", "ssh_tcp", "protected", "features"}
+        required = {"schema_version", "wan", "ssh_tcp", "protected", "features"}
+        optional = {"panel_tcp", "panel_allow_v4", "panel_allow_v6"}
+        require(isinstance(data, dict) and required <= set(data) and set(data) <= required | optional
                 and type(data["schema_version"]) is int and data["schema_version"] == 1, "invalid guard.json schema")
         wan = data["wan"]
         require(isinstance(wan, list) and wan and all(isinstance(w, str)
@@ -207,11 +255,30 @@ class GuardConfig(dict):
         ports = port_list(data["ssh_tcp"])
         require(ports, "SSH ports required")
         features = data["features"]
-        require(isinstance(features, dict) and set(features) == set(FEATURES)
+        require(isinstance(features, dict) and set(features) <= set(FEATURES)
                 and all(type(v) is bool for v in features.values()), "invalid Guard features")
+        features = dict(features)
+        features.setdefault("cn_allow", False)
+        features.setdefault("reality_guard", False)
         require(isinstance(data["protected"], list) and all(isinstance(n, str) for n in data["protected"]),
                 "invalid protected networks")
-        super().__init__(data, wan=sorted(set(wan)), ssh_tcp=ports,
+        normalized = dict(data, features=features)
+        if "panel_tcp" in normalized:
+            normalized["panel_tcp"] = port_list(normalized["panel_tcp"])
+        for family in (4, 6):
+            key = f"panel_allow_v{family}"
+            if key in normalized:
+                require(isinstance(normalized[key], list), f"invalid {key}")
+                values = []
+                for value in normalized[key]:
+                    try:
+                        network = ip.ip_network(value, strict=False)
+                    except (TypeError, ValueError):
+                        require(False, f"invalid {key}")
+                    require(network.version == family, f"invalid {key} family")
+                    values.append(str(network))
+                normalized[key] = sorted(set(values))
+        super().__init__(normalized, wan=sorted(set(wan)), ssh_tcp=ports,
                          protected=[str(ip.ip_network(n)) for n in data["protected"]])
 
     @classmethod
@@ -233,8 +300,11 @@ class GuardConfig(dict):
             if len(session) == 4:
                 ports.append(int(session[-1]))
         require(wan, "无法探测 WAN，请指定 --wan IFACE")
+        features = previous.get("features") if previous else None
+        if features is None:
+            features = {key: key != "cn_allow" for key in FEATURES}
         return cls(dict(schema_version=1, wan=wan, ssh_tcp=ports, protected=previous.get("protected", []),
-                        features=previous.get("features", dict.fromkeys(FEATURES, True))))
+                        features=features))
 
 
 def probe_nft_features(run_fn):
@@ -268,6 +338,8 @@ def firewalld_log_denied(command):
 
 
 def check_logging(plan, command, *, enable=False):
+    if plan.firewall_backend == "nftables":
+        return
     if plan.firewall_backend == "firewalld":
         mode = firewalld_log_denied(command)
         if mode not in ("all", "unicast") and enable:
@@ -416,7 +488,8 @@ def online_delta(rules, existing):
             name = text.split()[1]
             if name not in existing:
                 commands.append(f"add set inet vpskit_edge {text[4:]}")
-            elif name in ("wan_ifaces", "ssh_ports", "admin_tcp", "ban_web_tcp", "ban_web_udp") or name.startswith("intel_exempt_web_"):
+            elif name in ("wan_ifaces", "ssh_ports", "admin_tcp", "panel_tcp", "ban_web_tcp", "ban_web_udp",
+                          "cn_allow_v4", "cn_allow_v6") or name.startswith("intel_exempt_web_"):
                 commands.append(f"flush set inet vpskit_edge {name}")
                 if "elements = " in text:
                     values = text.partition("elements = ")[2].split(";", 1)[0]

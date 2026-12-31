@@ -301,6 +301,39 @@ pkg_install bind9-dnsutils iproute2 gnupg systemd-timesyncd
         for cmd in ("FORCE_OS=true; detect_os", "source bootstrap.sh; bootstrap_check_platform"):
             self.assertIn("EOL", self.shell(cmd, ok=False))
 
+    def test_bootstrap_entrypoint_and_readme_no_sudo_process_substitution(self):
+        readme = (ROOT / "README.md").read_text()
+        # The safe form intentionally contains an inner `bash <(...)` after `sudo bash -c`.
+        readme_without_safe_wrapper = readme.replace("bash -c 'bash <(", "bash -c 'bash-safe <(")
+        self.assertNotRegex(readme_without_safe_wrapper, r"sudo[^\n]*bash\s+<\(")
+
+        self.release.write_text('ID=centos\nVERSION_ID="7"\n')
+        env = os.environ.copy()
+        env.update(OS_RELEASE_FILE=str(self.release), PYTHONDONTWRITEBYTECODE="1")
+
+        sourced = subprocess.run(
+            ["bash", "-c", "source bootstrap.sh; printf 'sourced\\n'"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(sourced.returncode, 0, sourced.stderr + sourced.stdout)
+        self.assertEqual(sourced.stdout, "sourced\n")
+        self.assertEqual(sourced.stderr, "")
+
+        commands = [
+            (["bash", "-s", "--"], (ROOT / "bootstrap.sh").read_text()),
+            (["bash", "-c", "bash <(cat bootstrap.sh)"], ""),
+        ]
+        for command, stdin in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    command, cwd=ROOT, env=env, input=stdin,
+                    capture_output=True, text=True, timeout=20,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertTrue("请以 root 身份运行此引导脚本" in output or
+                                "CentOS 7 已 EOL" in output, output)
+
     def test_selinux_and_firewalld_rollback(self):
         self.release.write_text("ID=rocky\nVERSION_ID=9.5\n")
         out = self.shell(r"""

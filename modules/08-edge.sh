@@ -87,6 +87,26 @@ edge_status_summary_line() {
         for timer in whitelist-sync drop-sync blacklist-auto; do
             printf ' | %s=%s' "$timer" "$(systemctl is-active "vpskit-$timer.timer" 2>/dev/null || true)"
         done
+        if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]]; then
+            printf ' | cn-sync=%s' "$(systemctl is-active vpskit-cn-sync.timer 2>/dev/null || true)"
+            printf ' | reality-guard=%s' "$(systemctl is-active vpskit-reality-guard.service 2>/dev/null || true)"
+            local cn_status="$runtime_dir/state/cn/cn-status.json"
+            if [[ -f "$cn_status" ]]; then
+                local cn_counts
+                cn_counts="$(python3 - "$cn_status" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    print(f"v4={data.get('v4_count', 0)}/v6={data.get('v6_count', 0)}")
+except Exception:
+    print("unavailable")
+PY
+)"
+                printf ' | CN allow-only=%s' "$cn_counts"
+            else
+                printf ' | CN allow-only=未配置'
+            fi
+        fi
         return 0
     fi
     if ! edge_managed && [[ ! -d $runtime_dir ]]; then
@@ -187,6 +207,7 @@ edge_show_bans_pretty() {
             guard)    label="guard (444/TLS扫描)" ;;
             scan)     label="scan (401/403探测)" ;;
             proxy)    label="proxy (Reality扫描)" ;;
+            proxy_perm) label="proxy_perm (Reality永久封禁)" ;;
             portscan) label="portscan (端口扫段)" ;;
             recidive) label="recidive (多次违规)" ;;
             ssh)      label="ssh (SSH爆破)" ;;
@@ -394,7 +415,7 @@ _edge_menu_wl_add() {
     [[ -n "$caller_ip" ]] && log_info "参考：你当前的 SSH 登录来源 IP 为 ${caller_ip}"
     log_info "支持格式：单 IP (如 203.0.113.8)、规范网段 CIDR (如 203.0.113.0/24) 或 DDNS 域名 (如 home.example.com)"
 
-    local src="" scope_choice="" days_str="" note_str=""
+    local src="" scope_choice="" days_str="7" note_str="" permanent=0 target=""
     prompt_input "请输入要放行的 IP / CIDR / DDNS (留空取消)" "" src
     [[ -z "$src" ]] && return 0
 
@@ -407,19 +428,27 @@ _edge_menu_wl_add() {
     fi
     prompt_input "选择豁免范围" "1" scope_choice
 
-    prompt_input "有效天数（直接回车表示永久有效，输入正整数如 7 表示 7 天后自动撤权）" "" days_str
+    if [[ "${VPSKIT_HOST_PROFILE:-}" == proxy ]]; then
+        target="host-global"
+        log_info "代理主机默认使用 host-global 白名单。"
+    fi
+    prompt_input "有效天数（默认 7 天，输入 0 或 permanent 表示永久）" "7" days_str
     prompt_input "备注说明（可选，直接回车跳过）" "" note_str
 
     local args=(--wl add "$src")
     [[ "$scope_choice" == "2" ]] && args+=(--exempt)
     [[ "$scope_choice" == "3" ]] && args+=(--exempt --target ssh)
-    if [[ -n "$days_str" ]]; then
+    if [[ "$days_str" == "0" || "$days_str" == permanent ]]; then
+        prompt_confirm_yes "确认添加永久白名单（无过期时间）" YES || return 0
+        args+=(--permanent)
+    else
         if ! [[ "$days_str" =~ ^[0-9]+$ ]] || (( days_str <= 0 )); then
             log_warn "有效天数必须为正整数，已取消添加。"
             return 1
         fi
         args+=(--days "$days_str")
     fi
+    [[ -n "$target" ]] && args+=(--target "$target")
     [[ -n "$note_str" ]] && args+=(--note "$note_str")
 
     _edge_run_ui "${args[@]}" && log_ok "白名单条目已保存并完成校验切换！"
@@ -1452,6 +1481,10 @@ guard_only_menu() {
         echo "  [3] 检查与安全审计"
         echo "  [4] 管理封禁与黑白名单"
         echo "  [5] 宿主机配置备份与受控回滚"
+        if [[ "$(host_profile)" == proxy ]]; then
+            echo "  [6] CN 双栈准入 (status/sync/on/off)"
+            echo "  [7] REALITY Guard (status/strikes/reset)"
+        fi
         echo "  [0] 返回"
         prompt_input "请选择操作" 0 choice
         case "$choice" in
@@ -1476,6 +1509,22 @@ guard_only_menu() {
                    3) _edge_menu_wl ;;
                esac ;;
             5) guard_backup_menu || true ;;
+            6) if [[ "$(host_profile)" == proxy ]]; then
+                   prompt_input "输入 status、sync、on 或 off（留空取消）" "status" operation
+                   case "$operation" in
+                       status|sync) _edge_run_ui --cn-allow "$operation" ;;
+                       on|off) prompt_confirm_yes "确认切换 CN 双栈准入为 $operation（请先核对白名单）" && _edge_run_ui --cn-allow "$operation" ;;
+                       *) log_warn "无效 CN 准入操作。" ;;
+                   esac
+               fi ;;
+            7) if [[ "$(host_profile)" == proxy ]]; then
+                   prompt_input "输入 status、strikes 或 reset（留空取消）" "status" operation
+                   case "$operation" in
+                       status|strikes) _edge_run_ui --reality-guard "$operation" ;;
+                       reset) prompt_confirm_yes "清除全部 REALITY strikes 状态" && _edge_run_ui --reality-guard reset ;;
+                       *) log_warn "无效 REALITY Guard 操作。" ;;
+                   esac
+               fi ;;
             0|q|Q) return 0 ;;
         esac
     done
