@@ -495,49 +495,61 @@ def set_reality_port(root, port, *, extra_ports=(), check_only=False):
 
 
 def _native_sqlite_values(database):
-    """Read native S-UI settings and records without taking a write lock."""
+    """Read native S-UI settings and inbound records without taking a write lock."""
     values = []
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table in ("settings", "inbounds", "tls"):
+        for table in ("settings", "inbounds"):
             if table not in tables:
                 continue
             columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
             query = f'SELECT {", ".join("\"" + c.replace("\"", "\"\"") + "\"" for c in columns)} FROM "{table}"'
             for row in connection.execute(query):
-                values.append(dict(zip(columns, row)))
+                record = dict(zip(columns, row))
+                record["_table"] = table
+                values.append(record)
     return values
+
+
+_PANEL_PORT_KEYS = {"webport", "panel_port", "panelport", "port", "sui_panel_port"}
+_REALITY_PORT_KEYS = {"listen_port", "reality_port", "inbound_port"}
 
 
 def _native_ports(values):
     panel, reality = set(), set()
 
-    def walk(value, key=""):
+    def walk(value, key="", table=""):
         if isinstance(value, dict):
             for name, item in value.items():
-                walk(item, str(name).lower())
+                if name == "_table":
+                    continue
+                walk(item, str(name).lower(), table)
         elif isinstance(value, list):
             for item in value:
-                walk(item, key)
+                walk(item, key, table)
         elif isinstance(value, int) and 1 <= value <= 65535:
-            if "listen_port" in key or key in ("reality_port", "inbound_port"):
+            if key in _REALITY_PORT_KEYS:
                 reality.add(value)
-            elif "port" in key:
+            elif table != "inbounds" and key in _PANEL_PORT_KEYS:
                 panel.add(value)
         elif isinstance(value, str):
             with suppress(ValueError):
                 parsed = json.loads(value)
-                walk(parsed, key)
-            if "port" in key and value.isdigit() and 1 <= int(value) <= 65535:
-                (reality if "listen" in key or "reality" in key else panel).add(int(value))
+                walk(parsed, key, table)
+            if value.isdigit() and 1 <= int(value) <= 65535:
+                if key in _REALITY_PORT_KEYS:
+                    reality.add(int(value))
+                elif table != "inbounds" and key in _PANEL_PORT_KEYS:
+                    panel.add(int(value))
 
     for row in values:
-        if isinstance(row, dict):
+        table = str(row.get("_table", "")) if isinstance(row, dict) else ""
+        if isinstance(row, dict) and table != "inbounds":
             setting_key = str(row.get("key", row.get("name", ""))).lower()
             setting_value = row.get("value")
-            if "port" in setting_key and str(setting_value).isdigit():
+            if setting_key in _PANEL_PORT_KEYS and str(setting_value).isdigit() and 1 <= int(setting_value) <= 65535:
                 panel.add(int(setting_value))
-        walk(row)
+        walk(row, table=table)
     return panel, reality
 
 
@@ -593,6 +605,11 @@ def adopt_native(root, *, reality_port=None, panel_port=None, firewall_mode="hos
     cert_dir = database.parent.parent / "cert"
     if cert_dir.is_dir():
         shutil.copytree(cert_dir, backup_dir / "cert", dirs_exist_ok=True)
+    host_path = root / HOST
+    if host_path.is_file():
+        existing_manifest = host_manifest.validate_manifest(_json(host_path.read_text()))
+        if existing_manifest["profile"] != "proxy":
+            raise ValueError("cannot adopt proxy on an existing non-proxy managed host")
     state = {"schema_version": 1, "runtime": "native", "adopted": True,
              "sui_panel_port": panel_port, "reality_port": reality_port,
              "sui_dir": "/usr/local/s-ui", "sui_db": "/usr/local/s-ui/db/s-ui.db",
@@ -600,6 +617,11 @@ def adopt_native(root, *, reality_port=None, panel_port=None, firewall_mode="hos
              "steps_completed": ["adopt"]}
     with _locked(root):
         _save(root, state)
+    # write_manifest acquires its own flock on /etc/vpskit, so call it outside _locked().
+    host_manifest.write_manifest(
+        root,
+        host_manifest.expand_profile("proxy", proxy_runtime="native", with_guard=with_guard),
+    )
     return {"adopted": True, "runtime": "native", "sui_panel_port": panel_port,
             "reality_port": reality_port, "backup": str(db_backup)}
 

@@ -287,6 +287,38 @@ if ensure_swap_capacity 1024; then exit 1; fi
             self.assertNotIn(("systemctl", "enable", "--now", "fail2ban"), calls)
             self.assertEqual(target.read_text(), "[DEFAULT]\n")
 
+    def test_adopt_writes_host_manifest_ignores_sub_and_tls_ports_and_refuses_non_proxy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            database = root / "usr/local/s-ui/db/s-ui.db"
+            database.parent.mkdir(parents=True)
+            conn = sqlite3.connect(database)
+            conn.execute("create table settings (key text, value text)")
+            conn.execute("create table inbounds (settings text)")
+            conn.execute("create table tls (server text)")
+            conn.execute("insert into settings values ('webPort', '35672')")
+            conn.execute("insert into settings values ('subPort', '37823')")
+            conn.execute("insert into inbounds values (?)", (json.dumps({"listen_port": 24443}),))
+            conn.execute("insert into tls values (?)", (json.dumps({"server_port": 443}),))
+            conn.commit()
+            conn.close()
+            (root / "etc/vpskit").mkdir(parents=True)
+            with patch.object(proxy_runtime, "_native_service_discovery", return_value=({}, [])):
+                result = proxy_runtime.adopt_native(root, firewall_mode="cloud-sg", with_guard=True)
+            self.assertEqual(result["sui_panel_port"], 35672)
+            self.assertEqual(result["reality_port"], 24443)
+            manifest = json.loads((root / "etc/vpskit/host.json").read_text())
+            self.assertEqual(manifest["profile"], "proxy")
+            self.assertEqual(manifest["guard_layout"], "standalone")
+            self.assertTrue(manifest["capabilities"]["host_guard"])
+            self.assertFalse(manifest["capabilities"]["docker"])
+
+            # Existing non-proxy host manifest must be rejected without modifying state.
+            host_manifest.write_manifest(root, host_manifest.expand_profile("full"))
+            with patch.object(proxy_runtime, "_native_service_discovery", return_value=({}, [])):
+                with self.assertRaisesRegex(ValueError, "non-proxy"):
+                    proxy_runtime.adopt_native(root)
+
 
 if __name__ == "__main__":
     unittest.main()
