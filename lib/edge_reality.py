@@ -165,6 +165,8 @@ class RealityGuard:
                 self._ticket("ban", kind, address, seconds, tickets_locked=True)
                 if kind == "proxy_perm":
                     self._ticket("unban", "proxy", address, tickets_locked=True)
+                duration = "PERM" if seconds == -1 else f"{seconds}s"
+                print(f"BAN kind={kind} ip={address} duration={duration} strike={row['strike']}", flush=True)
         return row
 
     def handle_line(self, text: str, *, now=None):

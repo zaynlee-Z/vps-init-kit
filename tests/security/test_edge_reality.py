@@ -166,6 +166,34 @@ class RealityTests(unittest.TestCase):
             specs, _ = live_inbound.discover_sources(["sui"], root=root, running_containers=set(), which_fn=lambda name: name == "journalctl")
             self.assertEqual(specs[0].cmd, ("journalctl", "-f", "-n", "0", "-o", "cat", "-u", "s-ui.service"))
 
+    def test_live_inbound_proxy_core_sources_and_event_formatting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host_manifest.write_manifest(root, host_manifest.expand_profile("proxy", proxy_runtime="native", with_guard=True))
+            (root / "etc/vpskit/proxy").mkdir(parents=True, exist_ok=True)
+            (root / "etc/vpskit/proxy/instance.json").write_text('{"runtime":"native","config":{"firewall_mode":"cloud-sg"}}')
+            selected = live_inbound.core_sources(root)
+            for name in ("ssh", "sui", "reality", "f2b", "fw"):
+                self.assertIn(name, selected)
+            specs, _ = live_inbound.discover_sources(selected, root=root, running_containers=set(), which_fn=lambda name: name == "journalctl")
+            self.assertEqual({s.name for s in specs}, {"ssh", "sui", "reality", "f2b", "fw"})
+
+        real_ev = live_inbound.format_event("reality", "BAN kind=proxy ip=203.0.113.9 duration=600s strike=1")
+        self.assertIsNotNone(real_ev)
+        self.assertEqual(real_ev.peer, "203.0.113.9")
+        self.assertEqual(real_ev.badge, "BAN ")
+        self.assertTrue(real_ev.is_deny)
+
+        for tag, expected in (("CN", "非CN拦截"), ("PANEL", "面板拦截"), ("BAN", "封禁拦截"), ("BL", "黑名单拦截")):
+            ev = live_inbound.format_event(
+                "fw",
+                f"2026-12-31T00:00:00Z host kernel: VPSKIT DROP {tag} IN=ens17 SRC=198.51.100.2 PROTO=TCP DPT=443",
+            )
+            self.assertIsNotNone(ev)
+            self.assertEqual(ev.badge, "DROP")
+            self.assertIn(expected, ev.summary)
+            self.assertTrue(ev.is_deny)
+
 
 if __name__ == "__main__":
     unittest.main()

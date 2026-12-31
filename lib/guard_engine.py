@@ -488,8 +488,7 @@ def online_delta(rules, existing):
             name = text.split()[1]
             if name not in existing:
                 commands.append(f"add set inet vpskit_edge {text[4:]}")
-            elif name in ("wan_ifaces", "ssh_ports", "admin_tcp", "panel_tcp", "ban_web_tcp", "ban_web_udp",
-                          "cn_allow_v4", "cn_allow_v6") or name.startswith("intel_exempt_web_"):
+            elif name in ("wan_ifaces", "ssh_ports", "admin_tcp", "panel_tcp", "ban_web_tcp", "ban_web_udp") or name.startswith("intel_exempt_web_"):
                 commands.append(f"flush set inet vpskit_edge {name}")
                 if "elements = " in text:
                     values = text.partition("elements = ")[2].split(";", 1)[0]

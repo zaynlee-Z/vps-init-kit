@@ -364,6 +364,50 @@ ensure_swap_capacity 1024
 '''
             subprocess.run(["bash", "-c", script], check=True)
 
+    def test_adopted_report_preview_and_menu_order(self):
+        proxy_sh = (ROOT / "modules/09-proxy.sh").read_text()
+        self.assertLess(proxy_sh.index("[13] 独立安全防护"), proxy_sh.index("[15] 采用已有 Native S-UI"))
+        self.assertLess(proxy_sh.index("[14] 修改 REALITY 端口"), proxy_sh.index("[15] 采用已有 Native S-UI"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "etc").mkdir(mode=0o755, exist_ok=True)
+            (root / "etc/vpskit").mkdir(mode=0o700, exist_ok=True)
+            state = root / "etc/vpskit/proxy"
+            state.mkdir(mode=0o700, exist_ok=True)
+            instance_path = state / "instance.json"
+            instance_path.write_text(json.dumps({
+                "schema_version": 1, "runtime": "native", "adopted": True,
+                "sui_panel_port": 35672, "reality_port": 24443,
+                "sui_dir": "/usr/local/s-ui",
+                "config": {
+                    "runtime": "native", "firewall_mode": "cloud-sg", "swap_mb": 1024,
+                    "ssh_allowlist": ["198.51.100.7/32"], "sui_admin_allowlist": [], "reality_allowlist": ["any"],
+                    "sui_image": "docker.io/alireza7/s-ui:v1.6.11", "komari_endpoint": "",
+                },
+            }))
+            instance_path.chmod(0o600)
+            plan_json = json.dumps({
+                "runtime": "native", "firewall_mode": "cloud-sg", "swap_mb": 1024,
+                "sui_image": "docker.io/alireza7/s-ui:v1.6.11", "komari_endpoint": "",
+            })
+            script = f'''
+set -euo pipefail
+VPSKIT_ROOT="{ROOT}"
+VPSKIT_HOST_ROOT="{root}"
+source "{ROOT}/modules/09-proxy.sh"
+printf '%s' '{plan_json}' | _proxy_preview "" deploy true
+printf '%s\\n' '---REPORT---'
+_proxy_report
+'''
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            preview, report = proc.stdout.split("---REPORT---", 1)
+            self.assertIn("本机 s-ui.service (native)", preview)
+            self.assertIn("独立 Host-Guard（含 Fail2ban）：启用", preview)
+            self.assertNotIn("docker.io/alireza7/s-ui", preview)
+            self.assertIn("运行时  native (adopted)", report)
+            self.assertIn("35672/tcp", report)
+            self.assertIn("24443/tcp", report)
+
 
 if __name__ == "__main__":
     unittest.main()

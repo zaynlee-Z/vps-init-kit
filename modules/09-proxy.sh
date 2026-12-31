@@ -238,6 +238,7 @@ import json, sys
 p = json.load(sys.stdin)
 runtime = p.get("runtime", "docker")
 runtime_step = "本机 S-UI native" if runtime == "native" else "03-docker"
+sui_line = "本机 s-ui.service (native)" if runtime == "native" else p["sui_image"]
 want_guard = len(sys.argv) > 3 and sys.argv[3].lower() == "true"
 guard_line = "  独立 Host-Guard（含 Fail2ban）：启用" if want_guard else "  独立 Host-Guard（含 Fail2ban）：跳过（最低配模式）"
 excluded = "NPMplus、Shield、CPA、CrowdSec" if want_guard else "NPMplus、Shield、CPA、Fail2ban、CrowdSec"
@@ -245,7 +246,7 @@ if p.get("firewall_mode") == "cloud-sg":
     print("代理部署计划（cloud-sg 云安全组一步到底模式）")
     print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ %s" % (p["swap_mb"], runtime_step))
     print("  跳过 04-security（不改动本机 SSH）与 05-firewall（不启用本机 UFW / DOCKER-USER）")
-    print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
+    print("  S-UI", sui_line, "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
     print(guard_line)
     print("  排除组件：" + excluded)
     print("  云安全组：请直接在云厂商控制台控制 TCP 22、交付报告中的 S-UI 面板端口与 REALITY 端口；Komari 仅需出站。")
@@ -256,7 +257,7 @@ else:
     print("代理部署计划")
     print("  01-clean → 02-base（Swap %s MB，保留现有 Swap）→ %s" % (p["swap_mb"], runtime_step))
     print("  04-security（22/tcp，仅密钥）→ 05-firewall（IPv4/IPv6 UFW 与 DOCKER-USER）")
-    print("  S-UI", p["sui_image"], "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
+    print("  S-UI", sui_line, "；可选 Komari Zig Agent", p["komari_endpoint"] or "未配置")
     print(guard_line)
     print("  排除组件：" + excluded)
 for label, key in (("SSH", "ssh_allowlist"), ("S-UI", "sui_admin_allowlist"), ("REALITY", "reality_allowlist")):
@@ -271,9 +272,12 @@ print("  按交付报告放行面板和 REALITY 端口，外部实测通过后�
 
 proxy_profile_plan() (
     set -o pipefail
-    local caller
+    local caller want_guard=false
     caller="$(firewall_detect_caller_ip)" || return 1
-    _proxy_parse | _proxy_preview "$caller"
+    if [[ "${CLI_PROXY_WITH_GUARD:-false}" == true ]] || { declare -F cap_enabled >/dev/null && cap_enabled host_guard; }; then
+        want_guard=true
+    fi
+    _proxy_parse | _proxy_preview "$caller" deploy "$want_guard"
 )
 
 _proxy_compose() (
@@ -798,9 +802,22 @@ for name, check in json.load(sys.stdin)["checks"].items():
 }
 
 _proxy_report() {
-    local root="${VPSKIT_HOST_ROOT:-/}" state
+    local root="${VPSKIT_HOST_ROOT:-/}" state adopted=false
     state="${root%/}/etc/vpskit/proxy"
-    if [[ "${CLI_PROXY_SHOW_SECRETS:-false}" == true && -t 1 ]]; then
+    if [[ -f "$state/instance.json" ]]; then
+        adopted="$(_proxy_field adopted "$state/instance.json" 2>/dev/null || printf 'false')"
+    fi
+    if [[ "$adopted" == true && ! -f "$state/delivery.json" && ! -f "$state/delivery.txt" ]]; then
+        local panel_port reality_port sui_dir
+        panel_port="$(_proxy_field sui_panel_port "$state/instance.json")" || return 1
+        reality_port="$(_proxy_field reality_port "$state/instance.json")" || return 1
+        sui_dir="$(_proxy_field sui_dir "$state/instance.json" 2>/dev/null || printf '/usr/local/s-ui')"
+        printf '运行时  native (adopted)\n'
+        printf 'S-UI 目录  %s\n' "$sui_dir"
+        printf 'S-UI 面板端口  %s/tcp\n' "$panel_port"
+        printf 'REALITY 端口  %s/tcp\n' "$reality_port"
+        printf '%s\n' '说明  接管模式保留原有 S-UI 账号与节点配置，不重新生成交付密码文件。'
+    elif [[ "${CLI_PROXY_SHOW_SECRETS:-false}" == true && -t 1 ]]; then
         [[ -f "$state/delivery.txt" && ! -L "$state/delivery.txt" && "$(stat -c %a -- "$state/delivery.txt")" == 600 ]] || return 1
         cat -- "$state/delivery.txt" || return 1
     else
@@ -1329,16 +1346,16 @@ proxy_manage_menu() {
         printf '%s\n' '  [1] 初始化配置    [2] 预览计划    [3] 部署 / 继续部署' \
             '  [4] 运行状态      [5] 验证部署    [6] 交付报告' \
             '  [7] 同步防火墙    [8] 备份        [9] 恢复备份' \
-            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理' \
-            '  [15] 采用已有 Native S-UI（只读发现）' \
-            '  [16] REALITY Guard 状态/ strikes / 重置' \
-            '  [17] CN 双栈准入管理 (status/sync/on/off)'
+            '  [10] 升级 S-UI    [11] 卸载       [12] Komari 探针管理'
         if cap_enabled host_guard; then
             echo '  [13] 独立安全防护 (管理 Host-Guard)'
         else
             echo '  [13] 开启独立安全防护 (Host-Guard，无 Web 面板)'
         fi
         echo '  [14] 修改 REALITY 端口'
+        printf '%s\n' '  [15] 采用已有 Native S-UI（只读发现）' \
+            '  [16] REALITY Guard 状态 / strikes / 重置' \
+            '  [17] CN 双栈准入管理 (status/sync/on/off)'
         echo '  [0] 返回'
         prompt_input "请选择操作" "0" choice || return 1
         case "$choice" in

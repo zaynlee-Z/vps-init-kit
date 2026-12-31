@@ -895,7 +895,14 @@ class Edge:
             features = guard.probe_nft_features(run)
             missing = [name for name in guard.REQUIRED_NFT_FEATURES if not features.get(name)]
             require(not missing, "nft 不支持 " + ", ".join(missing) + "，请先升级 nftables 和内核")
-        delta = guard.online_delta(rules, self.kernel_sets()) if existing else rules
+        existing_sets = self.kernel_sets() if existing else set()
+        delta = guard.online_delta(rules, existing_sets) if existing else rules
+        if existing and self.plan.cn_allow and cfg["features"].get("cn_allow", False):
+            if "cn_allow_v4" not in existing_sets or "cn_allow_v6" not in existing_sets:
+                import cn_policy
+                v4, v6 = cn_policy.load_last_good(self.state)
+                require(v4 and v6, "CN allow-only requires verified IPv4 and IPv6 sets")
+                delta += cn_policy.build_cn_batch(v4, v6)
         overlay = publisher._fail2ban_overlay(update_cache=False, candidate=candidate)
         units = publisher.plan.units(self.etc)
         fb = {p: raw for p, raw in overlay.items() if p.is_relative_to(self.etc / "fail2ban")}

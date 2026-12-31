@@ -51,14 +51,16 @@ PRIVATE_TARGET = re.compile(
 MAX_LINE_BYTES = 8192
 
 CORE_SOURCES = ("ssh", "npm", "sui", "f2b", "fw", "cpa", "derp")
+PROXY_CORE_SOURCES = ("ssh", "sui", "reality", "f2b", "fw")
 EXTRA_CONTAINERS = ("filebrowser", "subboost", "vaultwarden", "dockge", "komari", "cpa-keeper")
-ALL_KNOWN_SOURCES = CORE_SOURCES + EXTRA_CONTAINERS
+ALL_KNOWN_SOURCES = CORE_SOURCES + ("reality",) + EXTRA_CONTAINERS
 
 IP_EXTRACT_RE = re.compile(
     r"(?:\bfrom\s+\[?(?P<from>[0-9a-fA-F:.]+)\]?|"
     r"\bSRC=(?P<src>[0-9a-fA-F:.]+)|"
     r"\bclient:\s*(?P<client>[0-9a-fA-F:.]+)|"
     r"\bpeer=(?P<peer>[0-9a-fA-F:.]+)|"
+    r"\bip=\[?(?P<ipkv>[0-9a-fA-F:.]+)\]?|"
     r"\b(?:Ban|Unban|Found)\s+(?P<f2b>[0-9a-fA-F:.]+))"
 )
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -150,6 +152,7 @@ TAG_COLORS = {
     "ssh": Colors.BLUE,
     "npm": Colors.CYAN,
     "sui": Colors.MAGENTA,
+    "reality": Colors.YELLOW,
     "f2b": Colors.RED,
     "fw": Colors.RED,
     "cpa": Colors.GREEN,
@@ -303,6 +306,14 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
         is_deny = bool(F2B_DENY_RE.search(text))
         return FormattedEvent("f2b", "deny" if is_deny else "warn", "F2B ", peer, text, is_deny)
 
+    if source == "reality":
+        peer = extract_ip(text)
+        if text.startswith("BAN ") or "BAN kind=" in text:
+            return FormattedEvent("reality", "deny", "BAN ", peer, text, True)
+        if text.startswith("WARN ") or "WARN " in text:
+            return FormattedEvent("reality", "warn", "WARN", peer, text, True)
+        return FormattedEvent("reality", "info", "REAL", peer, text, False)
+
     if source == "fw":
         event = parse_firewall_log(text)
         if event:
@@ -318,6 +329,15 @@ def _format_event(source: str, raw_line: str, *, raw_mode: bool) -> FormattedEve
         iface = _extract_kv(text, "IN") or "?"
         is_deny = bool(FW_DENY_RE.search(text))
         summary = f"in={iface} proto={proto} dpt={dpt}"
+        reason_match = re.search(r"\bVPSKIT DROP (CN|PANEL|BAN|BL)\b", text)
+        if reason_match:
+            label = {
+                "CN": "非CN拦截",
+                "PANEL": "面板拦截",
+                "BAN": "封禁拦截",
+                "BL": "黑名单拦截",
+            }[reason_match.group(1)]
+            summary = f"{summary} ({label})"
         if "UFW AUDIT" in text:
             summary = f"{summary} (audit)"
         return FormattedEvent("fw", "deny" if is_deny else "info", "DROP" if is_deny else "FW  ", src, summary, is_deny)
@@ -386,9 +406,12 @@ def _running_docker_containers() -> set[str]:
 
 
 def core_sources(root=Path("/")):
-    from host_manifest import runtime_selection
+    from host_manifest import resolve_host, runtime_selection
     from stack_registry import STACKS
 
+    host = resolve_host(root)
+    if host.get("profile") == "proxy":
+        return list(PROXY_CORE_SOURCES)
     stacks, _ = runtime_selection(root)
     disabled = {s.live_source for k, s in STACKS.items() if stacks is not None and k not in stacks}
     return [name for name in CORE_SOURCES if name not in disabled]
@@ -405,6 +428,7 @@ def parse_source_selection(raw: str | None, *, root=Path("/")) -> list[str]:
         "npmplus": "npm",
         "nginx": "npm",
         "s-ui": "sui",
+        "reality-guard": "reality",
         "fail2ban": "f2b",
         "ufw": "fw",
         "firewalld": "fw",
@@ -447,10 +471,16 @@ def discover_sources(
             ).returncode == 0
         except (OSError, subprocess.SubprocessError):
             native_sui = False
+    is_proxy_host = host.get("profile") == "proxy"
     host_only = (host["mode"] == "orphaned-guard" or host.get("profile") == "guard-only"
                  or (not host.get("capabilities", {}).get("docker", True) and not native_sui))
     if host_only:
-        selected = [s for s in selected if s in (("ssh", "fw", "f2b", "sui") if native_sui else ("ssh", "fw", "f2b"))]
+        allowed = {"ssh", "fw", "f2b"}
+        if native_sui or is_proxy_host:
+            allowed.add("sui")
+        if is_proxy_host:
+            allowed.add("reality")
+        selected = [s for s in selected if s in allowed]
         running_containers = set()
     containers = _running_docker_containers() if running_containers is None else running_containers
     has_journalctl = bool(which_fn("journalctl"))
@@ -487,6 +517,11 @@ def discover_sources(
                 active.append(SourceSpec("sui", ("journalctl", "-f", "-n", "0", "-o", "cat", "CONTAINER_NAME=s-ui"), "journald CONTAINER_NAME=s-ui"))
             else:
                 skipped.append("sui(容器未运行)")
+        elif name == "reality":
+            if has_journalctl:
+                active.append(SourceSpec("reality", ("journalctl", "-f", "-n", "0", "-o", "cat", "-u", "vpskit-reality-guard.service"), "journald vpskit-reality-guard.service"))
+            else:
+                skipped.append("reality(无 journalctl)")
         elif name == "f2b":
             f2b_log = root / "var/log/fail2ban.log"
             if f2b_log.is_file() and not f2b_log.is_symlink() and has_tail:
@@ -497,7 +532,8 @@ def discover_sources(
                 skipped.append("f2b(未检测到日志)")
         elif name == "fw":
             if has_journalctl:
-                backend = "firewalld" if host_only and GuardPlan.resolve(root).firewall_backend == "firewalld" else "UFW"
+                fw_backend = GuardPlan.resolve(root).firewall_backend
+                backend = "firewalld" if host_only and fw_backend == "firewalld" else ("nftables" if fw_backend == "nftables" else "UFW")
                 active.append(SourceSpec("fw", ("journalctl", "-k", "-f", "-n", "0", "-o", "short-iso"), f"kernel/{backend} 日志"))
             else:
                 skipped.append("fw(无 journalctl)")

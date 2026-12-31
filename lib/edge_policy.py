@@ -275,6 +275,8 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
         for prefix in prefixes:
             sets.append(nft_set(f"{prefix}_v{v}", typ, flags="flags interval; auto-merge; "))
         if include_manual_block:
+            if proxy_mode:
+                bans.append(f'        {addr} saddr @manual_block_v{v} limit rate 5/second log prefix "VPSKIT DROP BL " level info')
             bans.extend("        " + rule for rule in manual_block_drop_rules(v))
         jails = ["guard", "scan", "proxy", "portscan", "recidive", "ssh"]
         if proxy_mode:
@@ -302,15 +304,22 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
                 )
         if proxy_mode:
             bans.extend((
+                f'        {addr} saddr @f2b_proxy_perm_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        {addr} saddr @f2b_proxy_perm_v{v} counter drop",
+                f'        {addr} saddr @f2b_recidive_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        {addr} saddr @f2b_recidive_v{v} counter drop",
+                f'        fib daddr type local tcp dport != @ssh_ports {addr} saddr @f2b_proxy_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        fib daddr type local tcp dport != @ssh_ports {addr} saddr @f2b_proxy_v{v} counter drop",
+                f'        fib daddr type local meta l4proto udp {addr} saddr @f2b_proxy_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        fib daddr type local meta l4proto udp {addr} saddr @f2b_proxy_v{v} counter drop",
+                f'        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_ssh_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_ssh_v{v} counter drop",
+                f'        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_portscan_v{v} limit rate 5/second log prefix "VPSKIT DROP BAN " level info',
                 f"        fib daddr type local tcp dport @ssh_ports {addr} saddr @f2b_portscan_v{v} counter drop",
             ))
             if plan.cn_allow:
                 bans.extend((
+                    f'        ct state != {{ established, related }} fib daddr type local {addr} saddr != @cn_allow_v{v} limit rate 5/second log prefix "VPSKIT DROP CN " level info',
                     f"        ct state != {{ established, related }} fib daddr type local {addr} saddr != @cn_allow_v{v} counter drop",
                 ))
         for proto in ("tcp", "udp") if web else ():
@@ -344,6 +353,7 @@ def firewall(c, *, include_proxy=None, include_manual_block=True, include_extend
             "        " + rule for rule in (
                 "fib daddr type local tcp dport @panel_tcp ip saddr @panel_allow_v4 return",
                 "fib daddr type local tcp dport @panel_tcp ip6 saddr @panel_allow_v6 return",
+                'fib daddr type local tcp dport @panel_tcp limit rate 5/second log prefix "VPSKIT DROP PANEL " level info',
                 "fib daddr type local tcp dport @panel_tcp counter drop",
                 "ip saddr @wl_global_v4 return",
                 "ip6 saddr @wl_global_v6 return",

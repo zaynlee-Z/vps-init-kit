@@ -288,6 +288,27 @@ class CNPolicyTests(unittest.TestCase):
                 edge._audit_cn()
             self.assertTrue(output.called)
 
+    def test_online_delta_preserves_cn_sets_and_proxy_logs_are_separate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            host_manifest.write_manifest(root, host_manifest.expand_profile("proxy", with_guard=True))
+            guard_cfg = root / "etc/vpskit/guard/guard.json"
+            guard_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg = {"schema_version": 1, "wan": ["eth0"], "ssh_tcp": [22], "protected": [],
+                   "panel_tcp": [2095], "features": {name: True for name in guard_engine.FEATURES}}
+            guard_cfg.write_text(json.dumps(cfg))
+            plan = guard_engine.GuardPlan.resolve(root)
+            rules = edge_policy.firewall(cfg, plan=plan)
+            # Every drop rule in proxy mode must be separate from rate-limited log rules.
+            for prefix in ("VPSKIT DROP PANEL ", "VPSKIT DROP BL ", "VPSKIT DROP BAN ", "VPSKIT DROP CN "):
+                self.assertIn(prefix, rules)
+            for line in rules.splitlines():
+                if "limit rate" in line:
+                    self.assertNotIn("counter drop", line)
+            delta = guard_engine.online_delta(rules, {"cn_allow_v4", "cn_allow_v6", "panel_tcp"})
+            self.assertNotIn("flush set inet vpskit_edge cn_allow_v4", delta)
+            self.assertNotIn("flush set inet vpskit_edge cn_allow_v6", delta)
+
 
 if __name__ == "__main__":
     unittest.main()
